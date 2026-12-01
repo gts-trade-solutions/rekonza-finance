@@ -41,6 +41,7 @@ import { downloadCsv } from '@/components/shared/report-shell';
 import { downloadFilesZip, type Sheet } from '@/lib/xlsx';
 import { ExportDialog, ExportViewDialog, type ExportModule } from '@/components/shared/export-dialog';
 import { contains, type AdvancedSearchConfig } from '@/components/shared/advanced-search';
+import { codeKey } from '@/lib/barcode';
 import { useAppStore } from '@/lib/store';
 import type { ViewField } from '@/lib/custom-views';
 import { useApi } from '@/lib/api/use-api';
@@ -196,6 +197,7 @@ export default function ItemsPage() {
     fields: [
       { key: 'name', label: 'Item Name', match: (r, v) => contains(r.name, v) },
       { key: 'sku', label: 'SKU', match: (r, v) => contains(r.sku, v) },
+      { key: 'barcode', label: 'Barcode (UPC, EAN, ISBN, MPN)', match: (r, v) => [r.upc, r.ean, r.isbn, r.mpn].some((c) => !!c && (contains(c, v) || codeKey(c) === codeKey(v))) },
       { key: 'description', label: 'Description', match: (r, v) => contains(`${r.description ?? ''} ${r.purchaseDescription ?? ''}`, v) },
       { key: 'rate', label: 'Rate', match: (r, v) => Math.abs(r.salePricePaise / 100 - Number(v)) < 0.005 },
       ...(canSeeCosts ? [{ key: 'purchaseRate', label: 'Purchase Rate', match: (r: ItemRow, v: string) => Math.abs(r.purchasePricePaise / 100 - Number(v)) < 0.005 }] : []),
@@ -404,7 +406,9 @@ export default function ItemsPage() {
                 </div>
               )}
               onRowClick={(r) => router.push(`/sales/items/${r.id}`)}
-              searchPlaceholder="Search item, SKU or HSN…"
+              searchPlaceholder="Search item, SKU, HSN or barcode…"
+              // A barcode scanned or typed into the search finds its item.
+              searchExtra={(r) => [r.upc, r.ean, r.isbn, r.mpn].filter(Boolean).flatMap((c) => [c!, codeKey(c!)]).join(' ')}
               emptyMessage={view === 'goods' ? 'No goods match.' : view === 'service' ? 'No services match.' : 'No items match.'}
               tabs={tabs}
               activeTab={view}

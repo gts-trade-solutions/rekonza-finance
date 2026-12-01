@@ -35,6 +35,7 @@ import { useApi, useApiAction } from '@/lib/api/use-api';
 import { useAppStore } from '@/lib/store';
 import { usePermission } from '@/lib/store/hooks';
 import { itemOptions } from '@/lib/options';
+import { ScanItemBar, refuseOnDocument } from '@/components/forms/barcode-scan';
 import { VoucherTypePicker } from '@/components/forms/voucher-type-picker';
 import { DeleteConfirmDialog, RowActions } from '@/components/shared/row-actions';
 import { EditPurchaseOrderDialog } from '@/components/purchases/purchase-order-edit';
@@ -238,6 +239,19 @@ export default function PurchaseOrdersPage() {
                       showAvatar={false}
                       createLabel={canCreate ? 'New item' : undefined}
                       onCreate={canCreate ? (q) => setNewItemName(q) : undefined}
+                    />
+                    {/* The pack's barcode picks the item; scanning it again orders one more. */}
+                    <ScanItemBar
+                      className="mt-1"
+                      refuse={(x) => refuseOnDocument(x, 'purchase')}
+                      onItem={(x) => {
+                        if (x.id === itemId) { setQty(qty + 1); return `quantity ${qty + 1}`; }
+                        setItemId(x.id);
+                        setRate(x.purchasePricePaise);
+                        setQty(1);
+                        if (!vendorId && x.preferredVendorId) setVendorId(x.preferredVendorId);
+                        return 'quantity 1';
+                      }}
                     />
                   </Field>
                   <div className="grid grid-cols-2 gap-4">

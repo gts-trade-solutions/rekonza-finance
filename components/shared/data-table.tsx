@@ -278,7 +278,10 @@ export function DataTable<T>({
   columnsKey,
   customViews,
   advancedSearch,
+  searchExtra,
 }: {
+  /** More text the search box matches that no column shows (an item's barcodes). */
+  searchExtra?: (row: T) => string;
   rows: T[];
   columns: Column<T>[];
   getRowId: (row: T) => string;
@@ -451,8 +454,7 @@ export function DataTable<T>({
   const canSort = (c: Column<T>) => !!c.sortValue && c.sortable !== false;
 
   const searchText = (row: T) =>
-    columns
-      .map((c) => (c.sortValue ? String(c.sortValue(row)) : ''))
+    [...columns.map((c) => (c.sortValue ? String(c.sortValue(row)) : '')), searchExtra?.(row) ?? '']
       .join(' ')
       .toLowerCase();
 

@@ -17,6 +17,7 @@ import type {
   NumberSeriesState, Org, Payment, PurchaseOrder, RetainerInvoice, RoleName,
   SalesOrder, StockMove, User, VendorCredit, Warehouse, WorkflowRule,
 } from '../types';
+import { DEFAULT_BARCODE, type BarcodeSetting } from '../barcode';
 
 export interface Session {
   userId: string;
@@ -69,6 +70,8 @@ export interface AppState {
   nextNumbers: { invoice: string | null; bill: string | null };
   /** The company's standard terms and notes for a new invoice, if it has set them. */
   invoiceDefaults: { terms: string | null; notes: string | null };
+  /** Settings → Items: whether forms offer Scan Item, and which code a scan reads. */
+  barcode: BarcodeSetting;
   audit: AuditEvent[];
 
   gstr2b: Gstr2bEntry[];
@@ -120,6 +123,7 @@ export const EMPTY_COLLECTIONS = {
   series: {} as NumberSeriesState,
   nextNumbers: { invoice: null, bill: null } as { invoice: string | null; bill: string | null },
   invoiceDefaults: { terms: null, notes: null } as { terms: string | null; notes: string | null },
+  barcode: DEFAULT_BARCODE as BarcodeSetting,
   audit: [] as AuditEvent[],
   gstr2b: [] as Gstr2bEntry[],
   ewayBills: [] as EwayBill[],

@@ -5,6 +5,7 @@ import type { ComboboxOption } from '@/components/ui/combobox';
 import type { AppState } from './store';
 import { formatINR } from './money';
 import { GST_STATES, stateName } from './tax/gst';
+import { codeKey, normaliseCode } from './barcode';
 
 const AVATAR_COLORS = [
   '#4f7ce8', '#2fa4a0', '#e0883a', '#8a63d2', '#d9556b',
@@ -51,7 +52,16 @@ export function itemOptions(s: AppState, priceMode: 'sale' | 'purchase' = 'sale'
       meta: formatINR(priceMode === 'sale' ? i.salePricePaise : i.purchasePricePaise),
       avatarColor: colorFor(i.id),
       group: i.kind === 'service' ? 'Services' : 'Goods',
+      // A scanner typing a pack's barcode into the search finds the item, with
+      // and without the dashes or the leading zero a UPC read as EAN-13 gets.
+      keywords: barcodeKeywords(i),
     }));
+}
+
+function barcodeKeywords(i: AppState['items'][number]): string | undefined {
+  const codes = [i.upc, i.ean, i.isbn, i.mpn].filter((c): c is string => !!c && !!c.trim());
+  if (!codes.length) return undefined;
+  return [...new Set(codes.flatMap((c) => [c, normaliseCode(c), codeKey(c)]))].join(' ');
 }
 
 export function accountOptions(

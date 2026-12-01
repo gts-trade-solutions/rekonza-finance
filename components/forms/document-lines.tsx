@@ -24,6 +24,7 @@ import { computeLineTax, GST_RATES, hsnRateOn } from '@/lib/tax/gst';
 import { formatINR, toRupees } from '@/lib/money';
 import { cn } from '@/lib/utils';
 import { QuickItemDialog } from './quick-create';
+import { ScanItemBar, refuseOnDocument } from './barcode-scan';
 import type { Item, SupplyType } from '@/lib/types';
 
 export interface EditorLine {
@@ -166,7 +167,9 @@ export function LineItemsEditor({
   // Which line is waiting on a newly created item, and what was typed into its
   // picker. Held together so the item lands on the line that asked for it —
   // the dialog is one component for the whole table, not one per row.
-  const [creating, setCreating] = useState<{ key: string; name: string } | null>(null);
+  // `key` is null when the item comes from a scanned code nobody has yet: it is
+  // then added as a scan adds it, and `code` is filled in on the new item.
+  const [creating, setCreating] = useState<{ key: string | null; name: string; code?: string } | null>(null);
 
   /**
    * What a code charges on the document's date. A code with dated rates decides
@@ -180,20 +183,48 @@ export function LineItemsEditor({
     return { dated: !!c.rates?.length, gstRatePct: r.gstRatePct, cessRatePct: r.cessRatePct };
   };
 
-  /** Copy an item's own figures onto a line. Shared by picking and creating. */
-  const applyItem = (key: string, item: Item) => {
+  /** An item's own figures, as a line takes them. Shared by picking, creating and scanning. */
+  const itemPatch = (item: Item, qty: number): Partial<EditorLine> => {
     const r = codeRates(item.hsnSac);
-    update(key, {
+    const d = discountFor?.(item.id, qty);
+    return {
       itemId: item.id,
       // A purchase line says what the item is called when bought, as Zoho's does.
       description: (priceMode === 'purchase' ? item.purchaseDescription || item.description : item.description) ?? '',
       hsnSac: item.hsnSac,
       uqc: item.uqc,
       ratePaise: priceFor?.(item.id) ?? (priceMode === 'sale' ? item.salePricePaise : item.purchasePricePaise),
-      ...(discountFor?.(item.id, lines.find((l) => l.key === key)?.qty ?? 1) ? { discountPct: discountFor(item.id, lines.find((l) => l.key === key)?.qty ?? 1)!, discountMode: 'percent' as const } : {}),
+      ...(d ? { discountPct: d, discountMode: 'percent' as const } : {}),
       gstRatePct: r.dated && r.gstRatePct !== null ? r.gstRatePct : item.gstRatePct,
       cessRatePct: r.cessRatePct,
-    });
+    };
+  };
+
+  /** Copy an item's own figures onto a line. */
+  const applyItem = (key: string, item: Item) =>
+    update(key, itemPatch(item, lines.find((l) => l.key === key)?.qty ?? 1));
+
+  /**
+   * A scanned item, as Zoho's Scan Item adds it: one more on the line that
+   * already has it, else the first empty line, else a new line at the end.
+   */
+  const scanItem = (item: Item): string => {
+    const same = lines.find((l) => l.itemId === item.id);
+    if (same) {
+      const qty = +(same.qty + 1).toFixed(6);
+      // A quantity break on the price list moves the discount with it.
+      const d = same.discountMode === 'percent' ? discountFor?.(item.id, qty) : undefined;
+      onChange(lines.map((l) => (l.key === same.key ? { ...l, qty, ...(d !== undefined ? { discountPct: d } : {}) } : l)));
+      return `quantity ${qty}`;
+    }
+    const blank = lines.find((l) => !l.itemId && !l.description.trim() && !l.hsnSac && l.ratePaise === 0);
+    if (blank) {
+      onChange(lines.map((l) => (l.key === blank.key ? { ...l, ...itemPatch(item, l.qty) } : l)));
+      return `quantity ${blank.qty}`;
+    }
+    const fresh = newEditorLine(`s${lines.length}_${Math.random().toString(36).slice(2, 7)}`);
+    onChange([...lines, { ...fresh, ...itemPatch(item, fresh.qty) }]);
+    return 'new line';
   };
 
   // A rate change is decided by the document's date, so moving the date across
@@ -550,6 +581,12 @@ export function LineItemsEditor({
         <Button variant="ghost" size="sm" onClick={addBulk} className="gap-1.5 text-primary">
           <Layers className="size-3.5" /> Add Items in Bulk
         </Button>
+        {/* A counter scanner or the camera: each pack lands with its HSN, GST rate and price. */}
+        <ScanItemBar
+          onItem={scanItem}
+          refuse={(item) => refuseOnDocument(item, priceMode, supplyKind)}
+          onUnknown={(code) => setCreating({ key: null, name: '', code })}
+        />
       </div>
 
       {/* One dialog for the whole table. It saves the item to the catalogue and
@@ -560,10 +597,12 @@ export function LineItemsEditor({
         open={creating !== null}
         onOpenChange={(o) => !o && setCreating(null)}
         initialName={creating?.name ?? ''}
+        initialCode={creating?.code}
         priceMode={priceMode}
         defaultKind={supplyKind === 'service' ? 'service' : 'goods'}
         onCreated={(item) => {
-          if (creating) applyItem(creating.key, item);
+          if (creating?.key) applyItem(creating.key, item);
+          else if (creating) scanItem(item);
         }}
       />
     </div>

@@ -28,6 +28,8 @@ export interface ComboboxOption {
   avatarColor?: string;
   disabled?: boolean;
   group?: string;
+  /** Searched but not shown: an item's barcodes, so a scanner typing into the box finds it. */
+  keywords?: string;
 }
 
 function initials(label: string): string {
@@ -118,7 +120,8 @@ export function Combobox({
       (o) =>
         o.label.toLowerCase().includes(q) ||
         o.sublabel?.toLowerCase().includes(q) ||
-        o.meta?.toLowerCase().includes(q),
+        o.meta?.toLowerCase().includes(q) ||
+        o.keywords?.toLowerCase().includes(q),
     );
   }, [options, query, matchMode, filter]);
 

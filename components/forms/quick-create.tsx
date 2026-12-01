@@ -48,6 +48,8 @@ import { cn } from '@/lib/utils';
 import { GstinLookupButton, GstinNumberOnlyNote, gstinTreatment, type GstinDetails } from '@/components/gst/gstn-portal';
 import { MultiCombobox } from '@/components/ui/multi-combobox';
 import { companyTypeFrom } from '@/lib/company-profile';
+import { CODE_LABEL, CODE_MAX, fieldForNewCode, gtinCheck, normaliseCode } from '@/lib/barcode';
+import { CameraCodeButton } from '@/components/forms/barcode-scan';
 
 const TREATMENTS = [
   { value: 'registered', label: 'Registered business (regular)' },
@@ -400,6 +402,7 @@ export function QuickItemDialog({
   open,
   onOpenChange,
   initialName = '',
+  initialCode,
   priceMode = 'sale',
   defaultKind = 'goods',
   onCreated,
@@ -407,6 +410,8 @@ export function QuickItemDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initialName?: string;
+  /** A scanned code no item has yet: saved on the new item, so the next scan finds it. */
+  initialCode?: string;
   /** Which price the calling document uses; that one gets focus and a label. */
   priceMode?: PriceMode;
   /**
@@ -418,10 +423,14 @@ export function QuickItemDialog({
   onCreated: (item: Item) => void;
 }) {
   const hsnCodes = useAppStore((s) => s.hsnCodes);
+  const scanField = useAppStore((s) => s.barcode?.field ?? 'any');
 
   const [kind, setKind] = useState<'goods' | 'service'>(defaultKind);
   const [name, setName] = useState(initialName);
   const [sku, setSku] = useState('');
+  // The barcode on the pack (UPC, EAN or ISBN, by its shape or by the field
+  // Settings → Items scans): beside the HSN, so the item is scanned from then on.
+  const [barcode, setBarcode] = useState('');
   const [hsnSac, setHsnSac] = useState('');
   const [uqc, setUqc] = useState('NOS');
   const [salePaise, setSalePaise] = useState(0);
@@ -434,13 +443,17 @@ export function QuickItemDialog({
     if (!open) return;
     setKind(defaultKind);
     setName(initialName);
-    setSku('');
+    // A scanned code that is a stock code goes in the SKU; a pack's barcode in its own field.
+    const scanned = initialCode ? normaliseCode(initialCode) : '';
+    const asSku = !!scanned && fieldForNewCode(scanned, scanField) === 'sku';
+    setSku(asSku ? scanned : '');
+    setBarcode(asSku ? '' : scanned);
     setHsnSac('');
     setUqc('NOS');
     setSalePaise(0);
     setPurchasePaise(0);
     setGstRatePct(18);
-  }, [open, initialName, defaultKind]);
+  }, [open, initialName, initialCode, defaultKind, scanField]);
 
   // Goods carry an HSN, services a SAC — and a SAC always begins 99. Offering
   // the wrong half of the list is how an item ends up with a code the return
@@ -469,12 +482,18 @@ export function QuickItemDialog({
   };
 
   const canSave = name.trim().length > 0;
+  const code = normaliseCode(barcode);
+  // Which of the item's codes the barcode is saved as; a SKU-like one is typed in the SKU box.
+  const codeField = code ? fieldForNewCode(code, scanField) : null;
+  const barcodeField = kind === 'goods' && codeField && codeField !== 'sku' ? codeField : null;
+  const checkDigit = code ? gtinCheck(code) : null;
 
   const save = async () => {
     const created = await create.run({
       kind,
       name: name.trim(),
-      sku: sku.trim() || null,
+      sku: sku.trim() || (codeField === 'sku' ? code : '') || null,
+      ...(barcodeField ? { [barcodeField]: code.slice(0, CODE_MAX[barcodeField]) } : {}),
       hsnSac: hsnSac || null,
       uqc,
       salePricePaise: salePaise,
@@ -491,7 +510,8 @@ export function QuickItemDialog({
       id: created.id,
       kind,
       name: name.trim(),
-      sku: sku.trim(),
+      sku: sku.trim() || (codeField === 'sku' ? code : ''),
+      ...(barcodeField ? { [barcodeField]: code } : {}),
       hsnSac,
       uqc,
       salePricePaise: salePaise,
@@ -608,6 +628,38 @@ export function QuickItemDialog({
               <Input value={sku} onChange={(e) => setSku(e.target.value)} placeholder="SKU-0001" />
             </Field>
           </div>
+
+          {kind === 'goods' && (
+            <Field
+              label="Barcode"
+              hint={
+                barcodeField
+                  ? `Saved as the item's ${CODE_LABEL[barcodeField]}; scanning it adds this item with its HSN.`
+                  : codeField === 'sku'
+                    ? 'This looks like a stock code: it is saved as the SKU.'
+                    : 'The number under the barcode on the pack (UPC, EAN or ISBN). Scan it or type it.'
+              }
+            >
+              <div className="flex gap-2" data-slot="quick-item-barcode">
+                <Input
+                  value={barcode}
+                  onChange={(e) => setBarcode(e.target.value)}
+                  // A scanner presses Enter after the code; that must not save the dialog half-filled.
+                  onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault(); }}
+                  placeholder="8901234567890"
+                  maxLength={24}
+                  className="font-mono"
+                  aria-label="Barcode"
+                />
+                <CameraCodeButton onCode={setBarcode} className="h-[34px] w-[34px]" />
+              </div>
+              {checkDigit === false && (
+                <p className="mt-1 text-[12px] text-amber-700" data-slot="quick-item-check-digit">
+                  The last digit does not fit the rest: check the number against the pack.
+                </p>
+              )}
+            </Field>
+          )}
 
           {create.error && (
             <p className="flex items-start gap-1.5 text-sm text-destructive">

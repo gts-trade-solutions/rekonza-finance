@@ -21,6 +21,8 @@ import { useAppStore } from '@/lib/store';
 import { itemOptions } from '@/lib/options';
 import { formatINR } from '@/lib/money';
 import { FoldNav } from '@/components/layout/nav-state';
+import { ScanItemBar, refuseOnDocument } from '@/components/forms/barcode-scan';
+import type { Item } from '@/lib/types';
 
 interface EditLine {
   key: string; itemId: string; description: string; hsnSac: string | null; uqc: string | null;
@@ -56,6 +58,17 @@ export function EditPurchaseOrderDialog({ orderId, onClose, onSaved }: { orderId
   }, [orderId, onClose]);
 
   const set = (key: string, patch: Partial<EditLine>) => setLines((ls) => ls.map((l) => (l.key === key ? { ...l, ...patch } : l)));
+
+  /** A scanned item: one more on its line, else the first empty line, else a new one. */
+  const scanned = (x: Item): string => {
+    const same = lines.find((l) => l.itemId === x.id);
+    if (same) { set(same.key, { qty: same.qty + 1 }); return `quantity ${same.qty + 1}`; }
+    const fill = { itemId: x.id, ratePaise: x.purchasePricePaise, gstRatePct: x.gstRatePct, description: x.name, hsnSac: x.hsnSac || null, uqc: x.uqc || null };
+    const blank = lines.find((l) => !l.itemId && !l.description.trim());
+    if (blank) { set(blank.key, fill); return `quantity ${blank.qty}`; }
+    setLines((ls) => [...ls, { key: `s${Date.now()}`, qty: 1, discountPct: 0, ...fill }]);
+    return 'new line';
+  };
   const total = lines.reduce((t, l) => t + Math.round(l.qty * l.ratePaise * (1 - l.discountPct / 100) * (1 + l.gstRatePct / 100)), 0);
 
   const save = async () => {
@@ -151,6 +164,7 @@ export function EditPurchaseOrderDialog({ orderId, onClose, onSaved }: { orderId
             }])}>
               <Plus className="size-3.5" /> Add line
             </Button>
+            <ScanItemBar onItem={scanned} refuse={(x) => refuseOnDocument(x, 'purchase')} />
             <Field label="Notes"><Input value={notes} onChange={(e) => setNotes(e.target.value)} /></Field>
             <div className="flex items-center justify-between rounded-md border bg-muted/30 px-3 py-2 text-sm">
               <span className="text-muted-foreground">Order value incl. GST (before rounding)</span>

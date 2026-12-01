@@ -6,6 +6,7 @@ import { peekNumber, peekOrgNumber } from '@/lib/server/ledger/posting';
 import { fyLabelFor } from '@/lib/server/services/sales';
 import { hsnRateHistory } from '@/lib/server/tax/rates';
 import { parseSections } from '@/lib/tax/tds';
+import { getPolicies } from '@/lib/server/services/org-settings';
 
 /**
  * Everything a document form needs to render, in one request.
@@ -22,6 +23,8 @@ export const GET = route(
     const branchId = Number(url.searchParams.get('branchId') || user.activeBranchId || 0);
 
     const rateHistory = await hsnRateHistory(db, orgId);
+    // Whether the forms offer Scan Item, and which code a scan reads (Settings → Items).
+    const { barcode } = await getPolicies(db, orgId);
     const [org, contacts, items, hsnCodes, branches, users, accounts, bankAccounts, grants] = await Promise.all([
       db.selectFrom('organizations').selectAll().where('id', '=', orgId).executeTakeFirst(),
       db
@@ -41,6 +44,7 @@ export const GET = route(
           'id', 'kind', 'name', 'sku', 'hsn_sac', 'uqc', 'sale_price',
           'purchase_price', 'gst_rate_pct', 'tax_pref', 'track_inventory', 'track_batches', 'track_serials', 'alt_uqc', 'alt_factor', 'mrp', 'origin',
           'description', 'purchase_description', 'item_type', 'preferred_vendor_id',
+          'upc', 'ean', 'isbn', 'mpn',
         ])
         .where('org_id', '=', orgId)
         .where('is_archived', '=', 0)
@@ -194,6 +198,8 @@ export const GET = route(
         purchaseDescription: i.purchase_description ?? undefined,
         itemType: i.item_type,
         preferredVendorId: i.preferred_vendor_id ? asId(i.preferred_vendor_id) : null,
+        // The codes a barcode scan finds the item by (lib/barcode.ts).
+        upc: i.upc, ean: i.ean, isbn: i.isbn, mpn: i.mpn,
       })),
       // Dated rates travel with each code, so a form can pick the rate in
       // force on the document's own date rather than today's.
@@ -254,6 +260,7 @@ export const GET = route(
       nextBillNumber,
       // What a new invoice starts with; set in Settings → Invoice print.
       invoiceDefaults: { terms: org?.default_invoice_terms ?? null, notes: org?.default_invoice_notes ?? null },
+      barcode,
     };
   },
   { permission: { module: 'sales', action: 'view' } },

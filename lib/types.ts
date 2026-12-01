@@ -232,6 +232,11 @@ export interface Item {
   purchaseDescription?: string;
   /** Who it is usually bought from: a new purchase order starts with them. */
   preferredVendorId?: string | null;
+  /** Zoho's product codes beside the SKU: what a barcode scan finds the item by (lib/barcode.ts). */
+  upc?: string | null;
+  ean?: string | null;
+  isbn?: string | null;
+  mpn?: string | null;
 }
 
 // ── Documents (sales & purchase) ─────────────────────────────────────────────

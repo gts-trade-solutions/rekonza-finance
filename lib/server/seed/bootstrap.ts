@@ -303,6 +303,8 @@ export async function bootstrap(trx: Trx, options: BootstrapOptions = {}): Promi
         kind: i.kind,
         name: i.name,
         sku: i.sku,
+        // The pack's barcode, so the demo's Scan Item finds it.
+        ean: i.ean ?? null,
         hsn_sac: i.hsnSac,
         uqc: i.uqc,
         sale_price: toSqlFromPaise(i.salePricePaise),

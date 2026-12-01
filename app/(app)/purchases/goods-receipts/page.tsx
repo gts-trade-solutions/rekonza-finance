@@ -33,6 +33,7 @@ import { useApi } from '@/lib/api/use-api';
 import { useAppStore } from '@/lib/store';
 import { usePermission } from '@/lib/store/hooks';
 import { itemOptions } from '@/lib/options';
+import { ScanItemBar, refuseOnDocument } from '@/components/forms/barcode-scan';
 import { GodownPicker } from '@/components/forms/godown-picker';
 import { DeleteGoodsReceiptDialog, EditGoodsReceiptDialog } from '@/components/purchases/goods-receipt-edit';
 import { RowActions } from '@/components/shared/row-actions';
@@ -248,6 +249,18 @@ export default function GoodsReceiptsPage() {
                 onChange={(v) => { setItemId(v); setRate(items.find((i) => i.id === v)?.purchasePricePaise ?? 0); }}
                 placeholder="Select an item"
                 showAvatar={false}
+              />
+              {/* The pack's barcode picks the item; each further scan of it counts one more in. */}
+              <ScanItemBar
+                className="mt-1"
+                refuse={(x) => refuseOnDocument(x, 'purchase')}
+                onItem={(x) => {
+                  if (x.id === itemId) { setQty(qty + 1); return `quantity ${qty + 1}`; }
+                  setItemId(x.id);
+                  setRate(x.purchasePricePaise);
+                  setQty(1);
+                  return 'quantity 1';
+                }}
               />
             </Field>
             <div className="grid grid-cols-2 gap-4">

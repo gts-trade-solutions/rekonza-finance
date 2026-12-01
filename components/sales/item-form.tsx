@@ -47,6 +47,8 @@ import { useAppStore } from '@/lib/store';
 import { GST_RATES, stateName } from '@/lib/tax/gst';
 import { toRupees } from '@/lib/money';
 import { cn } from '@/lib/utils';
+import { gtinCheck } from '@/lib/barcode';
+import { CameraCodeButton } from '@/components/forms/barcode-scan';
 
 /** The chart's default heads, by code (lib/server/ledger/chart-of-accounts.ts). */
 const SALES = '4100';
@@ -477,14 +479,39 @@ export function ItemForm({ editing, clone }: { editing?: ItemRow | null; clone?:
                 onChanged={setImageFileId}
               />
             </div>
-            {/* Zoho's product codes, beside the SKU. */}
+            {/* Zoho's product codes, beside the SKU: the barcodes a scan finds the item by. */}
             <div className="grid grid-cols-2 gap-3" data-slot="item-codes">
-              {([['upc', 'UPC', 20], ['mpn', 'MPN', 40], ['ean', 'EAN', 20], ['isbn', 'ISBN', 20]] as const).map(([k, label, max]) => (
-                <label key={k} className="space-y-1 text-[13px] text-field-label">
-                  <span>{label}</span>
-                  <Input value={form[k]} onChange={(e) => set({ [k]: e.target.value } as Partial<FormState>)} maxLength={max} aria-label={label} className="font-mono" />
-                </label>
-              ))}
+              {([['upc', 'UPC', 20], ['mpn', 'MPN', 40], ['ean', 'EAN', 20], ['isbn', 'ISBN', 20]] as const).map(([k, label, max]) => {
+                const check = k === 'mpn' ? null : gtinCheck(form[k]);
+                return (
+                  <div key={k} className="space-y-1 text-[13px] text-field-label">
+                    <label htmlFor={`item-code-${k}`}>{label}</label>
+                    <div className="flex gap-1">
+                      <Input
+                        id={`item-code-${k}`}
+                        value={form[k]}
+                        onChange={(e) => set({ [k]: e.target.value } as Partial<FormState>)}
+                        // A scanner presses Enter after the code; it fills the box and nothing more.
+                        onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault(); }}
+                        maxLength={max} aria-label={label} className="font-mono"
+                      />
+                      {k !== 'mpn' && (
+                        <CameraCodeButton
+                          label={`Scan the ${label} with the camera`}
+                          onCode={(c) => set({ [k]: c.slice(0, max) } as Partial<FormState>)}
+                          className="h-[34px] w-[34px]"
+                        />
+                      )}
+                    </div>
+                    {check === false && (
+                      <p className="text-[11px] text-amber-700" data-slot={`item-code-${k}-check`}>The last digit does not fit: check it against the pack.</p>
+                    )}
+                  </div>
+                );
+              })}
+              <p className="col-span-2 text-[11px] text-muted-foreground" data-slot="item-codes-note">
+                Scanning any of these on an invoice or bill adds this item with its HSN, GST rate and price.
+              </p>
             </div>
           </div>
         </div>

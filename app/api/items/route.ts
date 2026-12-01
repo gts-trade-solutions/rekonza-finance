@@ -13,6 +13,7 @@ import { logAudit, auditMeta, snapshot, changesBetween, describeChanges } from '
 import { CODE, accountIds } from '@/lib/server/ledger/chart-of-accounts';
 import { selectItems, shapeItems } from '@/lib/server/services/item-read';
 import { ItemInput, UpdateInput } from '@/lib/server/services/item-input';
+import { barcodeClash } from '@/lib/server/services/item-barcodes';
 
 const ListQuery = z.object({
   kind: z.enum(['goods', 'service', 'all']).optional(),
@@ -36,7 +37,11 @@ export const GET = route(
     if (q.search) {
       const term = `%${q.search}%`;
       base = base.where((eb) =>
-        eb.or([eb('name', 'like', term), eb('sku', 'like', term), eb('hsn_sac', 'like', term)]),
+        eb.or([
+          eb('name', 'like', term), eb('sku', 'like', term), eb('hsn_sac', 'like', term),
+          // A barcode typed or scanned into the search finds its item.
+          eb('upc', 'like', term), eb('ean', 'like', term), eb('isbn', 'like', term), eb('mpn', 'like', term),
+        ]),
       );
     }
 
@@ -75,6 +80,12 @@ async function checkLinks(orgId: number, m: { saleAccountId?: number | null; pur
 
 /** A product code: letters, digits and dashes, as printed under a barcode. */
 const code = (v: string | null | undefined) => (v ? v.trim().toUpperCase() || null : v);
+
+/** A barcode on another active item is refused (services/item-barcodes.ts). */
+async function checkBarcodes(orgId: number, itemId: number | null, codes: { upc?: string | null; ean?: string | null; isbn?: string | null }) {
+  const clash = await barcodeClash(db, orgId, itemId, codes);
+  if (clash) throw badRequest(clash);
+}
 
 /** The master's own rules, on what the item will be once saved. */
 function checkMaster(m: { uqc?: string | null; altUqc?: string | null; altFactor?: number | null; minLevel?: number | null; reorderLevel?: number | null }) {
@@ -130,6 +141,7 @@ export const POST = route(
     checkMaster(input);
     await checkGroup(orgId, input.stockGroupId);
     await checkLinks(orgId, input);
+    await checkBarcodes(orgId, null, { upc: code(input.upc), ean: code(input.ean), isbn: code(input.isbn) });
 
     // Which income and expense heads this item posts to. The posting engine
     // falls back to Sales and Purchases when these are null, so an item without
@@ -204,7 +216,7 @@ export const PATCH = route(
 
     const existing = await db
       .selectFrom('items')
-      .select(['id', 'name', 'kind', 'hsn_sac', 'uqc', 'alt_uqc', 'alt_factor', 'min_level', 'reorder_level'])
+      .select(['id', 'name', 'kind', 'hsn_sac', 'uqc', 'alt_uqc', 'alt_factor', 'min_level', 'reorder_level', 'upc', 'ean', 'isbn'])
       .where('id', '=', id)
       .where('org_id', '=', orgId)
       .executeTakeFirst();
@@ -226,6 +238,13 @@ export const PATCH = route(
     });
     await checkGroup(orgId, input.stockGroupId);
     await checkLinks(orgId, input);
+    // Only a code being changed is checked: an item that already shares one (from an
+    // import, or from before this check) can still be edited, and is listed as a
+    // choice when that code is scanned.
+    const changed = (v: string | null | undefined, was: string | null) => (v && v !== was ? v : null);
+    await checkBarcodes(orgId, id, {
+      upc: changed(code(input.upc), existing.upc), ean: changed(code(input.ean), existing.ean), isbn: changed(code(input.isbn), existing.isbn),
+    });
 
     if (input.isArchived) {
       // Archiving an item used on a document that is still open would leave
