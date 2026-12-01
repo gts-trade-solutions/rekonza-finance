@@ -7,6 +7,12 @@
 //
 //   BASE=http://localhost:5001 npx tsx scripts/demo-snapshot.ts
 //
+// DEMO_AS_OF=YYYY-MM-DD: the book was seeded as at an earlier day (the seed
+// cannot build it on the 1st of a month), so the browser is set to that day
+// too, and so are the dates this script builds: the dashboard's "this month"
+// and every date a screen asks for are the book's, not an empty new month. Run
+// the server with the same day as its clock.
+//
 // Record the assistant's lookups alongside it (scripts/demo-ai-snapshot.ts),
 // so the AI on the online demo quotes the figures the screens show.
 
@@ -15,6 +21,39 @@ import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs
 import path from 'node:path';
 import { chromium, type Page } from 'playwright';
 import { snapshotQuery, SNAPSHOT_DIR, type SnapshotManifest } from '../lib/demo-snapshot';
+
+/**
+ * Moves the clock by whole days, keeping the time of day: the same script in
+ * Node and in the page. A plain function, not a subclass, so that UTC, parse
+ * and now are its own (a framework that copies Date's own properties keeps them).
+ */
+const shiftScript = (off: number) => `(() => {
+  const Real = Date;
+  function Shifted(...a) {
+    if (!new.target) return new Real(Real.now() + ${off}).toString();
+    const d = a.length === 0 ? new Real(Real.now() + ${off}) : new Real(...a);
+    if (new.target !== Shifted) Object.setPrototypeOf(d, new.target.prototype);
+    return d;
+  }
+  Shifted.prototype = Real.prototype;
+  Object.defineProperties(Shifted, {
+    now: { value: () => Real.now() + ${off}, writable: true, configurable: true },
+    UTC: { value: Real.UTC, writable: true, configurable: true },
+    parse: { value: Real.parse, writable: true, configurable: true },
+  });
+  globalThis.Date = Shifted;
+})();`;
+
+/** DEMO_AS_OF (above): how far back the book's day is, set before any date below is built. */
+const DAY_SHIFT = (() => {
+  const asOf = process.env.DEMO_AS_OF;
+  if (!asOf) return 0;
+  const now = new Date();
+  const shift = Date.parse(`${asOf}T00:00:00Z`) - Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  if (shift > 0) throw new Error(`DEMO_AS_OF ${asOf} is after today`);
+  return shift;
+})();
+if (DAY_SHIFT) new Function(shiftScript(DAY_SHIFT))();
 
 const BASE = (process.env.BASE || 'http://localhost:5001').replace(/\/$/, '');
 const OUT = path.join(process.cwd(), 'public', SNAPSHOT_DIR);
@@ -286,6 +325,8 @@ async function visit(page: Page, route: string) {
 async function main() {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  // As text, not a function: the TypeScript runner may wrap a function in helpers the page does not have.
+  if (DAY_SHIFT) await context.addInitScript({ content: shiftScript(DAY_SHIFT) });
   const page = await context.newPage();
 
   await page.route(`${BASE}/api/**`, (r) => {
