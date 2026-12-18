@@ -69,23 +69,28 @@ export interface BootstrapOptions {
 }
 
 export async function bootstrap(trx: Trx, options: BootstrapOptions = {}): Promise<IdMap> {
+  // A real business (options.org given) gets only what it gave: a PAN, email or
+  // phone it left out stays empty. Falling back to the demo book's values with
+  // `??` printed the demo PAN and phone on real companies' invoices
+  // (2026-12-18), since a missing PAN arrives as null.
+  const real = options.org;
   const org = await trx
     .insertInto('organizations')
     .values({
-      name: options.org?.name ?? SEED_ORG.name,
-      legal_name: options.org?.name ?? SEED_ORG.name,
-      pan: options.org?.pan ?? SEED_ORG.pan,
-      gst_registration_type: options.org?.gstRegistrationType ?? SEED_ORG.gstRegistrationType,
+      name: real ? real.name : SEED_ORG.name,
+      legal_name: real ? real.name : SEED_ORG.name,
+      pan: real ? real.pan ?? null : SEED_ORG.pan,
+      gst_registration_type: real ? real.gstRegistrationType ?? 'unregistered' : SEED_ORG.gstRegistrationType,
       // Aggregate turnover is not known at sign-up, and claiming a business is
       // above the e-invoicing threshold when it is not would put mandatory
       // banners in front of somebody who does not need them. It starts false
       // and is set in settings.
-      aato_above_5cr: options.org ? 0 : SEED_ORG.aatoAbove5Cr ? 1 : 0,
+      aato_above_5cr: real ? 0 : SEED_ORG.aatoAbove5Cr ? 1 : 0,
       fiscal_year_start_month: 4,
       base_currency: 'INR',
-      address: options.org ? null : SEED_ORG.address,
-      email: options.org?.email ?? SEED_ORG.email,
-      phone: options.org?.phone ?? SEED_ORG.phone,
+      address: real ? null : SEED_ORG.address,
+      email: real ? real.email ?? null : SEED_ORG.email,
+      phone: real ? real.phone ?? null : SEED_ORG.phone,
       onboarded_at: new Date(),
       is_demo: options.isDemo ? 1 : 0,
     })

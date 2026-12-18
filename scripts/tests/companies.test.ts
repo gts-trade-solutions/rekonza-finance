@@ -57,6 +57,13 @@ test('moving between companies, each on its own terms; a new company with the sa
     const made = await createCompany(trx, me, { name: 'Epsilon Pvt Ltd', stateCode: '29', gstin: null });
     const admin = await trx.selectFrom('users').select(['role', 'password_hash']).where('org_id', '=', made.orgId).where('email', '=', email).executeTakeFirstOrThrow();
     assert.deepEqual([admin.role, admin.password_hash], ['admin', 'argon-hash-1'], 'their admin, with the password they use');
+    // Nothing of the demo book's: no PAN or phone given means none printed
+    // (the demo's AAGCR4231F and +91 98400 12345 reached real invoices, 2026-12-18).
+    const profile = await trx.selectFrom('organizations').select(['name', 'legal_name', 'pan', 'phone', 'email', 'address', 'gst_registration_type'])
+      .where('id', '=', made.orgId).executeTakeFirstOrThrow();
+    assert.deepEqual(profile, {
+      name: 'Epsilon Pvt Ltd', legal_name: 'Epsilon Pvt Ltd', pan: null, phone: null, email, address: null, gst_registration_type: 'unregistered',
+    });
 
     // Sales in Alpha and Beta; Gamma's staff role sees no statements, so it is left out.
     const customer = async (orgId: number) => Number((await trx.insertInto('contacts').values({ org_id: orgId, kind: 'customer', display_name: 'Buyer', state_code: '33', gst_treatment: 'unregistered' } as never).executeTakeFirstOrThrow()).insertId);
@@ -72,6 +79,9 @@ test('moving between companies, each on its own terms; a new company with the sa
     assert.deepEqual([all.totalIncome.by[String(a.orgId)], all.totalIncome.by[String(b.orgId)]], [10_000_00, 4_000_00]);
     const sales = all.income.find((r) => r.total === 14_000_00);
     assert.ok(sales, 'one sales line, the two companies side by side');
+    const withPan = await createCompany(trx, me, { name: 'Zeta LLP', stateCode: '33', gstin: '33ZZTPZ9876Q1Z2' });
+    const zeta = await trx.selectFrom('organizations').select(['pan', 'gst_registration_type']).where('id', '=', withPan.orgId).executeTakeFirstOrThrow();
+    assert.deepEqual(zeta, { pan: 'ZZTPZ9876Q', gst_registration_type: 'regular' }, 'a PAN read from the GSTIN it gave is kept');
   });
 });
 
