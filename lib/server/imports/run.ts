@@ -735,21 +735,26 @@ async function billLineOf(trx: Trx, ctx: ImportContext, l: Lookups, book: Master
 }
 
 /**
- * The supplier's figures for a bill, read two ways: each line's own amounts
- * (summed; a bill-level figure on its first line alone reads the same), and,
- * when every row repeats the same amounts, the bill's figures written on each
- * of its lines (as many exports do), taken once.
+ * The supplier's figures for a bill, read three ways: each line's own amounts
+ * (summed; a bill-level figure on its first line alone reads the same); when
+ * every row repeats the same amounts, the bill's figures written on each of
+ * its lines (as many exports do), taken once; and, as GSTR-2B and most
+ * purchase registers lay a bill on two GST rates out, each line's tax with the
+ * bill's invoice value repeated on every row, that value taken once.
  */
-function supplierFiguresOf(rows: Row[]): { perLine: SupplierFigures | null; repeated: SupplierFigures | null } {
+function supplierFiguresOf(rows: Row[]): { perLine: SupplierFigures | null; repeated: SupplierFigures | null; valueOnce: SupplierFigures | null } {
   const cols = [...TAX_HEADS, ['invoice_value', 'Invoice value'] as const];
   const cells = cols.map(([k, label]) => rows.map((r) => paise(r[k], label)));
-  if (cells.every((c) => c.every((v) => v === null))) return { perLine: null, repeated: null };
+  if (cells.every((c) => c.every((v) => v === null))) return { perLine: null, repeated: null, valueOnce: null };
   const sum = (c: (number | null)[]) => (c.every((v) => v === null) ? null : c.reduce<number>((t, v) => t + (v ?? 0), 0));
-  const fig = (pick: (c: (number | null)[]) => number | null): SupplierFigures => ({
-    igstPaise: pick(cells[0]), cgstPaise: pick(cells[1]), sgstPaise: pick(cells[2]), cessPaise: pick(cells[3]), invoiceValuePaise: pick(cells[4]),
+  const fig = (pick: (c: (number | null)[], i: number) => number | null): SupplierFigures => ({
+    igstPaise: pick(cells[0], 0), cgstPaise: pick(cells[1], 1), sgstPaise: pick(cells[2], 2), cessPaise: pick(cells[3], 3), invoiceValuePaise: pick(cells[4], 4),
   });
-  const same = rows.length > 1 && cells.every((c) => c.every((v) => v === c[0]));
-  return { perLine: fig(sum), repeated: same ? fig((c) => c[0]) : null };
+  const repeats = (c: (number | null)[]) => rows.length > 1 && c.every((v) => v === c[0]);
+  const same = cells.every(repeats);
+  const value = cells[4];
+  const valueOnce = rows.length > 1 && value[0] !== null && repeats(value) ? fig((c, i) => (i === 4 ? c[0] : sum(c))) : null;
+  return { perLine: fig(sum), repeated: same ? fig((c) => c[0]) : null, valueOnce };
 }
 
 const bills: GroupHandler = async (trx, ctx, l, rows) => {
@@ -786,12 +791,12 @@ const bills: GroupHandler = async (trx, ctx, l, rows) => {
     // A look-alike of another bill is imported only with the file's reason (services/bill-duplicates.ts).
     duplicateReason: opt(rows[0].duplicate_reason),
   };
-  const { perLine, repeated } = supplierFiguresOf(rows);
+  const { perLine, repeated, valueOnce } = supplierFiguresOf(rows);
   // Figures repeated on every row are most likely the bill's own, written on
-  // each line: tried first, then as each line's. The supplier-figures check
-  // runs before createBill writes anything, so a reading it refuses leaves
-  // nothing to undo.
-  const readings = [repeated, perLine].filter((f): f is SupplierFigures => !!f);
+  // each line: tried first; then each line's tax with the invoice value once;
+  // then everything as each line's. The supplier-figures check runs before
+  // createBill writes anything, so a reading it refuses leaves nothing to undo.
+  const readings = [repeated, valueOnce, perLine].filter((f): f is SupplierFigures => !!f);
   let done: Awaited<ReturnType<typeof createBill>> | null = null;
   let firstErr: unknown = null;
   for (const supplierFigures of readings.length ? readings : [null]) {
@@ -835,6 +840,25 @@ const CASH_WORDS = /^(cash|cash\s*-?\s*in\s*-?\s*hand|petty\s+cash|cash\s+accoun
 /** Tally's voucher types that are not expenses: brought in by their own imports instead. */
 const NOT_EXPENSE_VOUCHER = /\b(sales?|purchases?|receipts?|credit\s+notes?|debit\s+notes?|stock|delivery|receipt\s+note|orders?|physical|memorandum|reversing)\b/i;
 
+/** A voucher's lines by day, when each day's lines are a voucher that balances on its own; else all of them, as one. */
+function byDay(rows: Row[]): Row[][] {
+  const days = new Map<string, Row[]>();
+  for (const r of rows) days.set(dayOf(r.date), [...(days.get(dayOf(r.date)) ?? []), r]);
+  if (days.size < 2 || days.has('')) return [rows];
+  try {
+    const balanced = [...days.values()].every((part) => part.length >= 2 &&
+      part.reduce((t, r) => t + (paise(r.debit, 'Debit') ?? 0) - (paise(r.credit, 'Credit') ?? 0), 0) === 0);
+    return balanced ? [...days.values()] : [rows];
+  } catch {
+    return [rows];
+  }
+}
+
+/** A Contra moves money between bank and cash accounts, and nothing else. */
+const CONTRA = /\bcontra\b/i;
+/** A row's date as the import reads it, for telling vouchers apart; as written when it does not read (the voucher then names the problem). */
+const dayOf = (v: unknown) => { try { return str(v) ? date(v, 'Date') : ''; } catch { return str(v); } };
+
 const expenseVouchers: GroupHandler = async (trx, ctx, l, rows) => {
   const vno = str(rows[0].voucher_no);
   const when = date(rows[0].date, 'Date');
@@ -845,7 +869,8 @@ const expenseVouchers: GroupHandler = async (trx, ctx, l, rows) => {
     fail(`A ${vtype} voucher is not an expense voucher: import sales as invoices, purchases as bills and receipts as payments received (or bring them from Tally's vouchers).`, 'Voucher type', vtype);
   }
   if (rows.length < 2) fail('A voucher needs at least two lines: what was spent, and where the money came from or who is owed it.', 'Account', rows[0].account);
-  const memoBase = `Expense voucher ${vno}`.slice(0, 120);
+  // A Payment 1 and a Journal 1 of one day are two vouchers: the type is in the memo, but for a journal, what an expense voucher is.
+  const memoBase = `Expense voucher ${vtype && !/^journal$/i.test(vtype) ? `${vtype} ` : ''}${vno}`.slice(0, 120);
   // The same voucher already posted (this file, or an earlier one, imported
   // twice): found by its number and date, unless it was reversed since.
   const twin = await sql<{ entry_no: number }>`
@@ -925,6 +950,8 @@ const expenseVouchers: GroupHandler = async (trx, ctx, l, rows) => {
         accountId = acctOf(CODE.CASH).id;
       } else if (await findParty(trx, book, name)) {
         await owed(name, null);
+      } else if (CONTRA.test(vtype)) {
+        fail(`"${name}" is not one of your bank or cash accounts. A Contra voucher only moves money between them, so nothing is made from it: add the bank account first (Banking), with this name.`, 'Account', name);
       } else if (side === 'debit') {
         const a = await viaMasters(() => findOrMakeExpenseAccount(trx, book, name, `Made by the expense vouchers import (voucher ${vno})`), { Account: 'Account' });
         if (a.made) made.accounts.push(a);
@@ -1048,12 +1075,18 @@ export async function runImport(trx: Trx, ctx: ImportContext, kind: ImportKind, 
   // Tally's Day Book writes a voucher's number and date on its first line only:
   // a line with neither carries on the voucher above it. Its closing Total
   // line is a sum, not a voucher line.
+  // A line that repeats the voucher's number but leaves its type or date blank
+  // is the same voucher too.
   if (kind === 'expense-vouchers') {
     let last: Row | null = null;
     rows = rows.filter((r) => str(r.voucher_no) || !/^(grand\s+)?totals?$/i.test(str(r.account))).map((r) => {
-      if (!str(r.voucher_no) && !str(r.date) && last) return { ...r, voucher_no: last.voucher_no, date: last.date };
-      last = r;
-      return r;
+      let row = r;
+      if (!str(r.voucher_no) && !str(r.date) && last) row = { ...r, voucher_no: last.voucher_no, date: last.date, voucher_type: str(r.voucher_type) || last.voucher_type };
+      else if (last && str(r.voucher_no) === str(last.voucher_no)) {
+        row = { ...r, date: str(r.date) || last.date, voucher_type: str(r.voucher_type) || last.voucher_type };
+      }
+      last = row;
+      return row;
     });
   }
 
@@ -1142,8 +1175,11 @@ export async function runImport(trx: Trx, ctx: ImportContext, kind: ImportKind, 
     const by = t.groupBy!;
     const groups = new Map<string, { first: number; rows: Row[]; blank: boolean }>();
     rows.forEach((r, i) => {
-      // A bill number is the supplier's, so two suppliers may share one.
-      const key = kind === 'bills' ? `${str(r.vendor).toLowerCase()}|${str(r[by])}` : str(r[by]);
+      // A bill number is the supplier's, so two suppliers may share one. Tally
+      // numbers each voucher type from 1: a Payment 1 and a Journal 1 are two vouchers.
+      const key = kind === 'bills' ? `${str(r.vendor).toLowerCase()}|${str(r[by])}`
+        : kind === 'expense-vouchers' ? `${str(r.voucher_type).toLowerCase()}|${str(r[by])}`
+          : str(r[by]);
       const g = groups.get(key) ?? { first: i, rows: [], blank: false };
       g.rows.push(r);
       if (blank.has(i)) g.blank = true;
@@ -1151,7 +1187,13 @@ export async function runImport(trx: Trx, ctx: ImportContext, kind: ImportKind, 
     });
     for (const g of groups.values()) {
       if (g.blank) continue;
-      await attempt(rowNo(g.first), () => grouped(trx, ctx, l, g.rows), str(g.rows[0][by]) || undefined);
+      // Tally numbers each year from 1 again: a Journal 1 of each year, each
+      // balancing on its own day, is two vouchers. One whose lines balance only
+      // together is one voucher with a date mistyped, and is named so.
+      const parts = kind === 'expense-vouchers' ? byDay(g.rows) : [g.rows];
+      for (const part of parts) {
+        await attempt(rowNo(part === g.rows ? g.first : rows.indexOf(part[0])), () => grouped(trx, ctx, l, part), str(part[0][by]) || undefined);
+      }
     }
     // What the documents made on the way, so the check shows it before anything is kept.
     if (l.made.vendors.length) out.notes.push(`Vendors not in your books, made from the file: ${listed(l.made.vendors)}.`);

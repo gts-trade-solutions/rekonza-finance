@@ -193,6 +193,24 @@ test("the bill's figures written on each of its lines are taken once", async () 
   });
 });
 
+test('a bill on two GST rates, laid out as GSTR-2B does: each line its own tax, the invoice value on every row', async () => {
+  await withBook(async (trx, ctx) => {
+    const row = { bill_no: 'MR/9', date: '2026-07-06', vendor: 'Mixed Rates Co', vendor_gstin: LAKSHMI, qty: '1', invoice_value: '1770' };
+    const out = await runImport(trx, ctx, 'bills', [
+      { ...row, description: 'Brake pads', hsn_sac: '8708', rate: '1000', gst_rate: '18', cgst: '90', sgst: '90' },
+      { ...row, description: 'Lubricant', hsn_sac: '2710', rate: '500', gst_rate: '18', cgst: '45', sgst: '45' },
+    ]);
+    assert.deepEqual(out.errors, []);
+    const bill = (await billOf(trx, ctx.orgId, 'MR/9'))!;
+    assert.deepEqual([Number(bill.subtotal), Number(bill.cgst), Number(bill.total)], [1500, 135, 1770]);
+    // Two lines with the same tax, the value on both rows: read as each line's tax, the value once.
+    const twin = { bill_no: 'MR/10', date: '2026-07-07', vendor: 'Mixed Rates Co', vendor_gstin: LAKSHMI, hsn_sac: '8708', qty: '1', rate: '500', gst_rate: '18', cgst: '45', sgst: '45', invoice_value: '1180' };
+    const again = await runImport(trx, ctx, 'bills', [{ ...twin, description: 'Left' }, { ...twin, description: 'Right' }]);
+    assert.deepEqual(again.errors, []);
+    assert.equal(Number((await billOf(trx, ctx.orgId, 'MR/10'))!.total), 1180);
+  });
+});
+
 test('a check run, thrown away, leaves no vendor; Skip Duplicates leaves a bill already in', async () => {
   await withBook(async (trx, ctx) => {
     const file = [{ bill_no: 'CK/1', date: '2026-05-04', vendor: 'Check Vendor', vendor_gstin: SAKTHI, item: 'Steel rod', hsn_sac: '7214', qty: '1', rate: '100', gst_rate: '18' }];

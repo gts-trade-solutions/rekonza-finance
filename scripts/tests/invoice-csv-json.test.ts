@@ -17,6 +17,10 @@ import {
   toEinvoice, toGstr1, toPlainJson, type ConvDoc, type Seller,
 } from '../../lib/imports/invoice-csv-json';
 
+/** The portal's JSON, read loosely: the tests check its keys as the GST portal names them. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Portal = any;
+
 /** A valid GSTIN from its first 14 characters: the check character worked out. */
 const gstin = (base: string) => {
   const c = [...'0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'].find((ch) => isValidGstin(base + ch));
@@ -229,7 +233,7 @@ test('credit notes written with negative amounts read as notes of those amounts'
 
 test('GSTR-1: each document in its table, the HSN summary split, the documents issued counted', () => {
   const r = read(csv(csvJsonTemplate('33')));
-  const g = toGstr1(r.docs, { gstin: SELLER.gstin, month: '2026-12' }) as Record<string, any>;
+  const g = toGstr1(r.docs, { gstin: SELLER.gstin, month: '2026-12' }) as Portal;
   assert.equal(g.gstin, SELLER.gstin);
   assert.equal(g.fp, '122026');
   assert.deepEqual(Object.keys(g).sort(), ['b2b', 'b2cs', 'cdnr', 'doc_issue', 'exp', 'fp', 'gstin', 'hsn'].sort());
@@ -243,20 +247,20 @@ test('GSTR-1: each document in its table, the HSN summary split, the documents i
   assert.equal(g.cdnr[0].nt[0].ntty, 'C');
   assert.equal(g.cdnr[0].nt[0].val, 1003);
   // HSN, net of the credit note: 4 brake pad sets less 1 returned.
-  const pads = g.hsn.hsn_b2b.find((h: any) => h.hsn_sc === '87083000');
+  const pads = g.hsn.hsn_b2b.find((h: Portal) => h.hsn_sc === '87083000');
   assert.equal(pads.qty, 3);
   assert.equal(pads.txval, 2550);
-  const fitting = g.hsn.hsn_b2b.find((h: any) => h.hsn_sc === '998714');
+  const fitting = g.hsn.hsn_b2b.find((h: Portal) => h.hsn_sc === '998714');
   assert.equal(fitting.uqc, 'NA', 'a service has no unit');
   assert.equal(fitting.qty, 0);
-  assert.ok(g.hsn.hsn_b2c.some((h: any) => h.hsn_sc === '27101980'));
-  assert.deepEqual(g.doc_issue.doc_det.map((d: any) => [d.doc_num, d.docs[0].from, d.docs[0].to, d.docs[0].totnum]), [
+  assert.ok(g.hsn.hsn_b2c.some((h: Portal) => h.hsn_sc === '27101980'));
+  assert.deepEqual(g.doc_issue.doc_det.map((d: Portal) => [d.doc_num, d.docs[0].from, d.docs[0].to, d.docs[0].totnum]), [
     [1, 'INV/26-27/0001', 'INV/26-27/0003', 3],
     [5, 'CN/26-27/0001', 'CN/26-27/0001', 1],
   ]);
   // Before May 2025 the HSN table was one list.
   const old = read(grid([['Invoice number', 'Date', 'HSN/SAC', 'Rate', 'GST rate'], ['O1', '2025-04-10', '8708', '100', '18']]));
-  assert.ok((toGstr1(old.docs, { gstin: SELLER.gstin, month: '2025-04' }) as any).hsn.data);
+  assert.ok((toGstr1(old.docs, { gstin: SELLER.gstin, month: '2025-04' }) as Portal).hsn.data);
 });
 
 test('GSTR-1: B2CL above the limit, its credit note in CDNUR, nil and exempt in table 8, cancelled counted only', () => {
@@ -270,23 +274,23 @@ test('GSTR-1: B2CL above the limit, its credit note in CDNUR, nil and exempt in 
     ['LC1', 'Credit note', '2026-12-09', 'KA', '8708', '1', '10000', '18', '', 'L1', ''],
   ]));
   assert.deepEqual(r.problems, []);
-  const g = toGstr1(r.docs, { gstin: SELLER.gstin, month: '2026-12' }) as Record<string, any>;
+  const g = toGstr1(r.docs, { gstin: SELLER.gstin, month: '2026-12' }) as Portal;
   assert.equal(g.b2cl[0].pos, '29');
-  assert.deepEqual(g.b2cl[0].inv.map((i: any) => i.inum), ['L1'], 'a ₹50,000 consumer sale stays in B2CS');
+  assert.deepEqual(g.b2cl[0].inv.map((i: Portal) => i.inum), ['L1'], 'a ₹50,000 consumer sale stays in B2CS');
   assert.deepEqual(g.b2cl[0].inv[0].itms[0].itm_det, { rt: 18, txval: 150000, iamt: 27000, csamt: 0 });
   assert.equal(g.b2cs[0].txval, 50000);
   assert.deepEqual(g.cdnur, [{ typ: 'B2CL', ntty: 'C', nt_num: 'LC1', nt_dt: '09-12-2026', val: 11800, pos: '29', itms: [{ num: 1, itm_det: { rt: 18, txval: 10000, iamt: 1800, csamt: 0 } }] }]);
   assert.deepEqual(g.nil.inv, [{ sply_ty: 'INTRAB2C', nil_amt: 500, expt_amt: 1000, ngsup_amt: 0 }]);
-  const series = g.doc_issue.doc_det.find((d: any) => d.doc_num === 1).docs;
-  assert.equal(series.reduce((t: number, s: any) => t + s.cancel, 0), 1, 'the cancelled invoice is counted in table 13');
-  assert.ok(!JSON.stringify(g.b2cs).includes('X1') && g.b2cs.every((b: any) => b.pos !== '33' || b.txval !== 100), 'and left out of the tables');
+  const series = g.doc_issue.doc_det.find((d: Portal) => d.doc_num === 1).docs;
+  assert.equal(series.reduce((t: number, s: Portal) => t + s.cancel, 0), 1, 'the cancelled invoice is counted in table 13');
+  assert.ok(!JSON.stringify(g.b2cs).includes('X1') && g.b2cs.every((b: Portal) => b.pos !== '33' || b.txval !== 100), 'and left out of the tables');
 });
 
 test('GSTR-1 holds only the chosen month’s documents', () => {
   const r = read(grid([['Invoice number', 'Date', 'Customer GSTIN', 'Rate', 'GST rate'], ['M1', '2026-11-30', TN_BUYER, '100', '18'], ['M2', '2026-12-01', TN_BUYER, '100', '18']]));
   assert.deepEqual(monthsOf(r.docs).map((m) => m.month), ['2026-12', '2026-11']);
-  const nov = toGstr1(r.docs, { gstin: SELLER.gstin, month: '2026-11' }) as any;
-  assert.deepEqual(nov.b2b[0].inv.map((i: any) => i.inum), ['M1']);
+  const nov = toGstr1(r.docs, { gstin: SELLER.gstin, month: '2026-11' }) as Portal;
+  assert.deepEqual(nov.b2b[0].inv.map((i: Portal) => i.inum), ['M1']);
   assert.equal(nov.fp, '112026');
 });
 
@@ -331,8 +335,8 @@ test('e-invoice: SEZ with IGST and deemed exports are named as the file says; a 
   assert.equal(s.ValDtls.RndOffAmt, -0.47, '1,000.40 + 180.07 = 1,180.47, billed as 1,180');
   assert.equal(s.ValDtls.TotInvVal, 1180);
   assert.equal(toEinvoice(doc(r.docs, 'D1'), SELLER).TranDtls.SupTyp, 'DEXP');
-  const g = toGstr1(r.docs, { gstin: SELLER.gstin, month: '2026-12' }) as any;
-  assert.deepEqual(g.b2b.flatMap((b: any) => b.inv.map((i: any) => i.inv_typ)).sort(), ['DE', 'SEWP']);
+  const g = toGstr1(r.docs, { gstin: SELLER.gstin, month: '2026-12' }) as Portal;
+  assert.deepEqual(g.b2b.flatMap((b: Portal) => b.inv.map((i: Portal) => i.inv_typ)).sort(), ['DE', 'SEWP']);
 });
 
 test('e-invoice: what the IRP would refuse is named', () => {
@@ -356,7 +360,7 @@ test('a customer the books know fills the address the file leaves out, and the G
 
 test('plain JSON goes back in through Settings → Import: invoices and credit notes', () => {
   const r = read(csv(csvJsonTemplate('33')));
-  const json = toPlainJson(r.docs, { source: 'x.csv', seller: SELLER }) as Record<string, any>;
+  const json = toPlainJson(r.docs, { source: 'x.csv', seller: SELLER }) as Portal;
   assert.equal(json.format, 'rekonza-invoices');
   assert.equal(json.invoices.length, 3);
   assert.equal(json.credit_notes.length, 1);

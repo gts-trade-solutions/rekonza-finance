@@ -326,6 +326,118 @@ test("a connected company's sales and receipts come in as invoices and payments,
   });
 });
 
+test('vouchers alone, the independent check: Tally\'s Cash ledger, numbers met again, a renumbered invoice paid, a debit note on an asset, paise kept', async () => {
+  await withFixture(async (f) => {
+    // A book as made here: its till is "Cash in Hand", Tally's is "Cash".
+    await f.trx.insertInto('bank_accounts').values([
+      { org_id: f.orgId, kind: 'bank', name: 'HDFC Current', ledger_account_id: f.acc[CODE.BANK_DEFAULT], opening_balance: '0.0000' },
+      { org_id: f.orgId, kind: 'cash', name: 'Cash in Hand', ledger_account_id: f.acc[CODE.CASH], opening_balance: '0.0000' },
+    ]).execute();
+    await f.trx.insertInto('accounts').values([
+      { org_id: f.orgId, code: '1810', name: 'Office Equipment', type: 'asset' },
+      { org_id: f.orgId, code: '6640', name: 'Freight Inward', type: 'expense' },
+    ]).execute();
+    // A maker-checker rule on credit notes here: one issued in Tally was approved there, and is not held.
+    await f.trx.insertInto('approval_rules').values({ org_id: f.orgId, document_type: 'credit_note', threshold_amount: '50.0000', approver_role: 'admin', is_active: 1 } as never).execute();
+    const K = 'Kaveri Motors';
+    const L = 'Lakshmi Auto Components';
+    const LONG = 'RIPL/2026-27/00001'; // 18 characters: not a GST invoice number
+    const xml = envelope([
+      voucher({ guid: 'c1', type: 'Sales', no: '1', date: '2026-06-01', party: 'Cash',
+        body: entry('Cash', 590) + entry('Service Charges', -500) + entry('CGST', -45) + entry('SGST', -45) }),
+      voucher({ guid: 's2', type: 'Sales', no: LONG, date: '2026-06-02', party: K,
+        body: entry(K, 1_180, bills([[LONG, 'New Ref', 1_180]])) + entry('Service Charges', -1_000) + entry('CGST', -90) + entry('SGST', -90) }),
+      // Two credit-note types, each numbered from 1; and one in paise.
+      voucher({ guid: 'n1', type: 'Credit Note', no: '1', date: '2026-06-15', party: K,
+        body: entry('Service Charges', 100) + entry('CGST', 9) + entry('SGST', 9) + entry(K, -118) }),
+      voucher({ guid: 'n2', type: 'Credit Note', no: '1', date: '2026-06-20', party: K,
+        body: entry('Service Charges', 50) + entry('CGST', 4.5) + entry('SGST', 4.5) + entry(K, -59) }),
+      voucher({ guid: 'n3', type: 'Credit Note', no: '2', date: '2026-06-21', party: K,
+        body: entry('Service Charges', 100.4) + entry('CGST', 9.04) + entry('SGST', 9.04) + entry(K, -118.48) }),
+      // A supplier's number used twice: the same bill again, and a new year's bill 12.
+      voucher({ guid: 'p1', type: 'Purchase', no: '12', date: '2026-06-05', party: L,
+        body: entry('Purchase @ 18%', 500) + entry('Input CGST', 45) + entry('Input SGST', 45) + entry(L, -590) }),
+      voucher({ guid: 'p1-again', type: 'Purchase', no: '12', date: '2026-06-05', party: L,
+        body: entry('Purchase @ 18%', 500) + entry('Input CGST', 45) + entry('Input SGST', 45) + entry(L, -590) }),
+      voucher({ guid: 'p2', type: 'Purchase', no: '12', date: '2026-07-25', party: L,
+        body: entry('Purchase @ 18%', 1_000) + entry('Input CGST', 90) + entry('Input SGST', 90) + entry(L, -1_180) }),
+      // "Accessories" has cess in it, and is not cess.
+      voucher({ guid: 'p3', type: 'Purchase', no: '13', date: '2026-06-07', party: L,
+        body: entry('Computer Accessories', 1_000) + entry('Input CGST', 90) + entry('Input SGST', 90) + entry(L, -1_180) }),
+      // Debit notes: one takes back an asset (a journal entry), one a freight cost (a vendor credit, said so).
+      voucher({ guid: 'd1', type: 'Debit Note', no: 'DN/1', date: '2026-06-18', party: L,
+        body: entry(L, 1_180) + entry('Office Equipment', -1_000) + entry('Input CGST', -90) + entry('Input SGST', -90) }),
+      voucher({ guid: 'd2', type: 'Debit Note', no: 'DN/2', date: '2026-06-19', party: L,
+        body: entry(L, 118) + entry('Freight Inward', -100) + entry('Input CGST', -9) + entry('Input SGST', -9) }),
+    ]);
+    const outs = await importTallyFileVouchers(f.trx, ctx(f), parseTallyFiles([xml]).vouchers);
+    assert.deepEqual(errorsOf(outs), []);
+    assert.equal(part(outs, 'Sales invoices')?.created, 2);
+    assert.equal(part(outs, 'Credit notes')?.created, 3, 'a number met again is given the next one, not the end of the import');
+    assert.equal(part(outs, 'Purchase bills')?.created, 2);
+    assert.equal(part(outs, 'Vendor credits')?.created, 1);
+    const journals = part(outs, 'Journal entries')!;
+    assert.equal(journals.created, 2, "the new year's bill 12 and the debit note on the asset");
+    const said = outs.flatMap((o) => o.notes).join('\n');
+    assert.match(said, /Purchase 12 of 2026-07-25: the supplier's bill number 12 is already on another of their bills here/);
+    assert.match(said, /DN\/1 of 2026-06-18: it credits Office Equipment \(asset\)/);
+    assert.match(said, /so they were left out: Purchase 12 of 2026-06-05 \(bill 12 is already in your books as /);
+    assert.match(said, /Tally credited Freight Inward; the vendor credit takes it back out of Purchases/);
+    assert.match(said, /Tally's number 1 is already used here, so it was given the next number/);
+    assert.match(said, /Not in your books, so made from the vouchers: customers Kaveri Motors; suppliers Lakshmi Auto Components; expense heads Purchase @ 18%, Computer Accessories; income heads Service Charges/);
+
+    // Tally's Cash is the till: a cash sale, and no customer called Cash.
+    assert.equal((await f.trx.selectFrom('contacts').select('id').where('org_id', '=', f.orgId).where('display_name', '=', 'Cash').execute()).length, 0);
+    const sale = await f.trx.selectFrom('invoices as i').innerJoin('contacts as c', 'c.id', 'i.customer_id').select(['c.display_name', 'i.status'])
+      .where('i.org_id', '=', f.orgId).where('i.total', '=', '590.0000').executeTakeFirstOrThrow();
+    assert.deepEqual([sale.display_name, sale.status], ['Cash Sales', 'paid']);
+
+    const accessories = await f.trx.selectFrom('accounts').select('type').where('org_id', '=', f.orgId).where('name', '=', 'Computer Accessories').executeTakeFirstOrThrow();
+    assert.equal(accessories.type, 'expense');
+    const net = async (code: string) => Number((await sql<{ v: string }>`
+      SELECT COALESCE(SUM(debit - credit), 0) AS v FROM journal_lines WHERE org_id = ${f.orgId} AND account_id = ${f.acc[code]}`.execute(f.trx)).rows[0].v);
+    assert.equal(await net(CODE.ITC_CESS), 0, 'nothing went to input cess');
+
+    const notes = await f.trx.selectFrom('credit_notes').select(['number', 'total', 'notes']).where('org_id', '=', f.orgId).orderBy('id').execute();
+    assert.deepEqual(notes.map((n) => money(n.total)), [118, 59, 118.48], 'kept to the paisa');
+    assert.equal(notes[0].number, '1');
+    assert.notEqual(notes[1].number, '1');
+    const equipment = Number((await sql<{ v: string }>`
+      SELECT COALESCE(SUM(debit - credit), 0) AS v FROM journal_lines jl JOIN accounts a ON a.id = jl.account_id
+       WHERE jl.org_id = ${f.orgId} AND a.name = 'Office Equipment'`.execute(f.trx)).rows[0].v);
+    assert.equal(equipment, -1_000, 'the asset came down, as in Tally');
+
+    // The renumbered invoice, paid in a later upload against Tally's number.
+    const renumbered = await f.trx.selectFrom('invoices').select(['id', 'number', 'status']).where('org_id', '=', f.orgId).where('total', '=', '1180.0000').executeTakeFirstOrThrow();
+    assert.notEqual(renumbered.number, LONG);
+    const receipt = envelope([voucher({ guid: 'r1', type: 'Receipt', no: '1', date: '2026-06-30', party: K,
+      body: entry('HDFC Current', 1_180) + entry(K, -1_180, bills([[LONG, 'Agst Ref', 1_180]])) })]);
+    const paid = await importTallyFileVouchers(f.trx, ctx(f), parseTallyFiles([receipt]).vouchers);
+    assert.deepEqual(errorsOf(paid), []);
+    assert.equal(part(paid, 'Payments received')?.created, 1);
+    const after = await f.trx.selectFrom('invoices').select('status').where('id', '=', renumbered.id).executeTakeFirstOrThrow();
+    assert.equal(after.status, 'paid');
+    assert.ok((await verifyLedgerBalances(f.trx, f.orgId)).balanced);
+  });
+});
+
+test('a reference that names nothing here settles the oldest the party owes, as Tally\'s balance has it', async () => {
+  await withFixture(async (f) => {
+    await f.trx.insertInto('bank_accounts').values({ org_id: f.orgId, kind: 'bank', name: 'HDFC Current', ledger_account_id: f.acc[CODE.BANK_DEFAULT], opening_balance: '0.0000' }).execute();
+    const K = 'Kaveri Motors';
+    const xml = envelope([
+      voucher({ guid: 's1', type: 'Sales', no: 'A1', date: '2026-06-01', party: K,
+        body: entry(K, 1_180) + entry('Service Charges', -1_000) + entry('CGST', -90) + entry('SGST', -90) }),
+      voucher({ guid: 'r1', type: 'Receipt', no: '1', date: '2026-06-30', party: K,
+        body: entry('HDFC Current', 1_000) + entry(K, -1_000, bills([['OLD/77', 'Agst Ref', 1_000]])) }),
+    ]);
+    const outs = await importTallyFileVouchers(f.trx, ctx(f), parseTallyFiles([xml]).vouchers);
+    assert.deepEqual(errorsOf(outs), []);
+    const inv = await f.trx.selectFrom('invoices').select(['status', 'amount_paid']).where('org_id', '=', f.orgId).where('number', '=', 'A1').executeTakeFirstOrThrow();
+    assert.deepEqual([inv.status, money(inv.amount_paid)], ['partially_paid', 1_000]);
+  });
+});
+
 test.after(async () => {
   await db.destroy();
 });

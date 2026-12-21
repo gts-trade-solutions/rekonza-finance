@@ -69,6 +69,8 @@ export interface MasterBook {
     accounts?: Map<string, { id: number; code: string; name: string }>;
     /** Expense heads made by findOrMakeExpenseAccount, by name. */
     madeAccounts?: Map<string, { id: number; code: string; name: string }>;
+    /** HSN / SAC codes ensureHsnCode added in this import (a rolled-back savepoint can take one away again). */
+    madeHsn?: Set<string>;
   };
 }
 
@@ -226,12 +228,20 @@ export async function ensureHsnCode(trx: Trx, book: MasterBook, code: string | n
   // the book prints (Rule 46 and notification 78/2020), a SAC on a service.
   const check = checkHsnCode(code, { digits: book.hsnDigits, kind });
   if (!check.ok) problem('HSN/SAC', code, check.problem ?? `${code} is not an HSN or SAC code.`);
-  if (book.hsn.has(code)) return;
+  const made = (book.cache.madeHsn ??= new Set());
+  if (book.hsn.has(code)) {
+    // On the list before this import, or added by an earlier document of it whose savepoint stood.
+    if (!made.has(code)) return;
+    if (await trx.selectFrom('hsn_codes').select('id').where('org_id', '=', book.orgId).where('code', '=', code).executeTakeFirst()) return;
+    book.hsn.delete(code);
+    made.delete(code);
+  }
   await trx.insertInto('hsn_codes').values({
     org_id: book.orgId, code, kind: code.startsWith('99') ? 'sac' : 'hsn',
     description: description.slice(0, 300) || code, gst_rate_pct: gstRatePct ?? 18, is_active: 1,
   }).execute();
   book.hsn.add(code);
+  made.add(code);
 }
 
 async function itemIndex(trx: Trx, book: MasterBook) {
@@ -364,12 +374,13 @@ export const makeExpenseAccount = findOrMakeExpenseAccount;
  */
 export function taxLedgerCode(name: string, side: 'debit' | 'credit'): string | null {
   const n = name.toLowerCase();
-  const looks = /\b(c|s|ut|i)gst\b|cess|\btds\b|\btcs\b|integrated tax|central tax|state tax|union territory tax/.test(n);
+  const looks = /\b(c|s|ut|i)gst\b|\bcess\b|\btds\b|\btcs\b|integrated tax|central tax|state tax|union territory tax/.test(n);
   if (!looks) return null;
   const input = /input|\bitc\b|credit|receivable/.test(n) || (!/output|payable/.test(n) && side === 'debit');
   if (/\btds\b/.test(n)) return /receivable/.test(n) || (!/payable/.test(n) && side === 'debit') ? CODE.TDS_RECEIVABLE : CODE.TDS_PAYABLE;
   if (/\btcs\b/.test(n)) return /receivable/.test(n) || (!/payable/.test(n) && side === 'debit') ? CODE.TCS_RECEIVABLE : CODE.TCS_PAYABLE;
-  if (/cess/.test(n)) return input ? CODE.ITC_CESS : CODE.GST_CESS;
+  // A whole word: "Computer Accessories" or "Processing Charges" is not cess.
+  if (/\bcess\b/.test(n)) return input ? CODE.ITC_CESS : CODE.GST_CESS;
   if (/\bcgst\b|central tax/.test(n)) return input ? CODE.ITC_CGST : CODE.GST_CGST;
   if (/\b(s|ut)gst\b|state tax|union territory tax/.test(n)) return input ? CODE.ITC_SGST : CODE.GST_SGST;
   if (/\bigst\b|integrated tax/.test(n)) return input ? CODE.ITC_IGST : CODE.GST_IGST;

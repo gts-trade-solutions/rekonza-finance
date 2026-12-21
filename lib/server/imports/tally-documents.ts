@@ -106,7 +106,7 @@ type Role = 'party' | 'bank' | 'cgst' | 'sgst' | 'igst' | 'cess' | 'tds' | 'tcs'
 interface Placed { ledger: string; net: number; role: Role; accountId: number | null; contactId: number | null; code: string | null }
 
 const ROUND = /\bround(ed|ing)?[\s-]*(off|of)\b|\brounding\b/i;
-const TAX_LIKE = /\b(c|s|ut|i)gst\b|cess|\btds\b|\btcs\b|integrated tax|central tax|state tax/i;
+const TAX_LIKE = /\b(c|s|ut|i)gst\b|\bcess\b|\btds\b|\btcs\b|integrated tax|central tax|state tax/i;
 
 const TAX_ROLE: Record<string, Role> = {
   [CODE.GST_CGST]: 'cgst', [CODE.ITC_CGST]: 'cgst', [CODE.GST_SGST]: 'sgst', [CODE.ITC_SGST]: 'sgst',
@@ -131,7 +131,26 @@ export interface DocEnv {
   learnAccount: (ledger: string, accountId: number) => void;
   /** Invoices whose IRN Tally's file did not carry, though e-invoicing applied. */
   noIrn: string[];
+  /** Masters made from the vouchers because the book had none of that name: listed, so they can be checked. */
+  made: { customers: string[]; vendors: string[]; expense: string[]; income: string[] };
+  /**
+   * The bill-wise names this run's sales and purchases opened (Tally's New Ref,
+   * and the voucher number), by party: a receipt or payment later in the same
+   * file settles the document they became, even one given another number here.
+   */
+  refs: Map<string, { type: 'invoice' | 'bill'; id: number }>;
 }
+
+/** What a ledger's group in Tally's masters makes it, or null when no master in the upload names it. */
+export type LedgerGroup = 'debtor' | 'creditor' | 'bank' | 'income' | 'expense' | 'other' | null;
+/**
+ * How Tally's cash and bank ledgers are named. With no master to say what a
+ * ledger is, one named so is never taken for a customer or supplier, nor made
+ * into an expense or income head: a cash sale on such a ledger would otherwise
+ * be an unpaid invoice to a customer called "Cash".
+ */
+const MONEY_NAME = /\b(cash|bank|petty)\b/i;
+const refKey = (contactId: number, name: string) => `${contactId}|${name.trim().toLowerCase()}`;
 
 export async function docEnv(
   trx: Trx, ctx: ImportContext, fileItems: TallyStockItem[],
@@ -152,6 +171,8 @@ export async function docEnv(
     fileItems: new Map(fileItems.map((s) => [s.name.toLowerCase(), s])),
     learnParty, learnAccount,
     noIrn: [],
+    made: { customers: [], vendors: [], expense: [], income: [] },
+    refs: new Map(),
   };
 }
 
@@ -179,15 +200,17 @@ function place(env: DocEnv, v: DocVoucher, resolve: Resolver): Placed[] {
  * chart lacks. Outside the document's savepoint, so a voucher that falls back
  * to a journal entry still finds them.
  */
-export async function prepareMasters(trx: Trx, env: DocEnv, v: DocVoucher, resolve: Resolver, partyGroup: (ledger: string) => 'debtor' | 'creditor' | 'other' | null) {
+export async function prepareMasters(trx: Trx, env: DocEnv, v: DocVoucher, resolve: Resolver, partyGroup: (ledger: string) => LedgerGroup) {
   const trade = v.baseType === 'Sales' || v.baseType === 'Purchase' || v.baseType === 'Credit Note' || v.baseType === 'Debit Note';
   if (!trade) return;
   const party = v.party?.trim();
   if (party) {
     const line = v.lines.find((l) => l.ledger.toLowerCase() === party.toLowerCase());
     const group = partyGroup(party);
-    // A ledger the masters place elsewhere (Cash, a bank, an expense) is not a party.
-    if (line && !resolve(party, v, line) && (group === 'debtor' || group === 'creditor' || group === null)) {
+    // A ledger the masters place elsewhere (Cash, a bank, an expense) is not a
+    // party; nor, when no master says, is one named like a cash or bank ledger.
+    const partyLike = group === 'debtor' || group === 'creditor' || (group === null && !MONEY_NAME.test(party));
+    if (line && !resolve(party, v, line) && partyLike) {
       const want = group === 'debtor' ? 'customer' : group === 'creditor' ? 'vendor'
         : v.baseType === 'Sales' || v.baseType === 'Credit Note' ? 'customer' : 'vendor';
       try {
@@ -195,6 +218,7 @@ export async function prepareMasters(trx: Trx, env: DocEnv, v: DocVoucher, resol
           name: party, gstin: v.partyGstin, stateCode: v.placeOfSupply ? readStateCode(v.placeOfSupply) : null,
         });
         env.learnParty(party, p.id, want === 'customer');
+        if (p.made) env.made[want === 'customer' ? 'customers' : 'vendors'].push(p.name);
       } catch (err) {
         if (!(err instanceof MasterProblem)) throw err;
         // Left as it is: the journal entry names what is missing.
@@ -208,11 +232,16 @@ export async function prepareMasters(trx: Trx, env: DocEnv, v: DocVoucher, resol
     // A sale credits its income; a credit note debits it back, and a purchase debits its cost.
     const valueSide = v.baseType === 'Sales' ? l.creditPaise > 0 : l.debitPaise > 0;
     if (!valueSide || l.ledger.toLowerCase() === party?.toLowerCase() || resolve(l.ledger, v, l)) continue;
-    if (partyGroup(l.ledger) !== null && partyGroup(l.ledger) !== 'other') continue;
-    if (TAX_LIKE.test(l.ledger) || ROUND.test(l.ledger) || /^cash$/i.test(l.ledger.trim())) continue;
+    // Made only where the masters say it is that kind of head, or say nothing:
+    // a ledger Tally keeps under Fixed Assets, a loan or a party is never made
+    // into a cost or an income, and is left for the journal entry to name.
+    const group = partyGroup(l.ledger);
+    if (group !== null && group !== head) continue;
+    if (TAX_LIKE.test(l.ledger) || ROUND.test(l.ledger) || MONEY_NAME.test(l.ledger)) continue;
     const a = head === 'expense'
       ? await makeExpenseAccount(trx, env.book, l.ledger, `From Tally, on ${v.voucherType} ${v.number ?? ''}`.trim())
-      : await makeIncomeAccount(trx, env, l.ledger, `From Tally, on ${v.voucherType} ${v.number ?? ''}`.trim());
+      : { ...await makeIncomeAccount(trx, env, l.ledger, `From Tally, on ${v.voucherType} ${v.number ?? ''}`.trim()), made: true };
+    if (a.made) env.made[head].push(a.name);
     env.accounts.set(a.id, { code: a.code, type: head, name: a.name });
     env.accountByCode.set(a.code, a.id);
     env.learnAccount(l.ledger, a.id);
@@ -437,35 +466,69 @@ const docLine = (l: Line, rate: number, cessPct: number): InvoiceLineInput => ({
   ratePaise: l.ratePaise, discountPct: l.discountPct || undefined, gstRatePct: rate, cessRatePct: cessPct,
 });
 
+/** LIKE's own characters in a value, escaped. */
+const likeText = (x: string) => x.replace(/[\\%_]/g, (c) => `\\${c}`);
+
+/**
+ * The document a bill-wise name is, for this party: its number here; a sale
+ * or purchase earlier in the same upload that opened that name; or one given
+ * another number here, whose notes end with Tally's ("Tally Sales 42").
+ */
+async function namedDoc(trx: Trx, env: DocEnv, kind: 'received' | 'made', contactId: number, name: string) {
+  const { orgId } = env.ctx;
+  const seen = env.refs.get(refKey(contactId, name));
+  const byNotes = `%Tally % ${likeText(name)}`;
+  if (kind === 'received') {
+    const q = trx.selectFrom('invoices').select(['id', 'total', 'amount_paid']).where('org_id', '=', orgId).where('customer_id', '=', contactId)
+      .where('status', 'not in', ['draft', 'void']).where('doc_kind', '=', 'invoice');
+    return (seen?.type === 'invoice' ? await q.where('id', '=', seen.id).executeTakeFirst() : undefined)
+      ?? await q.where('number', '=', name).executeTakeFirst()
+      ?? await q.where('notes', 'like', byNotes).orderBy('id').executeTakeFirst();
+  }
+  const q = trx.selectFrom('bills').select(['id', 'total', 'amount_paid']).where('org_id', '=', orgId).where('vendor_id', '=', contactId)
+    .where('status', 'not in', ['draft', 'void']);
+  return (seen?.type === 'bill' ? await q.where('id', '=', seen.id).executeTakeFirst() : undefined)
+    ?? await q.where((eb) => eb.or([eb('vendor_invoice_no', '=', name), eb('internal_no', '=', name)])).executeTakeFirst()
+    ?? await q.where('notes', 'like', byNotes).orderBy('id').executeTakeFirst();
+}
+
 /** The open document a bill-wise reference names, for a receipt or a payment to settle. */
-async function settles(trx: Trx, orgId: number, kind: 'received' | 'made', contactId: number, refs: TallyBillRef[], cap: number): Promise<AllocationInput[]> {
+async function settles(trx: Trx, env: DocEnv, kind: 'received' | 'made', contactId: number, refs: TallyBillRef[], cap: number): Promise<AllocationInput[]> {
+  const { orgId } = env.ctx;
   // No bill-wise details at all (the connector, or a party Tally keeps on account):
   // what it pays settles the oldest it owes, openings first, as Tally's balance reads.
   if (!refs.length) return oldestFirst(trx, orgId, kind, contactId, cap);
   const out: AllocationInput[] = [];
   let left = cap;
+  // What an "Agst Ref" settles that names nothing here (a bill from before the
+  // books, kept as one opening balance): the oldest the party owes, as Tally's
+  // balance has it. "On Account" and "Advance" stay unapplied, as in Tally.
+  let unnamed = 0;
   for (const r of refs.filter((x) => /agst/i.test(x.type) && x.name)) {
     if (left <= 0) break;
-    const doc = kind === 'received'
-      ? await trx.selectFrom('invoices').select(['id', 'total', 'amount_paid']).where('org_id', '=', orgId).where('customer_id', '=', contactId)
-        .where('number', '=', r.name).where('status', 'not in', ['draft', 'void']).where('doc_kind', '=', 'invoice').executeTakeFirst()
-      : await trx.selectFrom('bills').select(['id', 'total', 'amount_paid']).where('org_id', '=', orgId).where('vendor_id', '=', contactId)
-        .where((eb) => eb.or([eb('vendor_invoice_no', '=', r.name), eb('internal_no', '=', r.name)])).where('status', 'not in', ['draft', 'void']).executeTakeFirst();
+    const doc = await namedDoc(trx, env, kind, contactId, r.name);
     const opening = doc ? null : await trx.selectFrom('opening_documents').select(['id', 'amount as total', 'amount_paid'])
       .where('org_id', '=', orgId).where('contact_id', '=', contactId).where('kind', '=', kind === 'received' ? 'receivable' : 'payable')
       .where('ref_no', '=', r.name).executeTakeFirst();
     const hit = doc ?? opening;
-    if (!hit) continue;
-    const open = toPaiseFromSql(hit.total) - toPaiseFromSql(hit.amount_paid);
+    if (!hit) { unnamed += r.amountPaise; continue; }
+    const type = doc ? (kind === 'received' ? 'invoice' : 'bill') : 'opening';
+    const open = toPaiseFromSql(hit.total) - toPaiseFromSql(hit.amount_paid) - taken(out, type, hit.id);
     const take = Math.min(open, r.amountPaise, left);
+    if (take < r.amountPaise) unnamed += r.amountPaise - Math.max(take, 0);
     if (take <= 0) continue;
-    out.push({ targetType: doc ? (kind === 'received' ? 'invoice' : 'bill') : 'opening', targetId: hit.id, amountPaise: take });
+    out.push({ targetType: type, targetId: hit.id, amountPaise: take });
     left -= take;
   }
+  if (unnamed > 0 && left > 0) out.push(...await oldestFirst(trx, orgId, kind, contactId, Math.min(unnamed, left), out));
   return out;
 }
 
-async function oldestFirst(trx: Trx, orgId: number, kind: 'received' | 'made', contactId: number, cap: number): Promise<AllocationInput[]> {
+/** What earlier allocations of this payment already take from a document. */
+const taken = (out: AllocationInput[], type: AllocationInput['targetType'], id: number) =>
+  out.filter((a) => a.targetType === type && a.targetId === id).reduce((t, a) => t + a.amountPaise, 0);
+
+async function oldestFirst(trx: Trx, orgId: number, kind: 'received' | 'made', contactId: number, cap: number, already: AllocationInput[] = []): Promise<AllocationInput[]> {
   const openings = await trx.selectFrom('opening_documents').select(['id', 'amount', 'amount_paid'])
     .where('org_id', '=', orgId).where('contact_id', '=', contactId).where('kind', '=', kind === 'received' ? 'receivable' : 'payable')
     .orderBy('due_date').orderBy('id').execute();
@@ -479,7 +542,7 @@ async function oldestFirst(trx: Trx, orgId: number, kind: 'received' | 'made', c
   const take = (type: AllocationInput['targetType'], rows: { id: number; amount: unknown; amount_paid: unknown }[]) => {
     for (const d of rows) {
       if (left <= 0) return;
-      const open = toPaiseFromSql(d.amount as string) - toPaiseFromSql(d.amount_paid as string);
+      const open = toPaiseFromSql(d.amount as string) - toPaiseFromSql(d.amount_paid as string) - taken(already, type, d.id);
       const n = Math.min(open, left);
       if (n <= 0) continue;
       out.push({ targetType: type, targetId: d.id, amountPaise: n });
@@ -595,8 +658,8 @@ async function asSale(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[], de
     }).where('id', '=', e.id).execute();
   } else if (e?.status === 'pending') {
     await trx.updateTable('einvoices').set({ status: 'not_applicable' }).where('id', '=', e.id).execute();
-    env.noIrn.push(made.number);
   }
+  const irnMissing = !v.irn && e?.status === 'pending';
 
   // Sold for cash: received there and then.
   if (cash) {
@@ -607,6 +670,9 @@ async function asSale(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[], de
       notes: `Tally ${v.voucherType}${v.number ? ` ${v.number}` : ''}, sold for cash`,
     });
   }
+  // Named only now that all of it stands: a cash receipt refused above takes the invoice back too.
+  if (irnMissing) env.noIrn.push(made.number);
+  if (!debitNote) remember(env, v, customerId, 'invoice', made.id);
   return { made: debitNote ? 'debit-notes' : 'invoices', journalEntryId: made.journalEntryId!, number: made.number, note };
 }
 
@@ -641,7 +707,8 @@ async function asPurchase(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[]
   const roundOffPaise = total + tds - fit.fitted.taxable - (rcm ? 0 : taxTotal);
   if (Math.abs(roundOffPaise - round) > 100 + fit.lines.length) notDoc('its lines and tax do not add up to its total');
 
-  const vendorInvoiceNo = (v.reference || v.number || `Tally ${v.date}`).slice(0, 50);
+  // The supplier's number; else Tally's; else one of the voucher's own, so two unnumbered cash purchases on one day are two bills.
+  const vendorInvoiceNo = (v.reference || v.number || `Tally ${v.date} ${v.guid.slice(-8)}`).slice(0, 50);
   let section: string | null = null;
   if (tds) {
     section = sectionInName(tdsLine[0].ledger)
@@ -662,7 +729,18 @@ async function asPurchase(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[]
       duplicateReason: `Brought in from Tally: ${v.voucherType}${v.number ? ` ${v.number}` : ''} of ${v.date}`,
     });
   } catch (err) {
-    if (err instanceof ApiError && err.code === 'duplicate_bill') return { already: `bill ${vendorInvoiceNo} is already in your books` };
+    if (err instanceof ApiError && err.code === 'duplicate_bill') {
+      // The same bill (its date and total too) is already here: left out. A
+      // supplier who uses the number again (a new year's series) is a bill of
+      // its own in Tally, which this book takes once per number: a journal
+      // entry keeps it, and says why.
+      const twinId = Number((err.details as { twinId?: number | string } | undefined)?.twinId);
+      const twin = twinId ? await trx.selectFrom('bills').select(['bill_date', 'total', 'internal_no']).where('id', '=', twinId).where('org_id', '=', orgId).executeTakeFirst() : undefined;
+      if (twin && String(twin.bill_date).slice(0, 10) === v.date && toPaiseFromSql(twin.total) === total) {
+        return { already: `bill ${vendorInvoiceNo} is already in your books as ${twin.internal_no}` };
+      }
+      notDoc(`the supplier's bill number ${vendorInvoiceNo} is already on another of their bills here${twin ? ` (${twin.internal_no} of ${String(twin.bill_date).slice(0, 10)})` : ''}, and a bill number is entered once`);
+    }
     throw err;
   }
   const bill = await trx.selectFrom('bills').select(['tds_amount']).where('id', '=', made.id).executeTakeFirstOrThrow();
@@ -684,6 +762,7 @@ async function asPurchase(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[]
       notes: `Tally ${v.voucherType}${v.number ? ` ${v.number}` : ''}, bought for cash`,
     });
   }
+  remember(env, v, vendorId, 'bill', made.id);
   return { made: 'bills', journalEntryId: made.journalEntryId!, number: made.internalNo };
 }
 
@@ -707,29 +786,48 @@ async function asCreditNote(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed
   const placeOfSupply = supply === 'intra' ? env.branchState
     : supply === 'inter' ? (pos && pos !== env.branchState ? pos : customer.state_code !== env.branchState ? customer.state_code : notDoc(`it takes back IGST, but ${customer.display_name} is in your own state`))
       : pos ?? undefined;
-  const against = await againstInvoice(trx, orgId, customerId, v.billRefs ?? []);
-  const number = v.number && GST_NUMBER.test(v.number) ? v.number : undefined;
+  const against = await againstInvoice(trx, env, customerId, v.billRefs ?? []);
+  // Tally's number where it is a GST one and free (a second credit-note type, or
+  // another year, numbers from 1 again); else the next here, with Tally's in the notes.
+  let number = v.number && GST_NUMBER.test(v.number) ? v.number : undefined;
+  let note: string | undefined;
+  if (number) {
+    const taken = await trx.selectFrom('credit_notes').select(['id', 'customer_id', 'note_date', 'total']).where('org_id', '=', orgId)
+      .where('branch_id', '=', branchId).where('number', '=', number).executeTakeFirst();
+    if (taken) {
+      if (taken.customer_id === customerId && String(taken.note_date).slice(0, 10) === v.date && toPaiseFromSql(taken.total) === total) {
+        return { already: `credit note ${number} of ${v.date} is already in your books` };
+      }
+      note = `Tally's number ${number} is already used here, so it was given the next number in the series, with ${number} in its notes.`;
+      number = undefined;
+    }
+  }
   const made = await createCreditNote(trx, orgId, userId, {
-    branchId, customerId, date: v.date, placeOfSupply: placeOfSupply ?? undefined, number,
+    branchId, customerId, date: v.date, placeOfSupply: placeOfSupply ?? undefined, number, roundTotal: false, approvedElsewhere: true,
     lines: fit.lines.map((l, i) => docLine(l, fit.fitted.rates[i], fit.fitted.cessPct)),
     adjustmentPaise: adjustment || undefined, adjustmentLabel: adjustment ? 'Round off' : null,
     reason: (v.narration || `Tally ${v.voucherType}${v.number ? ` ${v.number}` : ''}`).slice(0, 255),
     againstInvoiceId: against, applyImmediately: !!against, status: 'open',
     notes: number ? null : v.number ? `Tally ${v.voucherType} ${v.number}` : null,
   });
-  // A credit note here is rounded to the rupee: a figure in paise in Tally comes within 50 paise of it.
-  await checkAgainstTally(trx, env, made.journalEntryId, customerId, { party: total, ...want }, 50);
-  return { made: 'credit-notes', journalEntryId: made.journalEntryId!, number: made.number };
+  // Kept to the paisa, as Tally has it (roundTotal: false, its round-off in the adjustment).
+  await checkAgainstTally(trx, env, made.journalEntryId, customerId, { party: total, ...want });
+  return { made: 'credit-notes', journalEntryId: made.journalEntryId!, number: made.number, note };
 }
 
 /** The invoice a note names in its bill-wise details, when it is one of this book's. */
-async function againstInvoice(trx: Trx, orgId: number, customerId: number, refs: TallyBillRef[]) {
-  for (const r of refs.filter((x) => /agst/i.test(x.type))) {
-    const inv = await trx.selectFrom('invoices').select('id').where('org_id', '=', orgId).where('customer_id', '=', customerId)
-      .where('number', '=', r.name).where('doc_kind', '=', 'invoice').where('status', 'not in', ['draft', 'void']).executeTakeFirst();
+async function againstInvoice(trx: Trx, env: DocEnv, customerId: number, refs: TallyBillRef[]) {
+  for (const r of refs.filter((x) => /agst/i.test(x.type) && x.name)) {
+    const inv = await namedDoc(trx, env, 'received', customerId, r.name);
     if (inv) return inv.id;
   }
   return null;
+}
+
+/** The bill-wise names a sale or purchase opens (its New Refs, and its own number), for a receipt or payment later in the upload. */
+function remember(env: DocEnv, v: DocVoucher, contactId: number, type: 'invoice' | 'bill', id: number) {
+  const names = [...(v.billRefs ?? []).filter((r) => /new/i.test(r.type) && r.name).map((r) => r.name), v.number, v.reference];
+  for (const n of names) if (n?.trim()) env.refs.set(refKey(contactId, n), { type, id });
 }
 
 async function asVendorCredit(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[]): Promise<DocResult> {
@@ -750,6 +848,13 @@ async function asVendorCredit(trx: Trx, env: DocEnv, v: DocVoucher, placed: Plac
       .where((eb) => eb.or([eb('vendor_invoice_no', '=', r.name), eb('internal_no', '=', r.name)])).where('status', 'not in', ['draft', 'void']).executeTakeFirst();
     if (b) { againstBillId = b.id; break; }
   }
+  // A vendor credit here takes the cost back out of Purchases (and stock, for
+  // tracked goods): a debit note crediting a fixed asset or an income Tally's
+  // way is a journal entry, so that ledger is the one that comes down.
+  const notCost = placed.find((p) => p.net < 0 && (p.role === 'asset' || p.role === 'income'));
+  if (notCost) notDoc(`it credits ${notCost.ledger} (${notCost.role}), and a vendor credit here can only take the cost back out of Purchases`);
+  const others = [...new Set(placed.filter((p) => p.net < 0 && p.role === 'expense' && p.code !== CODE.PURCHASES).map((p) => p.ledger))];
+  const note = others.length ? `Tally credited ${others.join(', ')}; the vendor credit takes it back out of Purchases.` : undefined;
   const itemised = fit.lines.every((l) => l.itemId);
   const one = new Set(fit.fitted.rates).size === 1 ? fit.fitted.rates[0] : null;
   if (!itemised && one === null) notDoc('it takes back costs at more than one GST rate without stock lines');
@@ -761,7 +866,7 @@ async function asVendorCredit(trx: Trx, env: DocEnv, v: DocVoucher, placed: Plac
     gstRatePct: one ?? undefined, itcClaimed: true,
   });
   await checkAgainstTally(trx, env, made.journalEntryId, vendorId, { party: total, ...want });
-  return { made: 'vendor-credits', journalEntryId: made.journalEntryId!, number: made.number };
+  return { made: 'vendor-credits', journalEntryId: made.journalEntryId!, number: made.number, note };
 }
 
 async function asMoney(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[], kind: 'received' | 'made'): Promise<DocResult> {
@@ -786,7 +891,7 @@ async function asMoney(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[], k
   // Received: the bank has what landed, the charges went on the way. Made: the bank paid out the amount and the charges.
   const amount = kind === 'received' ? bankLine.net + chargesPaise : -bankLine.net - chargesPaise;
   if (amount <= 0) notDoc('it moves no money');
-  const allocations = await settles(trx, orgId, kind, party.contactId!, v.billRefs ?? [], amount + tds);
+  const allocations = await settles(trx, env, kind, party.contactId!, v.billRefs ?? [], amount + tds);
   const input = {
     branchId, contactId: party.contactId!, date: v.date, mode: (bank.kind === 'cash' ? 'cash' : 'other') as 'cash' | 'other',
     amountPaise: amount, bankAccountId: bank.id, reference: v.number, tdsPaise: tds || undefined,
@@ -836,7 +941,11 @@ export async function voucherAsDocument(trx: Trx, env: DocEnv, v: DocVoucher, re
     const why = err instanceof NotADocument ? err.message
       : err instanceof MasterProblem ? err.message
         : err instanceof ApiError ? `this book refused it as a document: ${err.message}`
-          : null;
+          // A number or key the book holds once, met again (MySQL 1062): the
+          // statement alone failed, so after the savepoint the import goes on.
+          : (err as { errno?: number; code?: string } | null)?.errno === 1062 || (err as { code?: string } | null)?.code === 'ER_DUP_ENTRY'
+            ? 'a number it carries is already used by another document here'
+            : null;
     if (why === null) throw err;
     return { journal: why };
   }

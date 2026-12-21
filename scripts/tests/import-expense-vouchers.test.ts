@@ -144,6 +144,54 @@ test("Tally's Day Book: number and date on a voucher's first line only, a Total 
   });
 });
 
+test('Tally numbers each type and year from 1: Payment 1 and Journal 1 are two vouchers, a Journal 1 of each year too', async () => {
+  await withBook(async (trx, ctx) => {
+    const out = await runImport(trx, ctx, 'expense-vouchers', [
+      { voucher_no: '1', date: '2026-05-02', voucher_type: 'Payment', account: 'Staff Welfare', debit: '1000' },
+      { voucher_no: '1', date: '2026-05-02', voucher_type: 'Payment', account: 'HDFC Current', credit: '1000' },
+      { voucher_no: '1', date: '2026-05-02', voucher_type: 'Journal', account: 'Office Expenses', debit: '400' },
+      { voucher_no: '1', date: '2026-05-02', voucher_type: 'Journal', party: 'Lakshmi Printers', credit: '400' },
+      { voucher_no: '7', date: '2026-05-03', voucher_type: 'Journal', account: 'Office Expenses', debit: '50' },
+      { voucher_no: '7', date: '2026-05-03', account: 'HDFC Current', credit: '50' },
+      { voucher_no: '7', date: '2027-05-03', voucher_type: 'Journal', account: 'Office Expenses', debit: '60' },
+      { voucher_no: '7', date: '2027-05-03', account: 'HDFC Current', credit: '60' },
+    ]);
+    assert.deepEqual(out.errors, []);
+    assert.equal(out.created, 4);
+    const memos = (await entries(trx, ctx.orgId)).map((e) => e.memo);
+    assert.deepEqual(memos, ['Expense voucher Payment 1', 'Expense voucher 1', 'Expense voucher 7', 'Expense voucher 7']);
+    // The same file again: each is found as itself, none doubles.
+    const again = await runImport(trx, ctx, 'expense-vouchers', [
+      { voucher_no: '1', date: '2026-05-02', voucher_type: 'Payment', account: 'Staff Welfare', debit: '1000' },
+      { voucher_no: '1', date: '2026-05-02', voucher_type: 'Payment', account: 'HDFC Current', credit: '1000' },
+      { voucher_no: '1', date: '2026-05-02', voucher_type: 'Journal', account: 'Office Expenses', debit: '400' },
+      { voucher_no: '1', date: '2026-05-02', voucher_type: 'Journal', party: 'Lakshmi Printers', credit: '400' },
+    ]);
+    assert.equal(again.created, 0);
+    assert.equal(again.errors.filter((e) => e.duplicate).length, 2);
+  });
+});
+
+test('a Contra makes nothing: a bank this book lacks is refused; Accessories are not cess', async () => {
+  await withBook(async (trx, ctx) => {
+    const out = await runImport(trx, ctx, 'expense-vouchers', [
+      { voucher_no: 'C1', date: '2026-05-04', voucher_type: 'Contra', account: 'SBI Current', debit: '5000' },
+      { voucher_no: 'C1', date: '2026-05-04', voucher_type: 'Contra', account: 'HDFC Current', credit: '5000' },
+      { voucher_no: 'A1', date: '2026-05-05', voucher_type: 'Journal', account: 'Computer Accessories', debit: '1000' },
+      { voucher_no: 'A1', date: '2026-05-05', voucher_type: 'Journal', account: 'HDFC Current', credit: '1000' },
+    ]);
+    assert.equal(out.created, 1);
+    assert.match(out.errors.find((e) => e.row === 2)?.message ?? '', /"SBI Current" is not one of your bank or cash accounts. A Contra voucher only moves money between them/);
+    assert.equal((await trx.selectFrom('accounts').select('id').where('org_id', '=', ctx.orgId).where('name', '=', 'SBI Current').execute()).length, 0);
+    const [e] = await entries(trx, ctx.orgId);
+    const lines = await entryLines(trx, e.id);
+    assert.equal(lines[0][0], '7000', 'a new expense head, not input cess');
+    assert.equal(taxLedgerCode('Computer Accessories', 'debit'), null);
+    assert.equal(taxLedgerCode('Processing Charges', 'debit'), null);
+    assert.equal(taxLedgerCode('Compensation Cess Input', 'debit'), CODE.ITC_CESS);
+  });
+});
+
 test('the same voucher again: skipped, or named a duplicate; a check run thrown away leaves nothing', async () => {
   await withBook(async (trx, ctx) => {
     const file = [

@@ -568,6 +568,19 @@ export interface CreateCreditNoteInput extends BaseDocInput {
    * converted to open. Otherwise (and by default) it is open and posted.
    */
   status?: 'draft' | 'open';
+  /**
+   * Rounded to the rupee, as a note raised here is (the default). False keeps
+   * the paise: a note brought in from Tally carries its own round-off in the
+   * adjustment, and has to come to Tally's figure exactly.
+   */
+  roundTotal?: boolean;
+  /**
+   * Issued, and approved, in another program before it came here (a Tally
+   * credit note): no approval rule holds it, as none holds a bill brought in.
+   * Set by the imports only; the request mapping (sales-doc-input.ts) never
+   * carries it, so a note raised here always meets the rules.
+   */
+  approvedElsewhere?: boolean;
 }
 
 /**
@@ -668,7 +681,8 @@ export async function createCreditNote(
   const costedAll = await costLines(trx, orgId, ctx.supplyType, input.lines, 'sale_price', input.date);
   const costed = rcInvoice ? withoutTax(costedAll) : costedAll;
   const extras = extrasOf(input);
-  const { rounded } = roundToRupee(costed.tax.taxablePaise + totalTaxPaise(costed.tax) + extras.shipping + extras.adjustment);
+  const gross = costed.tax.taxablePaise + totalTaxPaise(costed.tax) + extras.shipping + extras.adjustment;
+  const rounded = input.roundTotal === false ? gross : roundToRupee(gross).rounded;
 
   // Zoho's ACCOUNT column: a line may come back out of another income head (as an invoice line may go to one).
   const namedAccounts = [...new Set(input.lines.map((l) => l.accountId).filter((x): x is number => !!x))];
@@ -742,7 +756,7 @@ export async function createCreditNote(
     ? await trx.selectFrom('credit_notes').select(['status', 'approval_status']).where('id', '=', opts.replace.id).where('org_id', '=', orgId).executeTakeFirst()
     : undefined;
   const opening = !draft && (!existing || existing.status === 'draft');
-  const rule = opening && existing?.approval_status !== 'approved' ? await ruleFor(trx, orgId, 'credit_note', rounded) : null;
+  const rule = opening && !input.approvedElsewhere && existing?.approval_status !== 'approved' ? await ruleFor(trx, orgId, 'credit_note', rounded) : null;
   const held = !!rule;
   if (held && existing?.approval_status === 'pending') {
     throw new ApiError(403, `${opts.replace?.number ?? 'This credit note'} is waiting for approval by ${rule!.approverRole === 'admin' ? 'an admin' : `an ${rule!.approverRole}`}; it posts when they approve it.`, 'needs_approval');

@@ -28,7 +28,7 @@ import { booksStartDate } from '../services/opening-balances';
 import { runImport, type ImportContext, type ImportOutcome, type Row } from './run';
 import {
   docEnv, documentOutcomes, DOCUMENT_TYPES, prepareMasters, voucherAsDocument,
-  type DocEnv, type DocPart, type DocVoucher, type Resolved, type Resolver,
+  type DocEnv, type DocPart, type DocVoucher, type LedgerGroup, type Resolved, type Resolver,
 } from './tally-documents';
 
 import {
@@ -111,7 +111,7 @@ function primaryOf(groups: Map<string, string>, parent: string) {
 function taxCode(name: string, balancePaise: Paise): string | null {
   const n = name.toLowerCase();
   const input = /input|itc|credit|receivable/.test(n) || balancePaise > 0;
-  if (/cess/.test(n)) return input ? CODE.ITC_CESS : CODE.GST_CESS;
+  if (/\bcess\b/.test(n)) return input ? CODE.ITC_CESS : CODE.GST_CESS;
   if (/cgst|central/.test(n)) return input ? CODE.ITC_CGST : CODE.GST_CGST;
   if (/sgst|utgst|state/.test(n)) return input ? CODE.ITC_SGST : CODE.GST_SGST;
   if (/igst|integrated/.test(n)) return input ? CODE.ITC_IGST : CODE.GST_IGST;
@@ -294,7 +294,7 @@ type PostableVoucher = DocVoucher;
  */
 interface AsDocuments {
   env: DocEnv;
-  partyGroup: (ledger: string) => 'debtor' | 'creditor' | 'other' | null;
+  partyGroup: (ledger: string) => LedgerGroup;
 }
 
 /** Whether vouchers come in as invoices, bills, notes and payments, or all as journal entries. */
@@ -313,14 +313,27 @@ async function bookIndex(trx: Trx, orgId: number) {
   const [accounts, contacts, banks] = await Promise.all([
     trx.selectFrom('accounts').select(['id', 'code', 'name']).where('org_id', '=', orgId).execute(),
     trx.selectFrom('contacts').select(['id', 'display_name', 'kind']).where('org_id', '=', orgId).execute(),
-    trx.selectFrom('bank_accounts').select(['name', 'ledger_account_id']).where('org_id', '=', orgId).execute(),
+    trx.selectFrom('bank_accounts').select(['name', 'kind', 'ledger_account_id']).where('org_id', '=', orgId).execute(),
   ]);
   return {
     byCode: new Map(accounts.map((a) => [a.code, a.id])),
     byName: new Map(accounts.map((a) => [a.name.toLowerCase(), a.id])),
     contactBy: new Map(contacts.map((c) => [c.display_name.toLowerCase(), { id: c.id, kind: c.kind }])),
-    bankBy: new Map(banks.map((b) => [b.name.toLowerCase(), b.ledger_account_id])),
+    bankBy: withTallyCash(banks),
   };
+}
+
+/**
+ * Bank and cash accounts by name, and Tally's own "Cash" ledger: every Tally
+ * company starts with one, under Cash-in-Hand, and a book here calls its till
+ * "Cash in Hand". With one cash account and none named Cash, that is the one
+ * Tally means, as the masters import takes it.
+ */
+function withTallyCash(banks: { name: string; kind: string; ledger_account_id: number }[]) {
+  const by = new Map(banks.map((b) => [b.name.toLowerCase(), b.ledger_account_id]));
+  const tills = banks.filter((b) => b.kind === 'cash');
+  if (!by.has('cash') && tills.length === 1) by.set('cash', tills[0].ledger_account_id);
+  return by;
 }
 
 /**
@@ -415,6 +428,14 @@ async function postVouchers(
     out.notes.push(`${asJournal.length} sale, purchase, note, receipt or payment voucher(s) could not be raised as the document they are, so they posted as journal entries (in the books and the ledgers, but not in the GST returns):`);
     out.notes.push(...asJournal.slice(0, 25).map((x) => `• ${x}.`));
     if (asJournal.length > 25) out.notes.push(`…and ${asJournal.length - 25} more.`);
+  }
+  const m = docs.env.made;
+  const madeText = [
+    m.customers.length && `customers ${listed(m.customers)}`, m.vendors.length && `suppliers ${listed(m.vendors)}`,
+    m.expense.length && `expense heads ${listed(m.expense)}`, m.income.length && `income heads ${listed(m.income)}`,
+  ].filter(Boolean);
+  if (madeText.length) {
+    out.notes.push(`Not in your books, so made from the vouchers: ${madeText.join('; ')}. Check them in Customers, Vendors and the Chart of Accounts: with no masters in the upload, each was made from its name alone.`);
   }
   if (already.length) {
     out.notes.push(`${already.length} voucher(s) are already in your books as documents raised here, so they were left out: ${already.slice(0, 8).join('; ')}${already.length > 8 ? '…' : ''}.`);
@@ -514,10 +535,13 @@ export async function importTallyVouchers(
 }
 
 /** Which kind of Tally group a ledger is under: a party's, another, or null when no master says. */
-function groupOf(groups: Map<string, string>, parent: string | undefined): 'debtor' | 'creditor' | 'other' | null {
+function groupOf(groups: Map<string, string>, parent: string | undefined): LedgerGroup {
   if (parent === undefined) return null;
   const p = primaryOf(groups, parent);
-  return p?.kind === 'debtor' ? 'debtor' : p?.kind === 'creditor' ? 'creditor' : 'other';
+  if (p?.kind === 'debtor' || p?.kind === 'creditor') return p.kind;
+  if (p?.kind === 'bank' || p?.kind === 'cash') return 'bank';
+  if (p?.kind === 'account' && (p.type === 'income' || p.type === 'expense')) return p.type;
+  return 'other';
 }
 
 /**
@@ -559,7 +583,7 @@ export async function importTallyFileVouchers(
       return accountId ? { accountId, contactId: contact.id } : null;
     }
     if (p?.kind === 'bank' || p?.kind === 'cash' || (!p && book.bankBy.has(key))) return accountOnly(book.bankBy.get(key));
-    const looksTax = p?.kind === 'tax' || (!p && /\b(c|s|ut|i)gst\b|cess|\btds\b|\btcs\b|integrated tax|central tax|state tax/i.test(ledger));
+    const looksTax = p?.kind === 'tax' || (!p && /\b(c|s|ut|i)gst\b|\bcess\b|\btds\b|\btcs\b|integrated tax|central tax|state tax/i.test(ledger));
     if (looksTax && /\btds\b|\btcs\b/i.test(ledger)) {
       // Tax deducted or collected: a debit is owed to us (receivable), a credit is ours to deposit (payable).
       const code = taxCode(ledger, line.debitPaise > 0 ? 1 : -1);
@@ -592,6 +616,8 @@ export async function importTallyFileVouchers(
   out.skipped += early.length;
   return outs;
 }
+
+const listed = (names: string[]) => `${names.slice(0, 8).join(', ')}${names.length > 8 ? ` and ${names.length - 8} more` : ''}`;
 
 const accountOnly = (accountId: number | null | undefined): Resolved | null => (accountId ? { accountId, contactId: null } : null);
 
