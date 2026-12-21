@@ -37,6 +37,8 @@ export const IMPORT_MODULES: ImportModule[] = [
   { slug: 'applied-excess-payments', title: 'Applied Excess Payments', noun: 'application', kind: 'applied-excess-payments', back: '/sales/payments', exportModule: null, module: 'sales', duplicates: false },
   { slug: 'credit-notes', title: 'Credit Notes', noun: 'credit note', kind: 'credit-notes', back: '/sales/credit-notes', exportModule: 'credit-notes', module: 'sales', duplicates: false },
   { slug: 'expenses', title: 'Expenses', noun: 'expense', kind: 'expenses', back: '/purchases/expenses', exportModule: 'expenses', module: 'purchases', duplicates: false },
+  // Several lines a voucher (expense heads, input GST, TDS, and the bank, cash or supplier), posted as journals: offered on Expenses and Manual Journals.
+  { slug: 'expense-vouchers', title: 'Expense Vouchers', noun: 'expense voucher', kind: 'expense-vouchers', back: '/purchases/expenses', exportModule: 'journals', module: 'accountant', duplicates: false },
   { slug: 'purchase-orders', title: 'Purchase Orders', noun: 'purchase order', kind: 'purchase-orders', back: '/purchases/purchase-orders', exportModule: 'purchase-orders', module: 'purchases', duplicates: false },
   { slug: 'bills', title: 'Bills', noun: 'bill', kind: 'bills', back: '/purchases/bills', exportModule: 'bills', module: 'purchases', duplicates: false },
   { slug: 'payments-made', title: 'Vendor Payments', noun: 'payment', kind: 'payments-made', back: '/purchases/payments', exportModule: 'payments-made', module: 'purchases', duplicates: false },

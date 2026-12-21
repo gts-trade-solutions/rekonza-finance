@@ -126,7 +126,7 @@ test('the sample company comes across: accounts, parties, items, every transacti
     const lists = await importTally(f.trx, ctx(f), masters, 'QuickBooks');
     assert.deepEqual(lists.flatMap((o) => o.errors), []);
     const from = { companyId: QUICKBOOKS_COMPANY_ID, source: 'QuickBooks' };
-    const out = await importTallyFileVouchers(f.trx, ctx(f), vouchers, masters, from);
+    const [out] = await importTallyFileVouchers(f.trx, ctx(f), vouchers, masters, from);
     assert.deepEqual(out.errors, []);
     assert.equal(out.created, 6);
 
@@ -146,7 +146,7 @@ test('the sample company comes across: accounts, parties, items, every transacti
     assert.match(memo.memo ?? '', /^QuickBooks Bill SAC-778/);
     assert.ok((await verifyLedgerBalances(f.trx, f.orgId)).balanced);
 
-    const again = await importTallyFileVouchers(f.trx, ctx(f), vouchers, masters, from);
+    const [again] = await importTallyFileVouchers(f.trx, ctx(f), vouchers, masters, from);
     assert.equal(again.created, 0);
     assert.equal(again.skipped, 6);
   });

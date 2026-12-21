@@ -68,6 +68,13 @@ export interface RecordPaymentInput {
    * realised exchange gain or loss.
    */
   fx?: { currency: string; rate: number; foreignAmountPaise: Paise } | null;
+  /**
+   * Brought in from another program's books (Tally): the money moved there,
+   * on its own date, so the checks on a payment being entered here (cash
+   * limits, cash in hand, who entered the bill) have nothing left to stop.
+   * Set by importers only; the payments route builds its input field by field.
+   */
+  fromImport?: boolean;
 }
 
 /**
@@ -218,12 +225,13 @@ async function recordPayment(
 
   // Cash over the statutory limits, under the book's own policy (guards.ts).
   const warnings: string[] = [];
-  if (input.mode === 'cash' || bank.kind === 'cash') {
+  const checked = !input.fromImport;
+  if (checked && (input.mode === 'cash' || bank.kind === 'cash')) {
     if (kind === 'received') await checkCashReceipt(trx, orgId, input.contactId, input.date, input.amountPaise, warnings);
     else await checkCashPayment(trx, orgId, input.contactId, input.date, input.amountPaise, warnings);
   }
   // Money paid out of Cash in Hand that is not there (guards.ts): an edit is measured without its old self.
-  if (kind === 'made') {
+  if (checked && kind === 'made') {
     await checkCashBalance(trx, orgId, bank.id, input.date, input.amountPaise + (input.bankChargesPaise ?? 0), warnings,
       replace ? { sourceTypes: ['payment_made'], sourceId: replace.id } : null);
   }
@@ -254,7 +262,7 @@ async function recordPayment(
   }
 
   // Whoever entered or approved a bill does not pay it too (guards.ts).
-  if (kind === 'made' && userId) {
+  if (checked && kind === 'made' && userId) {
     await checkSegregation(trx, orgId, userId, allocations.filter((a) => a.targetType === 'bill').map((a) => a.targetId), warnings);
   }
 

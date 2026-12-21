@@ -10,7 +10,7 @@ import type { Sheet } from '../xlsx';
 export type ImportKind =
   | 'contacts' | 'items' | 'accounts' | 'opening-ledger' | 'opening-bills' | 'journals' | 'invoices' | 'bills'
   | 'estimates' | 'sales-orders' | 'credit-notes' | 'purchase-orders' | 'expenses' | 'payments-received' | 'payments-made'
-  | 'retainer-payments' | 'applied-excess-payments';
+  | 'retainer-payments' | 'applied-excess-payments' | 'expense-vouchers';
 
 export interface ColumnSpec {
   key: string;
@@ -139,19 +139,35 @@ export const TEMPLATES: Record<ImportKind, Template> = {
   },
   bills: {
     title: 'Purchase bills',
-    description: 'One row per line; rows with the same supplier and bill number make one bill. Each is posted.',
+    description: 'One row per line; rows with the same supplier and bill number make one bill. Each is posted. ' +
+      'A vendor or item not in your books is made from the file (the vendor from its name and GSTIN), so one file can hold new suppliers\' bills. ' +
+      'The tax is worked out from the GST rates; the file\'s own IGST, CGST, SGST and cess, when given, have to agree within ₹1, and the paise to its invoice value go to Round Off.',
     groupBy: 'bill_no',
     columns: [
       { key: 'bill_no', label: "Supplier's bill number", required: true, example: 'SM/2026/118' },
       { key: 'date', label: 'Date', required: true, example: '2026-04-05' },
       { key: 'due_date', label: 'Due date', example: '2026-05-05' },
-      { key: 'vendor', label: 'Vendor', required: true, example: 'Lakshmi Auto Components' },
-      { key: 'item', label: 'Item', example: 'Brake pad set' },
+      { key: 'vendor', label: 'Vendor', required: true, example: 'Lakshmi Auto Components', hint: 'a vendor not in your books is made, from this name and the GSTIN' },
+      // A new supplier is made from these (imports/auto-masters.ts); one already in
+      // the books is found by its GSTIN first, then by name, and left as it is.
+      { key: 'vendor_gstin', label: 'Vendor GSTIN', example: '33AAACL1234C1ZC', hint: "the supplier's GSTIN: finds the vendor, or makes it with the state the GSTIN names; blank for an unregistered supplier" },
+      { key: 'vendor_state', label: 'Vendor state', example: '', hint: 'only for a new supplier without a GSTIN: its state (name or code); blank is your own state' },
+      { key: 'vendor_address', label: 'Vendor address', example: '' },
+      { key: 'vendor_city', label: 'Vendor city', example: '' },
+      { key: 'vendor_pincode', label: 'Vendor PIN code', example: '' },
+      { key: 'item', label: 'Item', example: 'Brake pad set', hint: 'item name or SKU; an item not in your books is made (goods, or a service for a SAC starting 99); or leave blank and give a description' },
       { key: 'description', label: 'Description', example: '' },
       { key: 'hsn_sac', label: 'HSN/SAC', example: '8708' },
-      { key: 'qty', label: 'Quantity', required: true, example: '20' },
-      { key: 'rate', label: 'Rate', required: true, example: '600' },
-      { key: 'gst_rate', label: 'GST rate', example: '18' },
+      { key: 'unit', label: 'Unit', example: 'NOS', hint: 'for a new item: its GST unit (NOS, PCS, KGS, LTR…)' },
+      { key: 'qty', label: 'Quantity', example: '20', hint: 'with the rate; or leave both blank and give the taxable value' },
+      { key: 'rate', label: 'Rate', example: '600', hint: 'before GST' },
+      { key: 'taxable_value', label: 'Taxable value', example: '', hint: "the line's value before GST, for a register with no quantity and rate; with them, it has to agree" },
+      { key: 'gst_rate', label: 'GST rate', example: '18', hint: "blank: the item's or HSN's rate, or the rate the line's tax amounts show" },
+      { key: 'igst', label: 'IGST amount', example: '', hint: "the line's tax as on the supplier's bill (or the bill's, on its first line): checked against the rates, within ₹1" },
+      { key: 'cgst', label: 'CGST amount', example: '1080' },
+      { key: 'sgst', label: 'SGST amount', example: '1080' },
+      { key: 'cess', label: 'Cess amount', example: '' },
+      { key: 'invoice_value', label: 'Invoice value', example: '14160', hint: "the bill's total with tax, as printed; the paise between it and ours go to Round Off (up to ₹1)" },
       { key: 'export_igst', label: 'Export IGST', example: '', hint: 'an export only: nil (under LUT) or paid; blank is nil, as most exports are' },
       // A bill that looks like one already in the books (same vendor, same amount within a week) needs a reason (services/bill-duplicates.ts).
       { key: 'duplicate_reason', label: 'Why not a duplicate', example: '', hint: 'only for a bill that looks like another: same vendor and amount within a week' },
@@ -248,6 +264,29 @@ export const TEMPLATES: Record<ImportKind, Template> = {
       { key: 'reference', label: 'Reference', example: 'Bill 4471' },
       { key: 'notes', label: 'Notes', example: 'Diesel for the van' },
       { key: 'customer', label: 'Billable to customer', example: '', hint: 'to charge it on to a customer' },
+    ],
+  },
+  // Expense vouchers as Tally and most accountants keep them: one voucher of
+  // several lines (the expense heads, the input GST, the TDS withheld, and
+  // the bank, cash or supplier it was paid from or owed to), posted as a
+  // journal. Its accounts are found by name, as Tally's ledgers are.
+  'expense-vouchers': {
+    title: 'Expense vouchers (journal)',
+    description: 'One row per line; rows with the same voucher number make one voucher, posted as a journal. Each voucher has to balance and carry one date ' +
+      '(a row with no voucher number and no date carries on the voucher above it, as Tally\'s Day Book writes it). ' +
+      'Accounts are found by code or name, a bank or cash account by its name, and GST and TDS ledgers as Tally names them (Input CGST, TDS Payable). ' +
+      'An expense head debited that is not in your chart is made; a supplier not in your books is made. ' +
+      'Input GST posted by a journal is not counted in GSTR-3B table 4(A), which takes credit from bills and expenses: enter a supplier\'s tax invoice as a bill to claim it.',
+    groupBy: 'voucher_no',
+    columns: [
+      { key: 'voucher_no', label: 'Voucher number', required: true, example: 'EXP-001' },
+      { key: 'date', label: 'Date', required: true, example: '2026-04-30' },
+      { key: 'voucher_type', label: 'Voucher type', example: 'Journal', hint: 'Journal, Payment or Contra; a Sales, Purchase or Receipt voucher is refused (import those as invoices, bills or payments)' },
+      { key: 'account', label: 'Account', example: 'Printing & Stationery', hint: "the account's code or name; a bank or cash account's name; Input CGST, TDS Payable and the like; blank with a party for what you owe them" },
+      { key: 'debit', label: 'Debit', example: '5000' },
+      { key: 'credit', label: 'Credit', example: '' },
+      { key: 'party', label: 'Party', example: '', hint: 'a vendor (or customer): the line goes to what you owe them (or they owe you); a vendor not in your books is made' },
+      { key: 'narration', label: 'Narration', example: 'Printing of April brochures' },
     ],
   },
   'payments-received': {
@@ -371,11 +410,38 @@ export const ALIASES: Partial<Record<ImportKind, Record<string, string[]>>> = {
     narration: ['Notes', 'Description', 'Reference Number', 'Memo'],
   },
   invoices: { invoice_no: ['Invoice Number', 'Invoice#', 'Invoice No', 'Bill No'], date: ['Invoice Date'], due_date: ['Due Date'], customer: ['Customer Name', 'Party Name', 'Display Name'], ...DOC_LINE },
-  bills: { bill_no: ['Bill Number', 'Bill#', 'Bill No', 'Vendor Invoice Number', 'Supplier Invoice No'], date: ['Bill Date'], due_date: ['Due Date'], vendor: ['Vendor Name', 'Supplier', 'Supplier Name', 'Party Name'], ...DOC_LINE },
+  bills: {
+    bill_no: ['Bill Number', 'Bill#', 'Bill No', 'Vendor Invoice Number', 'Supplier Invoice No', 'Supplier Invoice Number', 'Supplier Bill No', 'Purchase Invoice No', 'Purchase Bill No', 'Vendor Bill No'],
+    date: ['Bill Date', 'Supplier Invoice Date', 'Purchase Date', 'Invoice Date'], due_date: ['Due Date'],
+    vendor: ['Vendor Name', 'Supplier', 'Supplier Name', 'Party Name', 'Trade/Legal name', 'Name of Supplier'],
+    // Zoho's bill export, Tally's purchase register and the GST portal's words for the supplier's GSTIN.
+    vendor_gstin: ['GSTIN', 'Supplier GSTIN', 'GSTIN/UIN of Supplier', 'GSTIN of Supplier', 'GST Identification Number (GSTIN)', 'GSTIN/UIN', 'Vendor GST No', 'Supplier GST No', 'Party GSTIN', 'GST Number', 'GST No'],
+    vendor_state: ['Supplier State', 'Vendor State Name', 'State', 'Source of Supply'],
+    vendor_address: ['Supplier Address', 'Address', 'Billing Address'], vendor_city: ['Supplier City', 'City', 'Billing City'],
+    vendor_pincode: ['Supplier PIN Code', 'PIN Code', 'Pincode', 'PIN', 'Billing Code', 'Zip Code'],
+    unit: ['UQC', 'UOM', 'Unit of Measure', 'Usage unit', 'Units'],
+    taxable_value: ['Taxable Value', 'Taxable Amount', 'Taxable Amt', 'Assessable Value', 'Taxable Value (₹)'],
+    igst: ['IGST', 'IGST Amt', 'Integrated Tax', 'Integrated Tax Amount', 'Integrated Tax(₹)', 'IGST Amount (Rs)'],
+    cgst: ['CGST', 'CGST Amt', 'Central Tax', 'Central Tax Amount', 'Central Tax(₹)', 'CGST Amount (Rs)'],
+    sgst: ['SGST', 'SGST Amt', 'SGST/UTGST', 'UTGST', 'State Tax', 'State/UT Tax', 'State/UT Tax(₹)', 'SGST Amount (Rs)'],
+    cess: ['Cess', 'Cess Amt', 'Cess(₹)', 'Cess Amount (Rs)'],
+    invoice_value: ['Invoice Value', 'Bill Value', 'Bill Amount', 'Invoice Amount', 'Invoice Value(₹)', 'Gross Total', 'Grand Total', 'Total Amount', 'Total'],
+    ...DOC_LINE,
+  },
   estimates: { number: ['Estimate Number', 'Quote Number', 'Quote#', 'Estimate#'], date: ['Estimate Date', 'Quote Date'], expiry_date: ['Expiry Date', 'Valid Till'], customer: ['Customer Name'], ...DOC_LINE },
   'sales-orders': { number: ['SalesOrder Number', 'Sales Order Number', 'Sales Order#', 'SO Number'], date: ['Order Date', 'Sales Order Date', 'SalesOrder Date'], expected_ship_date: ['Expected Shipment Date', 'Shipment Date'], customer: ['Customer Name'], ...DOC_LINE },
   'credit-notes': { number: ['Credit Note Number', 'CreditNote Number', 'Credit Note#'], date: ['Credit Note Date', 'CreditNote Date'], customer: ['Customer Name'], reason: ['Reason for Credit Note', 'Credit Note Reason'], against_invoice: ['Associated Invoice Number', 'Invoice Number', 'Invoice#', 'Reference Invoice'], ...DOC_LINE },
   'purchase-orders': { number: ['Purchase Order Number', 'PurchaseOrder Number', 'PO Number', 'Purchase Order#'], date: ['Purchase Order Date', 'PO Date'], expected_date: ['Expected Delivery Date', 'Delivery Date'], vendor: ['Vendor Name', 'Supplier'], ...DOC_LINE },
+  'expense-vouchers': {
+    // Tally's Day Book and Journal Register as exported to Excel, and Zoho's manual journals.
+    voucher_no: ['Vch No.', 'Vch No', 'Voucher No', 'Voucher No.', 'Voucher Number', 'Journal Number', 'Journal#', 'Entry Number', 'Ref No'],
+    date: ['Voucher Date', 'Vch Date', 'Journal Date'],
+    voucher_type: ['Vch Type', 'Voucher Type', 'Type'],
+    account: ['Particulars', 'Ledger', 'Ledger Name', 'Account Name', 'Account Code', 'Account Head', 'Expense Head', 'Head of Account', 'Expense Account'],
+    debit: ['Debit Amount', 'Dr', 'Dr Amount', 'Dr.', 'Debit (Rs)'], credit: ['Credit Amount', 'Cr', 'Cr Amount', 'Cr.', 'Credit (Rs)'],
+    party: ['Party Name', 'Vendor Name', 'Supplier', 'Supplier Name', 'Contact Name', 'Paid To'],
+    narration: ['Description', 'Notes', 'Memo', 'Remarks'],
+  },
   expenses: {
     date: ['Expense Date'], account_code: ['Expense Account', 'Account', 'Expense Account Code'], paid_through: ['Paid Through', 'Paid Through Account'],
     total: ['Expense Amount', 'Total', 'Amount', 'Total Amount'], gst_rate: ['Tax Percentage', 'Tax %', 'GST %'], vendor: ['Vendor Name', 'Merchant'],

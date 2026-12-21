@@ -41,6 +41,8 @@ const MODULE: Record<ImportKind, string> = {
   estimates: 'sales', 'sales-orders': 'sales', 'credit-notes': 'sales', 'payments-received': 'sales',
   'purchase-orders': 'purchases', expenses: 'purchases', 'payments-made': 'purchases',
   'retainer-payments': 'sales', 'applied-excess-payments': 'sales',
+  // Posted as manual journals, so an accountant's right, as Manual Journals' import.
+  'expense-vouchers': 'accountant',
 };
 
 const Input = z.discriminatedUnion('source', [
@@ -65,6 +67,8 @@ const Input = z.discriminatedUnion('source', [
     source: z.literal('tally-xml'),
     xml: z.string().min(1).max(50 * 1024 * 1024).optional(),
     files: z.array(z.string().min(1).max(50 * 1024 * 1024)).max(12, 'Up to 12 files at a time.').optional(),
+    /** Sales, purchases, notes, receipts and payments as those documents (the default), or every voucher as a journal entry. */
+    asDocuments: z.boolean().default(true),
     dryRun: z.boolean().default(true),
   }),
   z.object({
@@ -88,12 +92,13 @@ const Input = z.discriminatedUnion('source', [
     docs: z.array(PdfDoc).min(1, 'Choose the invoices to bring in.').max(200, 'Up to 200 invoices at a time.'),
     dryRun: z.boolean().default(true),
   }),
-  // The company's vouchers, after its masters: posted as journal entries.
+  // The company's vouchers, after its masters: as invoices, bills, notes and payments, the rest as journal entries.
   z.object({
     source: z.literal('tally-vouchers'),
     companyId: z.union([z.string(), z.number()]),
     from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullish(),
     to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullish(),
+    asDocuments: z.boolean().default(true),
     dryRun: z.boolean().default(true),
   }),
 ]);
@@ -128,7 +133,7 @@ export const POST = route(async ({ orgId, user, role, branchId, req }) => {
       } else if (input.source === 'pdf-invoices') {
         out = await importPdfInvoices(trx, ctx, input.docs);
       } else if (input.source === 'tally-vouchers') {
-        out = [await importTallyVouchers(trx, ctx, Number(input.companyId), { from: input.from, to: input.to })];
+        out = await importTallyVouchers(trx, ctx, Number(input.companyId), { from: input.from, to: input.to }, { asDocuments: input.asDocuments });
       } else if (input.source === 'quickbooks') {
         const data = parseQuickBooks(input.files, input.dateOrder);
         const { masters, vouchers } = toImportShapes(data);
@@ -138,7 +143,7 @@ export const POST = route(async ({ orgId, user, role, branchId, req }) => {
         }
         out = hasMasters ? await importTally(trx, ctx, masters, 'QuickBooks') : [];
         if (vouchers.length) {
-          out.push(await importTallyFileVouchers(trx, ctx, vouchers, masters, { companyId: QUICKBOOKS_COMPANY_ID, source: 'QuickBooks' }));
+          out.push(...await importTallyFileVouchers(trx, ctx, vouchers, masters, { companyId: QUICKBOOKS_COMPANY_ID, source: 'QuickBooks' }));
         }
         if (data.warnings.length) (out[0] ?? out[out.length - 1])?.notes.push(...data.warnings);
       } else if (input.source === 'tally-xml') {
@@ -151,7 +156,9 @@ export const POST = route(async ({ orgId, user, role, branchId, req }) => {
         }
         // Masters first, so the vouchers find the customers, vendors and accounts they name.
         out = hasMasters ? await importTally(trx, ctx, file.masters) : [];
-        if (file.vouchers.length) out.push(await importTallyFileVouchers(trx, ctx, file.vouchers, hasMasters ? file.masters : undefined));
+        if (file.vouchers.length) {
+          out.push(...await importTallyFileVouchers(trx, ctx, file.vouchers, hasMasters ? file.masters : undefined, undefined, { asDocuments: input.asDocuments }));
+        }
       } else {
         const masters = await connectedCompanyMasters(trx, orgId, Number(input.companyId));
         if (!masters.ledgers.length && !masters.stockItems.length) {

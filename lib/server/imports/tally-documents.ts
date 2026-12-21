@@ -1,0 +1,859 @@
+import 'server-only';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tally vouchers as the documents they are (client list 2026-12-21, item 4).
+//
+// A Sales voucher comes in as a sales invoice, a Purchase as a bill, a Credit
+// Note as a credit note, a Debit Note as a vendor credit (or, to a customer,
+// as a debit note), a Receipt from a customer as a payment received and a
+// Payment to a vendor as a payment made, set against the bills Tally named.
+// So the invoice and bill lists, the party pages, stock and GSTR-1 / GSTR-3B
+// carry them, as if they had been raised here. A cash sale (the party is the
+// Cash or a bank ledger) is an invoice to "Cash Sales" paid in full there and
+// then, as Zoho records one.
+//
+// Every document is checked against Tally's own figures before it is kept:
+// what the party owes, and each tax head. A voucher that cannot be raised as
+// a document, or whose document would not come to Tally's figures, is taken
+// back (its savepoint) and posted as a journal entry instead, as before, with
+// the reason in the outcome. Nothing is guessed at; nothing is left out.
+//
+// An invoice brought in this way is never sent to the IRP: Tally's IRN is
+// kept when the file carries one, and otherwise the invoice is marked as not
+// needing one here, since it was issued (and registered, if it had to be) in
+// Tally.
+// ─────────────────────────────────────────────────────────────────────────────
+
+import { sql } from 'kysely';
+import type { Trx } from '../db';
+import type { Paise, SupplyType } from '../../types';
+import { CODE } from '../ledger/chart-of-accounts';
+import { ApiError } from '../http';
+import { toPaiseFromSql } from '../money-sql';
+import { computeLineTax } from '../../tax/gst';
+import { toUqc } from '../../tax/uqc';
+import { PORTAL_GST_RATES, readStateCode } from '../../imports/invoice-csv-json';
+import type { TallyBillRef, TallyStockItem, TallyStockLine } from '../../tally/xml';
+import { createInvoice, type InvoiceLineInput } from '../services/sales';
+import { createBill, type BillLineInput } from '../services/purchases';
+import { createCreditNote } from '../services/sales-documents';
+import { createVendorCredit, type VendorCreditLineInput } from '../services/purchase-documents';
+import { makePayment, receivePayment, type AllocationInput } from '../services/payments';
+import { findOrMakeItem, findOrMakeParty, loadMasterBook, makeExpenseAccount, MasterProblem, type MasterBook } from './auto-masters';
+import type { ImportContext, ImportOutcome } from './run';
+
+/** One voucher, in the shape both sources give: lines debit-positive, in paise. */
+export interface DocVoucher {
+  guid: string; voucherType: string; baseType: string; number: string | null; date: string; narration: string | null;
+  party?: string | null;
+  reference?: string | null;
+  partyGstin?: string | null;
+  placeOfSupply?: string | null;
+  stock?: TallyStockLine[];
+  billRefs?: TallyBillRef[];
+  irn?: { irn: string; ackNo: string | null; ackDate: string | null } | null;
+  lines: { ledger: string; debitPaise: number; creditPaise: number }[];
+}
+
+/** Where a ledger's lines go here: an account, and the customer or vendor for a party. */
+export type Resolved = { accountId: number; contactId: number | null };
+export type Resolver = (ledger: string, v: DocVoucher, line: DocVoucher['lines'][number]) => Resolved | null;
+
+/** The document kinds a voucher can become, each counted under its own heading. */
+export type DocPart = 'invoices' | 'bills' | 'credit-notes' | 'vendor-credits' | 'debit-notes' | 'receipts' | 'payments';
+const PART: Record<DocPart, { kind: ImportOutcome['kind']; label: string }> = {
+  invoices: { kind: 'invoices', label: 'Sales invoices' },
+  'debit-notes': { kind: 'invoices', label: 'Debit notes to customers' },
+  bills: { kind: 'bills', label: 'Purchase bills' },
+  'credit-notes': { kind: 'credit-notes', label: 'Credit notes' },
+  'vendor-credits': { kind: 'bills', label: 'Vendor credits (debit notes)' },
+  receipts: { kind: 'payments-received', label: 'Payments received' },
+  payments: { kind: 'payments-made', label: 'Payments made' },
+};
+
+/** What becomes of one voucher. */
+export type DocResult =
+  | { made: DocPart; journalEntryId: number; number: string; note?: string }
+  | { already: string }
+  /** Quiet: a journal entry is what it is anyway (money moved with no party, as for rent paid), so not listed as a miss. */
+  | { journal: string; quiet?: boolean };
+
+/** Base types a document is tried for; everything else is a journal entry, as before. */
+export const DOCUMENT_TYPES = new Set(['Sales', 'Purchase', 'Credit Note', 'Debit Note', 'Receipt', 'Payment']);
+
+/** A voucher that turned out not to fit a document: posted as a journal entry instead, for this reason. */
+class NotADocument extends Error {}
+const notDoc = (why: string): never => { throw new NotADocument(why); };
+
+const rupees = (p: number) => `₹${(p / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const addDays = (iso: string, n: number) => {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};
+const GST_NUMBER = /^[A-Za-z0-9/-]{1,16}$/;
+/** A rate on the GST schedule within a hundredth of a percent, or null. */
+const snapRate = (pct: number) => PORTAL_GST_RATES.find((r) => Math.abs(r - pct) < 0.06) ?? null;
+/** "Sales @ 18%", "GST Purchase 12%" → the rate the ledger is named for. */
+const rateInName = (name: string | null | undefined) => {
+  const m = /(\d{1,2}(?:\.\d{1,2})?)\s*%/.exec(name ?? '');
+  return m ? snapRate(Number(m[1])) : null;
+};
+/** "TDS on Contracts 194C" → 194C. */
+const sectionInName = (name: string) => /\b(19\d[A-Z]{0,2}(?:\([a-z0-9]+\))?)\b/i.exec(name)?.[1]?.toUpperCase() ?? null;
+
+type Role = 'party' | 'bank' | 'cgst' | 'sgst' | 'igst' | 'cess' | 'tds' | 'tcs' | 'round' | 'income' | 'expense' | 'asset' | 'liability' | 'equity' | 'unresolved';
+interface Placed { ledger: string; net: number; role: Role; accountId: number | null; contactId: number | null; code: string | null }
+
+const ROUND = /\bround(ed|ing)?[\s-]*(off|of)\b|\brounding\b/i;
+const TAX_LIKE = /\b(c|s|ut|i)gst\b|cess|\btds\b|\btcs\b|integrated tax|central tax|state tax/i;
+
+const TAX_ROLE: Record<string, Role> = {
+  [CODE.GST_CGST]: 'cgst', [CODE.ITC_CGST]: 'cgst', [CODE.GST_SGST]: 'sgst', [CODE.ITC_SGST]: 'sgst',
+  [CODE.GST_IGST]: 'igst', [CODE.ITC_IGST]: 'igst', [CODE.GST_CESS]: 'cess', [CODE.ITC_CESS]: 'cess',
+  [CODE.TDS_PAYABLE]: 'tds', [CODE.TDS_RECEIVABLE]: 'tds', [CODE.TCS_PAYABLE]: 'tcs', [CODE.TCS_RECEIVABLE]: 'tcs',
+};
+
+/** What the converter needs to know about the book, read once per import. */
+export interface DocEnv {
+  ctx: ImportContext;
+  book: MasterBook;
+  branchState: string;
+  accounts: Map<number, { code: string; type: string; name: string }>;
+  accountByCode: Map<string, number>;
+  /** Bank and cash accounts by their ledger account. */
+  banks: Map<number, { id: number; kind: string; name: string }>;
+  /** Stock items in the same upload, for their HSN code and rate. */
+  fileItems: Map<string, TallyStockItem>;
+  /** A party made on the way: the resolver learns it, so a journal entry finds it too. */
+  learnParty: (ledger: string, contactId: number, receivable: boolean) => void;
+  /** An account made on the way, likewise. */
+  learnAccount: (ledger: string, accountId: number) => void;
+  /** Invoices whose IRN Tally's file did not carry, though e-invoicing applied. */
+  noIrn: string[];
+}
+
+export async function docEnv(
+  trx: Trx, ctx: ImportContext, fileItems: TallyStockItem[],
+  learnParty: DocEnv['learnParty'], learnAccount: DocEnv['learnAccount'],
+): Promise<DocEnv> {
+  const [branch, accounts, banks] = await Promise.all([
+    trx.selectFrom('branches').select('state_code').where('id', '=', ctx.branchId).where('org_id', '=', ctx.orgId).executeTakeFirstOrThrow(),
+    trx.selectFrom('accounts').select(['id', 'code', 'type', 'name']).where('org_id', '=', ctx.orgId).execute(),
+    trx.selectFrom('bank_accounts').select(['id', 'kind', 'name', 'ledger_account_id']).where('org_id', '=', ctx.orgId).execute(),
+  ]);
+  return {
+    ctx,
+    book: await loadMasterBook(trx, ctx.orgId),
+    branchState: branch.state_code,
+    accounts: new Map(accounts.map((a) => [a.id, { code: a.code, type: a.type, name: a.name }])),
+    accountByCode: new Map(accounts.map((a) => [a.code, a.id])),
+    banks: new Map(banks.map((b) => [b.ledger_account_id, { id: b.id, kind: b.kind, name: b.name }])),
+    fileItems: new Map(fileItems.map((s) => [s.name.toLowerCase(), s])),
+    learnParty, learnAccount,
+    noIrn: [],
+  };
+}
+
+/** Each line of a voucher, with what it is here. */
+function place(env: DocEnv, v: DocVoucher, resolve: Resolver): Placed[] {
+  return v.lines.map((l) => {
+    const r = resolve(l.ledger, v, l);
+    const net = l.debitPaise - l.creditPaise;
+    if (!r) return { ledger: l.ledger, net, role: (ROUND.test(l.ledger) ? 'round' : 'unresolved') as Role, accountId: null, contactId: null, code: null };
+    const a = env.accounts.get(r.accountId);
+    const code = a?.code ?? null;
+    let role: Role;
+    if (r.contactId) role = 'party';
+    else if (env.banks.has(r.accountId)) role = 'bank';
+    else if (code && TAX_ROLE[code]) role = TAX_ROLE[code];
+    else if (code === CODE.ROUNDING || ROUND.test(l.ledger)) role = 'round';
+    else role = (a?.type ?? 'unresolved') as Role;
+    return { ledger: l.ledger, net, role, accountId: r.accountId, contactId: r.contactId, code };
+  });
+}
+
+/**
+ * Before the document is tried: the party a sale or purchase names, made when
+ * the book does not have it yet, and an expense head a purchase debits that the
+ * chart lacks. Outside the document's savepoint, so a voucher that falls back
+ * to a journal entry still finds them.
+ */
+export async function prepareMasters(trx: Trx, env: DocEnv, v: DocVoucher, resolve: Resolver, partyGroup: (ledger: string) => 'debtor' | 'creditor' | 'other' | null) {
+  const trade = v.baseType === 'Sales' || v.baseType === 'Purchase' || v.baseType === 'Credit Note' || v.baseType === 'Debit Note';
+  if (!trade) return;
+  const party = v.party?.trim();
+  if (party) {
+    const line = v.lines.find((l) => l.ledger.toLowerCase() === party.toLowerCase());
+    const group = partyGroup(party);
+    // A ledger the masters place elsewhere (Cash, a bank, an expense) is not a party.
+    if (line && !resolve(party, v, line) && (group === 'debtor' || group === 'creditor' || group === null)) {
+      const want = group === 'debtor' ? 'customer' : group === 'creditor' ? 'vendor'
+        : v.baseType === 'Sales' || v.baseType === 'Credit Note' ? 'customer' : 'vendor';
+      try {
+        const p = await findOrMakeParty(trx, env.book, want, {
+          name: party, gstin: v.partyGstin, stateCode: v.placeOfSupply ? readStateCode(v.placeOfSupply) : null,
+        });
+        env.learnParty(party, p.id, want === 'customer');
+      } catch (err) {
+        if (!(err instanceof MasterProblem)) throw err;
+        // Left as it is: the journal entry names what is missing.
+      }
+    }
+  }
+  // A sale's income and a purchase's cost, under ledgers the chart lacks: made, as the masters import makes them.
+  const head = v.baseType === 'Sales' || v.baseType === 'Credit Note' ? 'income' : v.baseType === 'Purchase' ? 'expense' : null;
+  if (!head) return;
+  for (const l of v.lines) {
+    // A sale credits its income; a credit note debits it back, and a purchase debits its cost.
+    const valueSide = v.baseType === 'Sales' ? l.creditPaise > 0 : l.debitPaise > 0;
+    if (!valueSide || l.ledger.toLowerCase() === party?.toLowerCase() || resolve(l.ledger, v, l)) continue;
+    if (partyGroup(l.ledger) !== null && partyGroup(l.ledger) !== 'other') continue;
+    if (TAX_LIKE.test(l.ledger) || ROUND.test(l.ledger) || /^cash$/i.test(l.ledger.trim())) continue;
+    const a = head === 'expense'
+      ? await makeExpenseAccount(trx, env.book, l.ledger, `From Tally, on ${v.voucherType} ${v.number ?? ''}`.trim())
+      : await makeIncomeAccount(trx, env, l.ledger, `From Tally, on ${v.voucherType} ${v.number ?? ''}`.trim());
+    env.accounts.set(a.id, { code: a.code, type: head, name: a.name });
+    env.accountByCode.set(a.code, a.id);
+    env.learnAccount(l.ledger, a.id);
+  }
+}
+
+/** An income head for a ledger a sale credits that the chart does not have: from 4700 up, where the Tally masters import puts them. */
+async function makeIncomeAccount(trx: Trx, env: DocEnv, name: string, description: string) {
+  const n = name.replace(/\s+/g, ' ').trim().slice(0, 150);
+  const used = new Set((await trx.selectFrom('accounts').select('code').where('org_id', '=', env.ctx.orgId).execute()).map((a) => a.code));
+  let c = 4700;
+  while (used.has(String(c))) c++;
+  const code = String(c);
+  const id = Number((await trx.insertInto('accounts').values({ org_id: env.ctx.orgId, code, name: n, type: 'income', subtype: null, description }).executeTakeFirstOrThrow()).insertId);
+  return { id, code, name: n };
+}
+
+// ── Lines and their tax ──────────────────────────────────────────────────────
+
+interface Line {
+  itemId: number | null;
+  accountId: number | null;
+  description: string;
+  hsn: string | null;
+  qty: number;
+  uqc: string | null;
+  ratePaise: number;
+  discountPct: number;
+  /** The taxable value Tally gave the line. */
+  amount: number;
+  /** A rate the line itself or its master names; null when only the voucher's totals can say. */
+  rate: number | null;
+  /** A tracked stock item: a bill takes its own stock account, not the purchase ledger. */
+  tracked: boolean;
+}
+
+/** Price a line so its taxable value is Tally's: its own rate and discount, else the amount over the quantity. */
+function priced(qty: number, ratePaise: number | null, discountPct: number | null, amount: number): { qty: number; ratePaise: number; discountPct: number } {
+  const tries: { qty: number; ratePaise: number; discountPct: number }[] = [];
+  if (qty > 0 && ratePaise) tries.push({ qty, ratePaise, discountPct: discountPct ?? 0 });
+  if (qty > 0 && ratePaise && !discountPct && ratePaise * qty > amount) {
+    tries.push({ qty, ratePaise, discountPct: Math.round((1 - amount / (ratePaise * qty)) * 1_000_000) / 10_000 });
+  }
+  if (qty > 0) tries.push({ qty, ratePaise: Math.round(amount / qty), discountPct: 0 });
+  for (const t of tries) {
+    if (computeLineTax({ ...t, gstRatePct: 0, supplyType: 'nil_or_exempt' }).taxable === amount) return t;
+  }
+  return qty > 0 ? tries[tries.length - 1] : { qty: 1, ratePaise: amount, discountPct: 0 };
+}
+
+interface Fitted { rates: number[]; cessPct: number; taxable: number; cgst: number; sgst: number; igst: number; cess: number }
+
+/**
+ * The rate of each line, so the tax comes to Tally's: the rate the line or its
+ * master names, the rest from what is left over, or one rate for the whole
+ * voucher. Null when nothing fits within a rupee a head.
+ */
+function fitRates(lines: Line[], supply: SupplyType, want: { cgst: number; sgst: number; igst: number; cess: number }, keepRates: boolean): Fitted | null {
+  const tol = 100 + lines.length;
+  const taxOn = (rates: number[], cessPct: number) => {
+    const out: Fitted = { rates, cessPct, taxable: 0, cgst: 0, sgst: 0, igst: 0, cess: 0 };
+    lines.forEach((l, i) => {
+      const t = computeLineTax({ ratePaise: l.ratePaise, qty: l.qty, discountPct: l.discountPct, gstRatePct: rates[i], cessRatePct: cessPct, supplyType: supply });
+      out.taxable += t.taxable; out.cgst += t.tax.cgstPaise; out.sgst += t.tax.sgstPaise; out.igst += t.tax.igstPaise; out.cess += t.tax.cessPaise;
+    });
+    return out;
+  };
+  const fits = (f: Fitted) => Math.abs(f.cgst - want.cgst) <= tol && Math.abs(f.sgst - want.sgst) <= tol && Math.abs(f.igst - want.igst) <= tol && Math.abs(f.cess - want.cess) <= tol;
+  const gst = want.cgst + want.sgst + want.igst;
+  const base = lines.reduce((t, l) => t + l.amount, 0);
+  const cessPct = want.cess && base ? Math.round((want.cess / base) * 10_000) / 100 : 0;
+
+  // No GST at all: exempt, nil-rated, or an export or SEZ supply under a LUT (whose rate is still printed).
+  if (!gst) {
+    const f = taxOn(lines.map((l) => (keepRates ? l.rate ?? 0 : 0)), cessPct);
+    return fits(f) ? f : null;
+  }
+  const candidates: number[][] = [];
+  const known = lines.map((l) => l.rate);
+  if (known.every((r) => r !== null)) candidates.push(known as number[]);
+  if (known.some((r) => r === null)) {
+    const knownTax = lines.reduce((t, l) => t + (l.rate !== null ? Math.round((l.amount * l.rate) / 100) : 0), 0);
+    const rest = lines.filter((l) => l.rate === null).reduce((t, l) => t + l.amount, 0);
+    const r = rest ? snapRate(((gst - knownTax) / rest) * 100) : null;
+    if (r !== null) candidates.push(known.map((k) => k ?? r));
+  }
+  const one = base ? snapRate((gst / base) * 100) : null;
+  if (one !== null) candidates.push(lines.map(() => one));
+  for (const c of candidates) {
+    const f = taxOn(c, cessPct);
+    if (fits(f)) return f;
+  }
+  return null;
+}
+
+/** The GST state a voucher's place of supply names, when it does. */
+const posOf = (v: DocVoucher) => (v.placeOfSupply ? readStateCode(v.placeOfSupply) : null);
+
+/** The tax heads of a voucher, by the side its document sits on (+1: credited on a sale, debited on a purchase). */
+function heads(placed: Placed[], side: 1 | -1) {
+  const sum = (role: Role) => placed.filter((p) => p.role === role).reduce((t, p) => t + p.net * -side, 0);
+  return { cgst: sum('cgst'), sgst: sum('sgst'), igst: sum('igst'), cess: sum('cess') };
+}
+
+/** Each tax head and the party's figure as the document's entry posted them, to set against Tally's. */
+async function entryFigures(trx: Trx, orgId: number, entryId: number, contactId: number) {
+  const { rows } = await sql<{ code: string; contact_id: number | null; net: string }>`
+    SELECT a.code, l.contact_id, SUM(l.debit - l.credit) AS net FROM journal_lines l JOIN accounts a ON a.id = l.account_id
+     WHERE l.entry_id = ${entryId} AND l.org_id = ${orgId} GROUP BY a.code, l.contact_id`.execute(trx);
+  const net = (codes: string[]) => rows.filter((r) => codes.includes(r.code)).reduce((t, r) => t + toPaiseFromSql(r.net), 0);
+  return {
+    cgst: Math.abs(net([CODE.GST_CGST, CODE.ITC_CGST])), sgst: Math.abs(net([CODE.GST_SGST, CODE.ITC_SGST])),
+    igst: Math.abs(net([CODE.GST_IGST, CODE.ITC_IGST])), cess: Math.abs(net([CODE.GST_CESS, CODE.ITC_CESS])),
+    party: Math.abs(rows.filter((r) => (r.code === CODE.AR || r.code === CODE.AP) && r.contact_id === contactId).reduce((t, r) => t + toPaiseFromSql(r.net), 0)),
+  };
+}
+
+/** The document's entry against Tally's figures: the party's to the paisa (or within `slack`), each tax head within a rupee. */
+async function checkAgainstTally(trx: Trx, env: DocEnv, entryId: number | null, contactId: number, want: { party: number; cgst: number; sgst: number; igst: number; cess: number }, slack = 0) {
+  if (!entryId) notDoc('the document did not post');
+  const got = await entryFigures(trx, env.ctx.orgId, entryId!, contactId);
+  if (Math.abs(got.party - want.party) > slack) notDoc(`it would come to ${rupees(got.party)} for the party, not Tally's ${rupees(want.party)}`);
+  for (const h of ['cgst', 'sgst', 'igst', 'cess'] as const) {
+    if (Math.abs(got[h] - want[h]) > 100) {
+      notDoc(`its ${h.toUpperCase()} would be ${rupees(got[h])}, not Tally's ${rupees(want[h])}` +
+        (h === 'igst' || want.igst ? ' (check the party\'s state, or the place of supply)' : ''));
+    }
+  }
+}
+
+/** The lines of a sale or purchase: stock lines first, then the ledgers that carry the value. */
+async function tradeLines(
+  trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[], valueRoles: Role[], side: 1 | -1, head: 'income' | 'expense',
+): Promise<{ lines: Line[]; discount: number }> {
+  // What each value ledger carries, signed so a sale's income and a purchase's cost are positive.
+  const carry = new Map<string, { p: Placed; left: number }>();
+  let discount = 0;
+  for (const p of placed) {
+    if (!valueRoles.includes(p.role)) continue;
+    const amount = p.net * -side;
+    if (amount < 0) { discount += -amount; continue; }
+    const c = carry.get(p.ledger.toLowerCase()) ?? { p, left: 0 };
+    c.left += amount;
+    carry.set(p.ledger.toLowerCase(), c);
+  }
+  const lines: Line[] = [];
+  for (const s of v.stock ?? []) {
+    const master = env.fileItems.get(s.item.toLowerCase());
+    let item;
+    try {
+      item = await findOrMakeItem(trx, env.book, {
+        name: s.item, kind: 'goods', hsnSac: s.hsn ?? master?.hsn ?? null, unit: toUqc(s.unit ?? master?.unit) ?? null,
+        gstRatePct: s.gstRatePct ?? master?.gstRatePct ?? rateInName(s.ledger) ?? null,
+      });
+    } catch (err) {
+      if (err instanceof MasterProblem) notDoc(`the stock item ${s.item} could not be added: ${err.message}`);
+      throw err;
+    }
+    const row = await trx.selectFrom('items').select(['gst_rate_pct', 'hsn_sac', 'track_inventory', 'uqc']).where('id', '=', item.id).executeTakeFirstOrThrow();
+    // The stock line's value comes out of the ledger it is allocated to (or the only one there is).
+    const key = s.ledger?.toLowerCase();
+    const from = (key && carry.get(key)) || (carry.size === 1 ? [...carry.values()][0] : null);
+    if (from) from.left -= s.amountPaise;
+    const account = from?.p.accountId && env.accounts.get(from.p.accountId)?.type === head ? from.p.accountId : null;
+    const p = priced(s.qty, s.ratePaise, s.discountPct, s.amountPaise);
+    lines.push({
+      itemId: item.id, accountId: account, description: item.name, hsn: s.hsn ?? row.hsn_sac ?? null,
+      qty: p.qty, uqc: toUqc(s.unit) ?? row.uqc, ratePaise: p.ratePaise, discountPct: p.discountPct, amount: s.amountPaise,
+      rate: s.gstRatePct ?? master?.gstRatePct ?? (item.made ? null : Number(row.gst_rate_pct)) ?? rateInName(s.ledger),
+      tracked: Number(row.track_inventory) === 1,
+    });
+  }
+  for (const { p, left } of carry.values()) {
+    if (left < 0) notDoc(`its stock lines come to more than the ${p.ledger} ledger carries`);
+    if (left === 0) continue;
+    lines.push({
+      itemId: null, accountId: p.accountId, description: p.ledger, hsn: null, qty: 1, uqc: null,
+      ratePaise: left, discountPct: 0, amount: left, rate: rateInName(p.ledger), tracked: false,
+    });
+  }
+  if (!lines.length) notDoc('it has no line of value to raise a document for');
+  return { lines, discount };
+}
+
+/** A trade discount on the voucher, spread over its lines the way Tally's GST reads it, when that is what its tax says. */
+function spreadDiscount(lines: Line[], discount: number): Line[] {
+  const base = lines.reduce((t, l) => t + l.amount, 0);
+  let left = discount;
+  return lines.map((l, i) => {
+    const off = i === lines.length - 1 ? left : Math.round((discount * l.amount) / base);
+    left -= off;
+    const amount = l.amount - off;
+    const p = priced(l.qty, l.ratePaise, null, amount);
+    return { ...l, ...p, amount };
+  });
+}
+
+/** The supply the tax heads say: intra for CGST and SGST, inter for IGST, none for neither. */
+function supplyOf(t: { cgst: number; sgst: number; igst: number }): SupplyType {
+  if (t.igst && (t.cgst || t.sgst)) notDoc('it charges IGST and CGST/SGST together');
+  return t.igst ? 'inter' : t.cgst || t.sgst ? 'intra' : 'nil_or_exempt';
+}
+
+/** The lines and their rates that come to Tally's tax: the discount within GST first, then outside it. */
+function fitTrade(lines: Line[], discount: number, want: ReturnType<typeof heads>, keepRates: boolean, allowOutside: boolean) {
+  const supply = supplyOf(want);
+  if (discount) {
+    const within = spreadDiscount(lines, discount);
+    const f = fitRates(within, supply, want, keepRates);
+    if (f) return { lines: within, fitted: f, outside: 0 };
+    if (!allowOutside) notDoc(`its discount of ${rupees(discount)} does not reduce the taxable value the way its tax does`);
+  }
+  const f = fitRates(lines, supply, want, keepRates);
+  if (!f) {
+    notDoc(`its tax (${rupees(want.cgst + want.sgst + want.igst)}${want.cess ? ` and ${rupees(want.cess)} cess` : ''}) does not match a GST rate on its lines`);
+  }
+  return { lines, fitted: f!, outside: discount };
+}
+
+const docLine = (l: Line, rate: number, cessPct: number): InvoiceLineInput => ({
+  itemId: l.itemId, accountId: l.accountId, description: l.description, hsnSac: l.hsn, qty: l.qty, uqc: l.uqc,
+  ratePaise: l.ratePaise, discountPct: l.discountPct || undefined, gstRatePct: rate, cessRatePct: cessPct,
+});
+
+/** The open document a bill-wise reference names, for a receipt or a payment to settle. */
+async function settles(trx: Trx, orgId: number, kind: 'received' | 'made', contactId: number, refs: TallyBillRef[], cap: number): Promise<AllocationInput[]> {
+  // No bill-wise details at all (the connector, or a party Tally keeps on account):
+  // what it pays settles the oldest it owes, openings first, as Tally's balance reads.
+  if (!refs.length) return oldestFirst(trx, orgId, kind, contactId, cap);
+  const out: AllocationInput[] = [];
+  let left = cap;
+  for (const r of refs.filter((x) => /agst/i.test(x.type) && x.name)) {
+    if (left <= 0) break;
+    const doc = kind === 'received'
+      ? await trx.selectFrom('invoices').select(['id', 'total', 'amount_paid']).where('org_id', '=', orgId).where('customer_id', '=', contactId)
+        .where('number', '=', r.name).where('status', 'not in', ['draft', 'void']).where('doc_kind', '=', 'invoice').executeTakeFirst()
+      : await trx.selectFrom('bills').select(['id', 'total', 'amount_paid']).where('org_id', '=', orgId).where('vendor_id', '=', contactId)
+        .where((eb) => eb.or([eb('vendor_invoice_no', '=', r.name), eb('internal_no', '=', r.name)])).where('status', 'not in', ['draft', 'void']).executeTakeFirst();
+    const opening = doc ? null : await trx.selectFrom('opening_documents').select(['id', 'amount as total', 'amount_paid'])
+      .where('org_id', '=', orgId).where('contact_id', '=', contactId).where('kind', '=', kind === 'received' ? 'receivable' : 'payable')
+      .where('ref_no', '=', r.name).executeTakeFirst();
+    const hit = doc ?? opening;
+    if (!hit) continue;
+    const open = toPaiseFromSql(hit.total) - toPaiseFromSql(hit.amount_paid);
+    const take = Math.min(open, r.amountPaise, left);
+    if (take <= 0) continue;
+    out.push({ targetType: doc ? (kind === 'received' ? 'invoice' : 'bill') : 'opening', targetId: hit.id, amountPaise: take });
+    left -= take;
+  }
+  return out;
+}
+
+async function oldestFirst(trx: Trx, orgId: number, kind: 'received' | 'made', contactId: number, cap: number): Promise<AllocationInput[]> {
+  const openings = await trx.selectFrom('opening_documents').select(['id', 'amount', 'amount_paid'])
+    .where('org_id', '=', orgId).where('contact_id', '=', contactId).where('kind', '=', kind === 'received' ? 'receivable' : 'payable')
+    .orderBy('due_date').orderBy('id').execute();
+  const docs = kind === 'received'
+    ? await trx.selectFrom('invoices').select(['id', 'total as amount', 'amount_paid']).where('org_id', '=', orgId).where('customer_id', '=', contactId)
+      .where('currency', '=', 'INR').where('status', 'in', ['approved', 'sent', 'overdue', 'partially_paid']).orderBy('due_date').orderBy('invoice_date').orderBy('id').execute()
+    : await trx.selectFrom('bills').select(['id', 'total as amount', 'amount_paid']).where('org_id', '=', orgId).where('vendor_id', '=', contactId)
+      .where('currency', '=', 'INR').where('status', 'in', ['open', 'overdue', 'partially_paid']).orderBy('due_date').orderBy('bill_date').orderBy('id').execute();
+  const out: AllocationInput[] = [];
+  let left = cap;
+  const take = (type: AllocationInput['targetType'], rows: { id: number; amount: unknown; amount_paid: unknown }[]) => {
+    for (const d of rows) {
+      if (left <= 0) return;
+      const open = toPaiseFromSql(d.amount as string) - toPaiseFromSql(d.amount_paid as string);
+      const n = Math.min(open, left);
+      if (n <= 0) continue;
+      out.push({ targetType: type, targetId: d.id, amountPaise: n });
+      left -= n;
+    }
+  };
+  take('opening', openings);
+  take(kind === 'received' ? 'invoice' : 'bill', docs);
+  return out;
+}
+
+const dueOf = (v: DocVoucher) => {
+  const d = v.billRefs?.find((b) => b.creditDays)?.creditDays;
+  return d && d > 0 && d < 3650 ? addDays(v.date, d) : v.date;
+};
+
+/** The one party a trade voucher is with, or the cash or bank ledger it was settled through there and then. */
+function partyOf(placed: Placed[], side: 1 | -1): { party: Placed | null; cash: Placed | null } {
+  const parties = placed.filter((p) => p.role === 'party');
+  if (parties.length > 1) notDoc('it names more than one party');
+  if (parties.length === 1) {
+    if (parties[0].net * side <= 0) notDoc(`${parties[0].ledger} is on the wrong side for a ${side === 1 ? 'sale' : 'purchase'}`);
+    return { party: parties[0], cash: null };
+  }
+  const cash = placed.filter((p) => p.role === 'bank' && p.net * side > 0);
+  if (cash.length !== 1) notDoc('it names no customer or supplier');
+  return { party: null, cash: cash[0] };
+}
+
+/** "Cash Sales" or "Cash Purchases": the party a cash voucher is raised to. */
+async function cashParty(trx: Trx, env: DocEnv, want: 'customer' | 'vendor') {
+  const p = await findOrMakeParty(trx, env.book, want, { name: want === 'customer' ? 'Cash Sales' : 'Cash Purchases', stateCode: env.branchState });
+  return p.id;
+}
+
+/** Only what a document carries, so nothing in the voucher is lost by raising one. */
+function onlyRoles(placed: Placed[], allowed: Role[]) {
+  const odd = placed.filter((p) => !allowed.includes(p.role));
+  if (odd.length) {
+    const u = odd.find((p) => p.role === 'unresolved');
+    notDoc(u ? `${u.ledger} is not in your books` : `it has a ${odd[0].ledger} line (${odd[0].role}) that the document does not carry`);
+  }
+}
+
+// ── Each kind ────────────────────────────────────────────────────────────────
+
+async function asSale(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[], debitNote: boolean): Promise<DocResult> {
+  const { orgId, userId, branchId } = env.ctx;
+  onlyRoles(placed, ['party', 'bank', 'cgst', 'sgst', 'igst', 'cess', 'tcs', 'round', 'income', 'expense']);
+  const { party, cash } = partyOf(placed, 1);
+  const total = (party ?? cash)!.net;
+  const want = heads(placed, 1);
+  const round = placed.filter((p) => p.role === 'round').reduce((t, p) => t - p.net, 0);
+  const tcs = placed.filter((p) => p.role === 'tcs').reduce((t, p) => t - p.net, 0);
+  if (placed.some((p) => p.role === 'bank' && p !== cash)) notDoc('it moves money through a bank as well');
+  const customerId = party?.contactId ?? await cashParty(trx, env, 'customer');
+  const customer = await trx.selectFrom('contacts').select(['state_code', 'gst_treatment', 'display_name']).where('id', '=', customerId).executeTakeFirstOrThrow();
+
+  const raw = await tradeLines(trx, env, v, placed, ['income', 'expense'], 1, 'income');
+  const abroad = ['overseas', 'sez', 'sez_developer', 'deemed_export'].includes(customer.gst_treatment);
+  const fit = fitTrade(raw.lines, raw.discount, want, abroad, true);
+  const ours = fit.fitted.taxable + fit.fitted.cgst + fit.fitted.sgst + fit.fitted.igst + fit.fitted.cess;
+  const adjustment = total - tcs - ours;
+  if (Math.abs(adjustment - round + fit.outside) > 100 + fit.lines.length) notDoc('its lines and tax do not add up to its total');
+
+  // The place of supply the tax heads say, where the party's own state would say otherwise.
+  const supply = supplyOf(want);
+  let placeOfSupply: string | undefined;
+  const pos = posOf(v);
+  if (supply === 'intra') placeOfSupply = env.branchState;
+  else if (supply === 'inter') {
+    const there = pos && pos !== env.branchState ? pos : customer.state_code !== env.branchState ? customer.state_code : null;
+    if (!there) notDoc(`it charges IGST, but ${customer.display_name} is in your own state and Tally gave no other place of supply`);
+    placeOfSupply = there!;
+  } else if (pos) placeOfSupply = pos;
+
+  // Tally's number, where it is a GST one and free; else the next here, with Tally's in the notes.
+  let number = v.number && GST_NUMBER.test(v.number) ? v.number : undefined;
+  let note: string | undefined;
+  if (number) {
+    const taken = await trx.selectFrom('invoices').select(['id', 'customer_id', 'invoice_date', 'total']).where('org_id', '=', orgId)
+      .where('branch_id', '=', branchId).where('number', '=', number).executeTakeFirst();
+    if (taken) {
+      if (taken.customer_id === customerId && String(taken.invoice_date).slice(0, 10) === v.date && toPaiseFromSql(taken.total) === total) {
+        return { already: `${number} of ${v.date} is already in your books` };
+      }
+      note = `Tally's number ${number} is already used here, so it was given the next number in the series, with ${number} in its notes.`;
+      number = undefined;
+    }
+  } else if (v.number) {
+    note = `Tally's number ${v.number} is not a GST invoice number (16 characters at most: letters, digits, / and -), so it was given the next number in the series, with ${v.number} in its notes.`;
+  }
+  const made = await createInvoice(trx, orgId, userId, {
+    branchId, customerId, date: v.date, dueDate: dueOf(v),
+    lines: fit.lines.map((l, i) => docLine(l, fit.fitted.rates[i], fit.fitted.cessPct)),
+    placeOfSupply, status: 'approved', number,
+    adjustmentPaise: adjustment || undefined, adjustmentLabel: adjustment ? (fit.outside ? 'Discount and round off' : 'Round off') : null,
+    roundTotal: false, tcsPaise: tcs || undefined,
+    // An export keeps the IGST it was billed with in Tally: paid, or nil under the LUT.
+    exportAsBilled: want.igst > 0,
+    overrideLimits: true,
+    docKind: debitNote ? 'debit_note' : 'invoice',
+    noteReason: debitNote ? (v.narration || `Tally ${v.voucherType}`).slice(0, 255) : null,
+    notes: [v.narration, number ? null : v.number ? `Tally ${v.voucherType} ${v.number}` : null].filter(Boolean).join('\n') || null,
+  });
+  await checkAgainstTally(trx, env, made.journalEntryId, customerId, { party: total, ...want });
+
+  // The IRN Tally registered, kept; none is ever asked for again from here.
+  const e = await trx.selectFrom('einvoices').select(['id', 'status']).where('invoice_id', '=', made.id).executeTakeFirst();
+  if (e && v.irn) {
+    await trx.updateTable('einvoices').set({
+      status: 'submitted', irn: v.irn.irn, ack_no: v.irn.ackNo, ack_date: v.irn.ackDate ? new Date(`${v.irn.ackDate}T00:00:00Z`) : null, provider: 'tally',
+    }).where('id', '=', e.id).execute();
+  } else if (e?.status === 'pending') {
+    await trx.updateTable('einvoices').set({ status: 'not_applicable' }).where('id', '=', e.id).execute();
+    env.noIrn.push(made.number);
+  }
+
+  // Sold for cash: received there and then.
+  if (cash) {
+    const bank = env.banks.get(cash.accountId!)!;
+    await receivePayment(trx, orgId, userId, {
+      branchId, contactId: customerId, date: v.date, mode: bank.kind === 'cash' ? 'cash' : 'other', amountPaise: made.totalPaise,
+      bankAccountId: bank.id, reference: v.number, allocations: [{ targetType: 'invoice', targetId: made.id, amountPaise: made.totalPaise }], fromImport: true,
+      notes: `Tally ${v.voucherType}${v.number ? ` ${v.number}` : ''}, sold for cash`,
+    });
+  }
+  return { made: debitNote ? 'debit-notes' : 'invoices', journalEntryId: made.journalEntryId!, number: made.number, note };
+}
+
+async function asPurchase(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[]): Promise<DocResult> {
+  const { orgId, userId, branchId } = env.ctx;
+  onlyRoles(placed, ['party', 'bank', 'cgst', 'sgst', 'igst', 'cess', 'tds', 'round', 'income', 'expense', 'asset']);
+  const { party, cash } = partyOf(placed, -1);
+  const total = -(party ?? cash)!.net;
+  if (placed.some((p) => p.role === 'bank' && p !== cash)) notDoc('it moves money through a bank as well');
+
+  // Reverse charge: Tally debits the input tax and credits the tax payable, both in the voucher.
+  const taxRoles = ['cgst', 'sgst', 'igst', 'cess'] as const;
+  const both = taxRoles.filter((r) => placed.some((p) => p.role === r && p.net > 0) && placed.some((p) => p.role === r && p.net < 0));
+  const rcm = both.length > 0;
+  const want = rcm
+    ? Object.fromEntries(taxRoles.map((r) => [r, placed.filter((p) => p.role === r && p.net > 0).reduce((t, p) => t + p.net, 0)])) as ReturnType<typeof heads>
+    : heads(placed, -1);
+  if (rcm) {
+    for (const r of taxRoles) {
+      const owed = placed.filter((p) => p.role === r && p.net < 0).reduce((t, p) => t - p.net, 0);
+      if (owed !== want[r]) notDoc('its reverse-charge tax is not the same on both sides');
+    }
+  }
+  const tdsLine = placed.filter((p) => p.role === 'tds');
+  const tds = tdsLine.reduce((t, p) => t - p.net, 0);
+  const round = placed.filter((p) => p.role === 'round').reduce((t, p) => t + p.net, 0);
+  const vendorId = party?.contactId ?? await cashParty(trx, env, 'vendor');
+
+  const raw = await tradeLines(trx, env, v, placed, ['expense', 'asset', 'income'], -1, 'expense');
+  const fit = fitTrade(raw.lines, raw.discount, want, false, false);
+  const taxTotal = fit.fitted.cgst + fit.fitted.sgst + fit.fitted.igst + fit.fitted.cess;
+  const roundOffPaise = total + tds - fit.fitted.taxable - (rcm ? 0 : taxTotal);
+  if (Math.abs(roundOffPaise - round) > 100 + fit.lines.length) notDoc('its lines and tax do not add up to its total');
+
+  const vendorInvoiceNo = (v.reference || v.number || `Tally ${v.date}`).slice(0, 50);
+  let section: string | null = null;
+  if (tds) {
+    section = sectionInName(tdsLine[0].ledger)
+      ?? (await trx.selectFrom('contacts').select('tds_section').where('id', '=', vendorId).executeTakeFirstOrThrow()).tds_section?.split(/[,\s]+/)[0] ?? null;
+    if (!section) notDoc(`it deducts TDS of ${rupees(tds)} under no section this book can read from ${tdsLine[0].ledger}`);
+  }
+  let made;
+  try {
+    made = await createBill(trx, orgId, userId, {
+      branchId, vendorId, vendorInvoiceNo, date: v.date, dueDate: dueOf(v),
+      lines: fit.lines.map((l, i): BillLineInput => ({
+        itemId: l.itemId, accountId: l.tracked ? undefined : l.accountId, description: l.description, hsnSac: l.hsn,
+        qty: l.qty, uqc: l.uqc, ratePaise: l.ratePaise, discountPct: l.discountPct || undefined,
+        gstRatePct: fit.fitted.rates[i], cessRatePct: fit.fitted.cessPct,
+      })),
+      isRcm: rcm, tdsSectionOverride: section ?? '', roundOffPaise,
+      notes: [v.narration, `Tally ${v.voucherType}${v.number ? ` ${v.number}` : ''}`].filter(Boolean).join('\n'),
+      duplicateReason: `Brought in from Tally: ${v.voucherType}${v.number ? ` ${v.number}` : ''} of ${v.date}`,
+    });
+  } catch (err) {
+    if (err instanceof ApiError && err.code === 'duplicate_bill') return { already: `bill ${vendorInvoiceNo} is already in your books` };
+    throw err;
+  }
+  const bill = await trx.selectFrom('bills').select(['tds_amount']).where('id', '=', made.id).executeTakeFirstOrThrow();
+  if (toPaiseFromSql(bill.tds_amount) !== tds) {
+    notDoc(`its TDS would be ${rupees(toPaiseFromSql(bill.tds_amount))} under ${section ?? 'no section'}, not Tally's ${rupees(tds)}`);
+  }
+  // Under reverse charge the entry carries both sides of the tax: only the input side is set against Tally's.
+  if (!rcm) await checkAgainstTally(trx, env, made.journalEntryId, vendorId, { party: total, ...want });
+  else {
+    const got = await entryFigures(trx, orgId, made.journalEntryId!, vendorId);
+    if (got.party !== total) notDoc(`it would come to ${rupees(got.party)} for the supplier, not Tally's ${rupees(total)}`);
+  }
+
+  if (cash) {
+    const bank = env.banks.get(cash.accountId!)!;
+    await makePayment(trx, orgId, userId, {
+      branchId, contactId: vendorId, date: v.date, mode: bank.kind === 'cash' ? 'cash' : 'other', amountPaise: made.totalPaise,
+      bankAccountId: bank.id, reference: v.number, allocations: [{ targetType: 'bill', targetId: made.id, amountPaise: made.totalPaise }], fromImport: true,
+      notes: `Tally ${v.voucherType}${v.number ? ` ${v.number}` : ''}, bought for cash`,
+    });
+  }
+  return { made: 'bills', journalEntryId: made.journalEntryId!, number: made.internalNo };
+}
+
+async function asCreditNote(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[]): Promise<DocResult> {
+  const { orgId, userId, branchId } = env.ctx;
+  onlyRoles(placed, ['party', 'cgst', 'sgst', 'igst', 'cess', 'round', 'income', 'expense']);
+  const { party } = partyOf(placed, -1);
+  if (!party) notDoc('it names no customer');
+  const total = -party!.net;
+  const want = heads(placed, -1);
+  const round = placed.filter((p) => p.role === 'round').reduce((t, p) => t + p.net, 0);
+  const customerId = party!.contactId!;
+  const customer = await trx.selectFrom('contacts').select(['state_code', 'gst_treatment', 'display_name']).where('id', '=', customerId).executeTakeFirstOrThrow();
+  const raw = await tradeLines(trx, env, v, placed, ['income', 'expense'], -1, 'income');
+  const fit = fitTrade(raw.lines, raw.discount, want, false, true);
+  const adjustment = total - (fit.fitted.taxable + fit.fitted.cgst + fit.fitted.sgst + fit.fitted.igst + fit.fitted.cess);
+  if (Math.abs(adjustment - round + fit.outside) > 100 + fit.lines.length) notDoc('its lines and tax do not add up to its total');
+
+  const supply = supplyOf(want);
+  const pos = posOf(v);
+  const placeOfSupply = supply === 'intra' ? env.branchState
+    : supply === 'inter' ? (pos && pos !== env.branchState ? pos : customer.state_code !== env.branchState ? customer.state_code : notDoc(`it takes back IGST, but ${customer.display_name} is in your own state`))
+      : pos ?? undefined;
+  const against = await againstInvoice(trx, orgId, customerId, v.billRefs ?? []);
+  const number = v.number && GST_NUMBER.test(v.number) ? v.number : undefined;
+  const made = await createCreditNote(trx, orgId, userId, {
+    branchId, customerId, date: v.date, placeOfSupply: placeOfSupply ?? undefined, number,
+    lines: fit.lines.map((l, i) => docLine(l, fit.fitted.rates[i], fit.fitted.cessPct)),
+    adjustmentPaise: adjustment || undefined, adjustmentLabel: adjustment ? 'Round off' : null,
+    reason: (v.narration || `Tally ${v.voucherType}${v.number ? ` ${v.number}` : ''}`).slice(0, 255),
+    againstInvoiceId: against, applyImmediately: !!against, status: 'open',
+    notes: number ? null : v.number ? `Tally ${v.voucherType} ${v.number}` : null,
+  });
+  // A credit note here is rounded to the rupee: a figure in paise in Tally comes within 50 paise of it.
+  await checkAgainstTally(trx, env, made.journalEntryId, customerId, { party: total, ...want }, 50);
+  return { made: 'credit-notes', journalEntryId: made.journalEntryId!, number: made.number };
+}
+
+/** The invoice a note names in its bill-wise details, when it is one of this book's. */
+async function againstInvoice(trx: Trx, orgId: number, customerId: number, refs: TallyBillRef[]) {
+  for (const r of refs.filter((x) => /agst/i.test(x.type))) {
+    const inv = await trx.selectFrom('invoices').select('id').where('org_id', '=', orgId).where('customer_id', '=', customerId)
+      .where('number', '=', r.name).where('doc_kind', '=', 'invoice').where('status', 'not in', ['draft', 'void']).executeTakeFirst();
+    if (inv) return inv.id;
+  }
+  return null;
+}
+
+async function asVendorCredit(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[]): Promise<DocResult> {
+  const { orgId, userId, branchId } = env.ctx;
+  onlyRoles(placed, ['party', 'cgst', 'sgst', 'igst', 'cess', 'income', 'expense', 'asset']);
+  const { party } = partyOf(placed, 1);
+  if (!party) notDoc('it names no supplier');
+  const total = party!.net;
+  const want = heads(placed, 1);
+  if (want.cess) notDoc('it takes back cess, which a vendor credit here does not carry');
+  const vendorId = party!.contactId!;
+  const raw = await tradeLines(trx, env, v, placed, ['expense', 'asset', 'income'], 1, 'expense');
+  const fit = fitTrade(raw.lines, raw.discount, want, false, false);
+  if (fit.fitted.taxable + fit.fitted.cgst + fit.fitted.sgst + fit.fitted.igst !== total) notDoc('its lines and tax do not add up to its total to the paisa');
+  let againstBillId: number | null = null;
+  for (const r of (v.billRefs ?? []).filter((x) => /agst/i.test(x.type))) {
+    const b = await trx.selectFrom('bills').select('id').where('org_id', '=', orgId).where('vendor_id', '=', vendorId)
+      .where((eb) => eb.or([eb('vendor_invoice_no', '=', r.name), eb('internal_no', '=', r.name)])).where('status', 'not in', ['draft', 'void']).executeTakeFirst();
+    if (b) { againstBillId = b.id; break; }
+  }
+  const itemised = fit.lines.every((l) => l.itemId);
+  const one = new Set(fit.fitted.rates).size === 1 ? fit.fitted.rates[0] : null;
+  if (!itemised && one === null) notDoc('it takes back costs at more than one GST rate without stock lines');
+  const made = await createVendorCredit(trx, orgId, userId, {
+    branchId, vendorId, date: v.date, againstBillId, applyImmediately: !!againstBillId,
+    reason: (v.narration || `Tally ${v.voucherType}${v.number ? ` ${v.number}` : ''}`).slice(0, 255),
+    amountPaise: fit.fitted.taxable,
+    lines: itemised ? fit.lines.map((l, i): VendorCreditLineInput => ({ itemId: l.itemId, description: l.description, hsnSac: l.hsn, qty: l.qty, ratePaise: l.ratePaise, gstRatePct: fit.fitted.rates[i] })) : null,
+    gstRatePct: one ?? undefined, itcClaimed: true,
+  });
+  await checkAgainstTally(trx, env, made.journalEntryId, vendorId, { party: total, ...want });
+  return { made: 'vendor-credits', journalEntryId: made.journalEntryId!, number: made.number };
+}
+
+async function asMoney(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[], kind: 'received' | 'made'): Promise<DocResult> {
+  const { orgId, userId, branchId } = env.ctx;
+  const parties = placed.filter((p) => p.role === 'party');
+  if (parties.length !== 1) notDoc(parties.length ? 'it names more than one party' : 'it names no customer or supplier');
+  const party = parties[0];
+  const owed = env.accounts.get(party.accountId!)?.code;
+  if (kind === 'received' && (owed !== CODE.AR || party.net >= 0)) notDoc(`${party.ledger} is not a customer paying in`);
+  if (kind === 'made' && (owed !== CODE.AP || party.net <= 0)) notDoc(`${party.ledger} is not a supplier being paid`);
+  const banks = placed.filter((p) => p.role === 'bank');
+  if (banks.length !== 1) notDoc(banks.length ? 'it moves money through more than one bank or cash account' : 'it moves no money through a bank or cash account');
+  const bankLine = banks[0];
+  const charges = placed.filter((p) => p.role === 'expense' && (p.code === CODE.BANK_CHARGES || /bank\s*charge/i.test(p.ledger)));
+  const tdsLines = placed.filter((p) => p.role === 'tds');
+  onlyRoles(placed.filter((p) => !charges.includes(p)), ['party', 'bank', 'tds']);
+  const chargesPaise = charges.reduce((t, p) => t + p.net, 0);
+  if (chargesPaise < 0) notDoc('its bank charges are on the wrong side');
+  const tds = tdsLines.reduce((t, p) => t + (kind === 'received' ? p.net : -p.net), 0);
+  if (tds < 0) notDoc('its TDS is on the wrong side');
+  const bank = env.banks.get(bankLine.accountId!)!;
+  // Received: the bank has what landed, the charges went on the way. Made: the bank paid out the amount and the charges.
+  const amount = kind === 'received' ? bankLine.net + chargesPaise : -bankLine.net - chargesPaise;
+  if (amount <= 0) notDoc('it moves no money');
+  const allocations = await settles(trx, orgId, kind, party.contactId!, v.billRefs ?? [], amount + tds);
+  const input = {
+    branchId, contactId: party.contactId!, date: v.date, mode: (bank.kind === 'cash' ? 'cash' : 'other') as 'cash' | 'other',
+    amountPaise: amount, bankAccountId: bank.id, reference: v.number, tdsPaise: tds || undefined,
+    bankChargesPaise: chargesPaise || undefined, allocations, fromImport: true,
+    notes: [v.narration, `Tally ${v.voucherType}${v.number ? ` ${v.number}` : ''}`].filter(Boolean).join('\n'),
+  };
+  const made = kind === 'received' ? await receivePayment(trx, orgId, userId, input) : await makePayment(trx, orgId, userId, input);
+  const got = await entryFigures(trx, orgId, made.journalEntryId, party.contactId!);
+  if (got.party !== Math.abs(party.net)) notDoc(`it would settle ${rupees(got.party)}, not Tally's ${rupees(Math.abs(party.net))}`);
+  return { made: kind === 'received' ? 'receipts' : 'payments', journalEntryId: made.journalEntryId, number: made.number };
+}
+
+/**
+ * Raise a voucher as its document, behind a savepoint of its own. Returns what
+ * was made, that it is already in the books, or why it is a journal entry
+ * after all (the savepoint then has taken back everything it made).
+ */
+export async function voucherAsDocument(trx: Trx, env: DocEnv, v: DocVoucher, resolve: Resolver, n: number): Promise<DocResult> {
+  const placed = place(env, v, resolve);
+  // Money paid or received with no customer or supplier in it (rent, a cash withdrawal) is a journal entry, as in Tally.
+  if ((v.baseType === 'Receipt' || v.baseType === 'Payment') && !placed.some((p) => p.role === 'party')) {
+    return { journal: 'no customer or supplier in it', quiet: true };
+  }
+  const sp = sql.raw(`tally_doc_${n}`);
+  await sql`SAVEPOINT ${sp}`.execute(trx);
+  try {
+    const partyLine = placed.find((p) => p.role === 'party');
+    const toCustomer = partyLine ? env.accounts.get(partyLine.accountId!)?.code === CODE.AR : null;
+    let r: DocResult;
+    switch (v.baseType) {
+      case 'Sales': r = await asSale(trx, env, v, placed, false); break;
+      case 'Purchase': r = await asPurchase(trx, env, v, placed); break;
+      case 'Credit Note':
+        if (toCustomer === false) notDoc('it is a credit note from a supplier');
+        r = await asCreditNote(trx, env, v, placed); break;
+      case 'Debit Note':
+        r = toCustomer ? await asSale(trx, env, v, placed, true) : await asVendorCredit(trx, env, v, placed); break;
+      case 'Receipt': r = await asMoney(trx, env, v, placed, 'received'); break;
+      case 'Payment': r = await asMoney(trx, env, v, placed, 'made'); break;
+      default: r = { journal: 'not a document type' };
+    }
+    if ('journal' in r || 'already' in r) await sql`ROLLBACK TO SAVEPOINT ${sp}`.execute(trx);
+    else await sql`RELEASE SAVEPOINT ${sp}`.execute(trx);
+    return r;
+  } catch (err) {
+    await sql`ROLLBACK TO SAVEPOINT ${sp}`.execute(trx);
+    const why = err instanceof NotADocument ? err.message
+      : err instanceof MasterProblem ? err.message
+        : err instanceof ApiError ? `this book refused it as a document: ${err.message}`
+          : null;
+    if (why === null) throw err;
+    return { journal: why };
+  }
+}
+
+/** The outcomes for the documents made, one per kind that has any. */
+export function documentOutcomes(made: Map<DocPart, { created: number; numbers: string[]; notes: string[] }>, source: string): ImportOutcome[] {
+  const out: ImportOutcome[] = [];
+  for (const part of Object.keys(PART) as DocPart[]) {
+    const m = made.get(part);
+    if (!m?.created) continue;
+    out.push({
+      kind: PART[part].kind, label: `${PART[part].label} from ${source}`, rows: m.created, created: m.created, skipped: 0, errors: [],
+      notes: [...m.notes],
+    });
+  }
+  return out;
+}
+
+export type { Paise };

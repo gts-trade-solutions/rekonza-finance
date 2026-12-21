@@ -100,6 +100,86 @@ export interface CreateBillInput {
    * duplicate bills register. Without it such a bill is refused.
    */
   duplicateReason?: string | null;
+  /**
+   * Paise added to (or, below zero, taken off) the total to reach the
+   * supplier's own invoice value, posted to Round Off (6900). A supplier
+   * rounds its invoice to the rupee (most do: the GST rules do not require it,
+   * but the amount payable is what is printed), and the bill has to carry that
+   * same amount, or the payment that settles it leaves paise open and the
+   * vendor's statement never agrees with ours. Left out, nothing is added; an
+   * Edit keeps the bill's earlier round-off.
+   */
+  roundOffPaise?: Paise;
+  /**
+   * The figures printed on the supplier's invoice, from a file or another
+   * program (a purchase register, Tally's voucher). This book works the tax
+   * out from the rates, as the GST law does (the tax is the rate on the
+   * taxable value, s.15 of the CGST Act); it does not take a typed tax amount,
+   * because a wrong one would claim credit the supplier never charged
+   * (s.16(2)(c): credit only for tax actually charged and paid). So the
+   * supplier's figures are compared instead: a head that differs from ours by
+   * more than `tolerancePaise` (₹1 unless given) refuses the bill with what
+   * differs, and the paise between their invoice value and ours, when within
+   * the same tolerance, become the round-off. A head left out is not checked.
+   */
+  supplierFigures?: SupplierFigures | null;
+}
+
+/** The supplier's own figures for a bill (see CreateBillInput.supplierFigures). */
+export interface SupplierFigures {
+  igstPaise?: Paise | null;
+  cgstPaise?: Paise | null;
+  /** SGST, or UTGST in a union territory. */
+  sgstPaise?: Paise | null;
+  cessPaise?: Paise | null;
+  /** The invoice value: taxable value and the tax charged (the taxable value alone under reverse charge), before TDS. */
+  invoiceValuePaise?: Paise | null;
+  /** How far ours may be from theirs, per head and on the value: 100 paise (₹1) unless given. */
+  tolerancePaise?: Paise;
+}
+
+const rupees = (p: number) => `₹${(p / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+/**
+ * The supplier's figures against ours. Returns the round-off their invoice
+ * value calls for (0 without one); throws a 400 naming every head that
+ * differs by more than the tolerance.
+ */
+function checkSupplierFigures(
+  fig: SupplierFigures,
+  ours: { igstPaise: Paise; cgstPaise: Paise; sgstPaise: Paise; cessPaise: Paise; grossPaise: Paise; taxablePaise: Paise },
+  ctx: { vendorName: string; vendorState: string | null; branchState: string; isRcm: boolean },
+): Paise {
+  const tol = fig.tolerancePaise ?? 100;
+  const given = (v: Paise | null | undefined) => v !== null && v !== undefined;
+  const theirsIntra = (fig.cgstPaise ?? 0) + (fig.sgstPaise ?? 0);
+  const oursIntra = ours.cgstPaise + ours.sgstPaise;
+  // The commonest cause by far: the supplier charged CGST + SGST and we work
+  // out IGST, or the other way, because the vendor's state (from its GSTIN)
+  // and the branch's state say the other kind of supply (IGST Act s.7, s.8).
+  // Said plainly, since "CGST differs by ₹900" alone does not tell anyone why.
+  if (theirsIntra > tol && (fig.igstPaise ?? 0) <= tol && ours.igstPaise > tol && oursIntra <= tol) {
+    throw new ApiError(400, `The supplier's bill charges CGST and SGST (${rupees(theirsIntra)}), a supply inside your state, but ${ctx.vendorName} is in state ${ctx.vendorState ?? '?'} and this branch in ${ctx.branchState}, which makes it IGST (${rupees(ours.igstPaise)}). Check the vendor's GSTIN or state, or the branch the bill belongs to.`, 'supplier_figures');
+  }
+  if ((fig.igstPaise ?? 0) > tol && theirsIntra <= tol && oursIntra > tol && ours.igstPaise <= tol) {
+    throw new ApiError(400, `The supplier's bill charges IGST (${rupees(fig.igstPaise!)}), a supply from another state, but ${ctx.vendorName} is in state ${ctx.vendorState ?? '?'}, the same as this branch, which makes it CGST and SGST (${rupees(oursIntra)}). Check the vendor's GSTIN or state, or the branch the bill belongs to.`, 'supplier_figures');
+  }
+  const off: string[] = [];
+  for (const [label, theirs, mine] of [
+    ['IGST', fig.igstPaise, ours.igstPaise], ['CGST', fig.cgstPaise, ours.cgstPaise],
+    ['SGST', fig.sgstPaise, ours.sgstPaise], ['Cess', fig.cessPaise, ours.cessPaise],
+  ] as const) {
+    if (given(theirs) && Math.abs(theirs! - mine) > tol) off.push(`${label} ${rupees(theirs!)} on the bill, ${rupees(mine)} from the rates`);
+  }
+  if (off.length) {
+    throw new ApiError(400, `The tax on the supplier's bill does not agree with the GST rates on its lines (taxable value ${rupees(ours.taxablePaise)}): ${off.join('; ')}. Check each line's quantity, rate, discount and GST rate against the bill.`, 'supplier_figures');
+  }
+  if (!given(fig.invoiceValuePaise)) return 0;
+  const diff = fig.invoiceValuePaise! - ours.grossPaise;
+  if (Math.abs(diff) > tol) {
+    throw new ApiError(400, `The supplier's invoice value is ${rupees(fig.invoiceValuePaise!)}, but its lines come to ${rupees(ours.grossPaise)}${ctx.isRcm ? ' (taxable value: under reverse charge the supplier charges no tax)' : ' with tax'}, ${rupees(Math.abs(diff))} ${diff > 0 ? 'less' : 'more'}. Only rounding up to ${rupees(tol)} is taken as round-off: check the lines against the bill.`, 'supplier_figures');
+  }
+  return diff;
 }
 
 /**
@@ -291,7 +371,22 @@ export async function createBill(
   // Under reverse charge the supplier does not charge tax, so the payable is
   // the taxable value alone; we account for the GST separately.
   const grossPayable = subtotal + (input.isRcm ? 0 : totalTaxPaise(tax));
-  const totalPayable = grossPayable - tds.tdsPaise;
+  // The paise to the supplier's own invoice value: given, worked out from the
+  // supplier's figures, or, on an Edit that gives neither, the bill's earlier one.
+  let roundOff: Paise = 0;
+  if (input.supplierFigures) {
+    roundOff = checkSupplierFigures(input.supplierFigures, {
+      igstPaise: tax.igstPaise, cgstPaise: tax.cgstPaise, sgstPaise: tax.sgstPaise, cessPaise: tax.cessPaise,
+      grossPaise: grossPayable, taxablePaise: subtotal,
+    }, { vendorName: vendor.display_name, vendorState: vendor.state_code, branchState: branch.state_code, isRcm: !!input.isRcm });
+  }
+  if (input.roundOffPaise !== undefined) roundOff = input.roundOffPaise;
+  else if (!input.supplierFigures && opts.replace) {
+    roundOff = toPaiseFromSql((await trx.selectFrom('bills').select('round_off').where('id', '=', opts.replace.id).executeTakeFirst())?.round_off ?? '0');
+  }
+  if (!Number.isInteger(roundOff)) throw badRequest('The round-off has to be a whole number of paise.');
+  if (grossPayable + roundOff < 0) throw badRequest('The round-off cannot take the bill below nothing.');
+  const totalPayable = grossPayable + roundOff - tds.tdsPaise;
 
   // Our own reference for the vendor's bill, unique across the organisation
   // (uq_bill_internal). The vendor's own number is theirs and may repeat.
@@ -343,7 +438,7 @@ export async function createBill(
       tds_section: tds.applies ? (sectionCode ?? null) : null,
       tds_rate_pct: tds.applies ? String(tds.ratePct) : null,
       tds_lower_cert_id: tds.applies && lower.ratePct !== undefined ? lower.cert!.id : null,
-      round_off: toSqlFromPaise(0),
+      round_off: toSqlFromPaise(roundOff),
       total: toSqlFromPaise(totalPayable),
       amount_paid: toSqlFromPaise(0),
       notes: input.notes ?? null,
@@ -503,6 +598,12 @@ export async function postBill(
       description: `TDS ${bill.tds_section ?? ''} withheld`.trim(),
     });
   }
+
+  // The supplier's rounding to its invoice value (createBill's roundOffPaise):
+  // paying more is a cost, paying less a gain, both on Round Off.
+  const roundOff = p(bill.round_off);
+  if (roundOff > 0) draft.push({ accountId: requireAccount(acc, CODE.ROUNDING), debit: roundOff, description: 'Round off' });
+  else if (roundOff < 0) draft.push({ accountId: requireAccount(acc, CODE.ROUNDING), credit: -roundOff, description: 'Round off' });
 
   draft.push({
     accountId: requireAccount(acc, CODE.AP),

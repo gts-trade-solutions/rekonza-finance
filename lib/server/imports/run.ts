@@ -37,6 +37,11 @@ import { findBillDuplicates } from '../services/bill-duplicates';
 import { sql } from 'kysely';
 import { contactProblems, itemProblems, unitProblem, type FieldProblem } from '../../validation/masters';
 import { checkHsnCode, type HsnDigits } from '../../tax/hsn';
+import {
+  findOrMakeExpenseAccount, findOrMakeItem, findOrMakeParty, findParty, loadMasterBook, MasterProblem, taxLedgerCode,
+  type ItemFound, type MasterBook, type PartyFound,
+} from './auto-masters';
+import type { SupplierFigures } from '../services/purchases';
 import { getPolicies } from '../services/org-settings';
 
 export type Row = Record<string, unknown>;
@@ -184,7 +189,7 @@ async function lookups(trx: Trx, orgId: number) {
     trx.selectFrom('items').select(['id', 'name', 'sku']).where('org_id', '=', orgId).execute(),
     trx.selectFrom('accounts').select(['id', 'code', 'name']).where('org_id', '=', orgId).execute(),
     trx.selectFrom('hsn_codes').select(['code']).where('org_id', '=', orgId).execute(),
-    trx.selectFrom('bank_accounts').select(['id', 'name']).where('org_id', '=', orgId).where('is_active', '=', 1).execute(),
+    trx.selectFrom('bank_accounts').select(['id', 'name', 'ledger_account_id']).where('org_id', '=', orgId).where('is_active', '=', 1).execute(),
     // The head office's state: where a party with no address on record is taken to be.
     trx.selectFrom('branches').select('state_code').where('org_id', '=', orgId).orderBy('is_primary', 'desc').orderBy('id').executeTakeFirst(),
     getPolicies(trx, orgId),
@@ -213,9 +218,35 @@ async function lookups(trx: Trx, orgId: number) {
     skipField: null as string | null,
     skipValue: null as string | null,
     created: {} as Record<string, number[]>,
+    /** The masters a document may make on the way (imports/auto-masters.ts), read on first use. */
+    book: null as MasterBook | null,
+    /** What documents that went in made or changed on the way, for the notes. */
+    made: { vendors: [] as string[], items: [] as string[], accounts: [] as string[], widened: [] as string[], sameGstin: [] as string[] },
   };
 }
 type Lookups = Awaited<ReturnType<typeof lookups>>;
+
+/** The finders' view of the book, sharing this import's HSN and unit sets. */
+async function bookOf(trx: Trx, ctx: ImportContext, l: Lookups) {
+  return l.book ??= await loadMasterBook(trx, ctx.orgId, { units: l.units, hsn: l.hsn, homeState: l.homeState, hsnDigits: l.hsnDigits });
+}
+
+/** A master made on the way that fails the form's rules fails its row, under the file's own column names. */
+async function viaMasters<T>(fn: () => Promise<T>, fields: Record<string, string> = {}): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof MasterProblem) failAll(err.problems.map((p) => ({ ...p, field: fields[p.field] ?? p.field })));
+    throw err;
+  }
+}
+
+/** "A, B, C and 4 more", for a note. */
+const listed = (names: string[], max = 8) => {
+  const u = [...new Set(names)];
+  return u.length <= max ? u.join(', ') : `${u.slice(0, max).join(', ')} and ${u.length - max} more`;
+};
+const rupees = (p: number) => `₹${(p / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 function party(l: Lookups, name: unknown, want: 'customer' | 'vendor', label: string) {
   const c = l.contacts.get(l.key(str(name)));
@@ -594,9 +625,9 @@ const journals: GroupHandler = async (trx, ctx, l, rows) => {
   });
 };
 
-const lineOf = async (trx: Trx, ctx: ImportContext, l: Lookups, r: Row) => {
+const lineOf = async (trx: Trx, ctx: ImportContext, l: Lookups, r: Row, found?: { id: number; name: string } | null) => {
   try {
-    const item = str(r.item) ? (l.items.get(l.key(str(r.item))) ?? fail(`"${str(r.item)}" is not in your items. Add or import the item first.`, 'Item', r.item)) : null;
+    const item = found ?? (str(r.item) ? (l.items.get(l.key(str(r.item))) ?? fail(`"${str(r.item)}" is not in your items. Add or import the item first.`, 'Item', r.item)) : null);
     const description = opt(r.description);
     if (!item && !description) fail('Give an item or a description.', 'Item', '');
     const rate = gstRate(r.gst_rate);
@@ -629,26 +660,299 @@ const invoices: GroupHandler = async (trx, ctx, l, rows) => {
   });
 };
 
+// ── Purchase bills, in one file with their new vendors and items ────────────
+//
+// The client's purchase entry is one upload (client list 2026-12-21, item 5):
+// a register of bills, from Excel or another program, whose suppliers and
+// items need not be in the books yet. A vendor is found by its GSTIN first
+// (the same registration under a slightly different name is the same
+// supplier), then by name, and made from the name and GSTIN otherwise; an
+// item likewise by name or SKU (imports/auto-masters.ts). Masters made for a
+// bill that then fails go with its savepoint, so a check run, or a bill
+// refused, leaves no vendor behind.
+//
+// The supplier's own tax amounts are not typed into the bill: the tax is the
+// rate on the taxable value (CGST Act s.15) and createBill works it out, as
+// every other bill in the book. The file's IGST, CGST, SGST and cess are
+// checked against it instead (createBill's supplierFigures), and a bill that
+// differs by more than ₹1 is refused with what differs, because the credit
+// claimed has to be the tax the supplier charged (s.16(2)(c)) and GSTR-2B
+// shows it. Paise between the supplier's invoice value and ours become the
+// bill's round-off, so the payable is what the supplier asks for.
+
+const VENDOR_FIELDS: Record<string, string> = { GSTIN: 'Vendor GSTIN', Name: 'Vendor', State: 'Vendor state', 'PIN code': 'Vendor PIN code', PAN: 'Vendor GSTIN' };
+const TAX_HEADS = [['igst', 'IGST amount'], ['cgst', 'CGST amount'], ['sgst', 'SGST amount'], ['cess', 'Cess amount']] as const;
+
+/** One line of a bill: quantity × rate, or a register's taxable value; its item found or made. */
+async function billLineOf(trx: Trx, ctx: ImportContext, l: Lookups, book: MasterBook, r: Row) {
+  try {
+    let row: Row = r;
+    const taxable = paise(r.taxable_value, 'Taxable value');
+    const qtyBlank = !str(r.qty), rateBlank = !str(r.rate);
+    if (taxable !== null && taxable < 0) fail('A taxable value cannot be negative (a return goes on a vendor credit).', 'Taxable value', r.taxable_value);
+    if (qtyBlank && rateBlank) {
+      // A purchase register has one value per line and no quantity: one of it at that value.
+      if (taxable === null) fail('Give the quantity and the rate, or the taxable value.', 'Quantity', '');
+      row = { ...row, qty: '1', rate: (taxable! / 100).toFixed(2) };
+    } else if (qtyBlank) fail('Quantity is missing: give it with the rate, or leave both blank and give the taxable value.', 'Quantity', '');
+    else if (rateBlank) fail('Rate is missing: give it with the quantity, or leave both blank and give the taxable value.', 'Rate', '');
+
+    // No GST rate: the one the line's own tax amounts show, when they show one
+    // of the GST rates to within ₹1 (a register often gives amounts, not rates).
+    if (!str(r.gst_rate)) {
+      const amounts = TAX_HEADS.slice(0, 3).map(([k, label]) => paise(r[k], label));
+      if (amounts.some((a) => a !== null)) {
+        const tax = amounts.reduce<number>((t, a) => t + (a ?? 0), 0);
+        const q = num(row.qty, 'Quantity') ?? 0;
+        const base = taxable ?? Math.round(q * (paise(row.rate, 'Rate') ?? 0) * (1 - (num(r.discount_pct, 'Discount %') ?? 0) / 100));
+        if (base > 0) {
+          const near = [...GST_RATES].sort((a, b) => Math.abs(base * a / 100 - tax) - Math.abs(base * b / 100 - tax))[0];
+          if (Math.abs(base * near / 100 - tax) <= 100) row = { ...row, gst_rate: String(near) };
+        }
+      }
+    }
+
+    let found: ItemFound | null = null;
+    if (str(r.item)) {
+      found = await viaMasters(() => findOrMakeItem(trx, book, {
+        name: str(r.item), hsnSac: opt(r.hsn_sac), unit: opt(r.unit), gstRatePct: gstRate(row.gst_rate),
+        purchasePricePaise: paise(row.rate, 'Rate'), description: opt(r.description),
+      }), { Item: 'Item' });
+    }
+    const line = await lineOf(trx, ctx, l, row, found);
+    if (taxable !== null && !(qtyBlank && rateBlank)) {
+      const calc = Math.round(line.qty * line.ratePaise * (1 - (line.discountPct ?? 0) / 100));
+      if (Math.abs(calc - taxable) > 100) fail(`The taxable value ${rupees(taxable)} does not agree with quantity × rate less discount, ${rupees(calc)}.`, 'Taxable value', r.taxable_value);
+    }
+    // The supplier's unit for the line, as its bill gives it.
+    const u = unitProblem(opt(r.unit), l.units);
+    if (u.problem) failAll([u.problem]);
+    return { line: { ...line, ...(u.unit ? { uqc: u.unit } : {}) }, item: found };
+  } catch (err) {
+    if (err instanceof RowError && err.line === undefined) err.line = Number(r.__line) || undefined;
+    throw err;
+  }
+}
+
+/**
+ * The supplier's figures for a bill, read two ways: each line's own amounts
+ * (summed; a bill-level figure on its first line alone reads the same), and,
+ * when every row repeats the same amounts, the bill's figures written on each
+ * of its lines (as many exports do), taken once.
+ */
+function supplierFiguresOf(rows: Row[]): { perLine: SupplierFigures | null; repeated: SupplierFigures | null } {
+  const cols = [...TAX_HEADS, ['invoice_value', 'Invoice value'] as const];
+  const cells = cols.map(([k, label]) => rows.map((r) => paise(r[k], label)));
+  if (cells.every((c) => c.every((v) => v === null))) return { perLine: null, repeated: null };
+  const sum = (c: (number | null)[]) => (c.every((v) => v === null) ? null : c.reduce<number>((t, v) => t + (v ?? 0), 0));
+  const fig = (pick: (c: (number | null)[]) => number | null): SupplierFigures => ({
+    igstPaise: pick(cells[0]), cgstPaise: pick(cells[1]), sgstPaise: pick(cells[2]), cessPaise: pick(cells[3]), invoiceValuePaise: pick(cells[4]),
+  });
+  const same = rows.length > 1 && cells.every((c) => c.every((v) => v === c[0]));
+  return { perLine: fig(sum), repeated: same ? fig((c) => c[0]) : null };
+}
+
 const bills: GroupHandler = async (trx, ctx, l, rows) => {
   const when = date(rows[0].date, 'Date');
+  const billNo = str(rows[0].bill_no);
+  const book = await bookOf(trx, ctx, l);
+  // One bill has one supplier: the GSTIN on any of its rows, the same on all.
+  const gstins = [...new Set(rows.map((r) => opt(r.vendor_gstin)?.toUpperCase().replace(/\s/g, '')).filter((g): g is string => !!g))];
+  if (gstins.length > 1) fail(`The rows of bill ${billNo} give different GSTINs (${gstins.join(', ')}): one bill has one supplier.`, 'Vendor GSTIN', gstins[1]);
+  const vendor: PartyFound = await viaMasters(() => findOrMakeParty(trx, book, 'vendor', {
+    name: str(rows[0].vendor), gstin: gstins[0] ?? null, stateCode: state(rows[0].vendor_state),
+    address: opt(rows[0].vendor_address), city: opt(rows[0].vendor_city), pincode: opt(rows[0].vendor_pincode),
+  }), VENDOR_FIELDS);
+  const vendorId = vendor.id;
   // The supplier's bill already in the books: left alone ("Skip Duplicates"), or named.
-  const vendorId = party(l, rows[0].vendor, 'vendor', 'Vendor');
-  const twin = (await findBillDuplicates(trx, ctx.orgId, { vendorId, vendorInvoiceNo: str(rows[0].bill_no) })).exact;
+  const twin = (await findBillDuplicates(trx, ctx.orgId, { vendorId, vendorInvoiceNo: billNo })).exact;
   if (twin) {
-    l.skipReason = `${str(rows[0].bill_no)} from ${str(rows[0].vendor)} is already in your books as ${twin.internalNo}, dated ${twin.date} (${twin.why}): left out, not entered twice.`;
-    l.skipField = "Supplier's bill number"; l.skipValue = str(rows[0].bill_no);
+    l.skipReason = `${billNo} from ${str(rows[0].vendor)} is already in your books as ${twin.internalNo}, dated ${twin.date} (${twin.why}): left out, not entered twice.`;
+    l.skipField = "Supplier's bill number"; l.skipValue = billNo;
     if (ctx.onDuplicate === 'skip') return 'skipped';
     duplicate(`already in your books as ${twin.internalNo}, dated ${twin.date} (${twin.why}).`, "Supplier's bill number", rows[0].bill_no);
   }
   const lines = [];
-  for (const r of rows) lines.push(await lineOf(trx, ctx, l, r));
-  await createBill(trx, ctx.orgId, ctx.userId, {
+  const itemsMade: ItemFound[] = [];
+  for (const r of rows) {
+    const { line, item } = await billLineOf(trx, ctx, l, book, r);
+    lines.push(line);
+    if (item?.made) itemsMade.push(item);
+  }
+  const input = {
     branchId: ctx.branchId, vendorId,
-    vendorInvoiceNo: str(rows[0].bill_no), date: when,
-    dueDate: str(rows[0].due_date) ? date(rows[0].due_date, 'Due date') : when, status: 'open', lines,
+    vendorInvoiceNo: billNo, date: when,
+    dueDate: str(rows[0].due_date) ? date(rows[0].due_date, 'Due date') : when, status: 'open' as const, lines,
     // A look-alike of another bill is imported only with the file's reason (services/bill-duplicates.ts).
     duplicateReason: opt(rows[0].duplicate_reason),
+  };
+  const { perLine, repeated } = supplierFiguresOf(rows);
+  // Figures repeated on every row are most likely the bill's own, written on
+  // each line: tried first, then as each line's. The supplier-figures check
+  // runs before createBill writes anything, so a reading it refuses leaves
+  // nothing to undo.
+  const readings = [repeated, perLine].filter((f): f is SupplierFigures => !!f);
+  let done: Awaited<ReturnType<typeof createBill>> | null = null;
+  let firstErr: unknown = null;
+  for (const supplierFigures of readings.length ? readings : [null]) {
+    try {
+      done = await createBill(trx, ctx.orgId, ctx.userId, { ...input, supplierFigures });
+      break;
+    } catch (err) {
+      if ((err as { code?: string })?.code !== 'supplier_figures') throw err;
+      firstErr ??= err;
+    }
+  }
+  if (!done) fail((firstErr as Error).message, (firstErr as Error).message.startsWith("The supplier's invoice value") ? 'Invoice value' : 'IGST / CGST / SGST');
+  track(l, 'bills', done!.id);
+  if (vendor.made) { track(l, 'contacts', vendorId); l.made.vendors.push(vendor.gstin ? `${vendor.name} (${vendor.gstin})` : vendor.name); }
+  if (vendor.widened) l.made.widened.push(vendor.name);
+  if (!vendor.made && l.key(vendor.name) !== l.key(str(rows[0].vendor))) l.made.sameGstin.push(`${str(rows[0].vendor)} → ${vendor.name}`);
+  for (const it of itemsMade) { track(l, 'items', it.id); l.made.items.push(it.name); }
+};
+
+// ── Expense vouchers, posted as journals ─────────────────────────────────────
+//
+// An expense voucher as Tally and most accountants keep it (client list
+// 2026-12-21, item 6): several lines, debiting the expense heads and any
+// input GST, crediting the bank or cash it was paid from, the supplier it is
+// owed to, and the TDS withheld. Each is posted as one journal entry. Its
+// accounts are found as a person reading a Tally voucher would find them: by
+// code or name, a bank by its name, Tally's tax ledgers by what their names
+// say, and a party's own name as what is owed to (or by) them. An expense
+// head debited that the chart lacks is made, since that is what such a line
+// can only be; a credit to an unknown name is refused, since it could be a
+// bank, a loan or a supplier and a wrong guess would misstate a balance.
+//
+// Input GST a journal posts is not claimed by GSTR-3B: table 4(A) is built
+// from bills, expenses and bills of entry (gst/gstr3b-form.ts), and the
+// GSTR-3B check lists such journal postings as a difference to explain. The
+// template says so; a supplier's tax invoice belongs in Bills.
+
+const AP_WORDS = /^(sundry\s+creditors?|creditors?|trade\s+payables?|accounts?\s+payables?)$/i;
+const AR_WORDS = /^(sundry\s+debtors?|debtors?|trade\s+receivables?|accounts?\s+receivables?)$/i;
+const CASH_WORDS = /^(cash|cash\s*-?\s*in\s*-?\s*hand|petty\s+cash|cash\s+account)$/i;
+/** Tally's voucher types that are not expenses: brought in by their own imports instead. */
+const NOT_EXPENSE_VOUCHER = /\b(sales?|purchases?|receipts?|credit\s+notes?|debit\s+notes?|stock|delivery|receipt\s+note|orders?|physical|memorandum|reversing)\b/i;
+
+const expenseVouchers: GroupHandler = async (trx, ctx, l, rows) => {
+  const vno = str(rows[0].voucher_no);
+  const when = date(rows[0].date, 'Date');
+  const other = rows.find((r) => str(r.date) && date(r.date, 'Date') !== when);
+  if (other) fail(`Every line of a voucher has one date: this one has ${when} and ${date(other.date, 'Date')}.`, 'Date', other.date);
+  const vtype = rows.map((r) => str(r.voucher_type)).find(Boolean) ?? '';
+  if (vtype && NOT_EXPENSE_VOUCHER.test(vtype)) {
+    fail(`A ${vtype} voucher is not an expense voucher: import sales as invoices, purchases as bills and receipts as payments received (or bring them from Tally's vouchers).`, 'Voucher type', vtype);
+  }
+  if (rows.length < 2) fail('A voucher needs at least two lines: what was spent, and where the money came from or who is owed it.', 'Account', rows[0].account);
+  const memoBase = `Expense voucher ${vno}`.slice(0, 120);
+  // The same voucher already posted (this file, or an earlier one, imported
+  // twice): found by its number and date, unless it was reversed since.
+  const twin = await sql<{ entry_no: number }>`
+    SELECT e.entry_no FROM journal_entries e
+     WHERE e.org_id = ${ctx.orgId} AND e.source_type = 'manual' AND e.entry_date = ${when}
+       AND (e.memo = ${memoBase} OR e.memo LIKE ${`${memoBase.replace(/[\\%_]/g, (c) => `\\${c}`)} — %`})
+       AND e.reversal_of_entry_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM journal_entries r WHERE r.org_id = e.org_id AND r.reversal_of_entry_id = e.id)
+     LIMIT 1`.execute(trx);
+  if (twin.rows[0]) {
+    l.skipReason = `Voucher ${vno} of ${when} is already in your books as journal ${twin.rows[0].entry_no}: left out, not posted twice.`;
+    l.skipField = 'Voucher number'; l.skipValue = vno;
+    if (ctx.onDuplicate === 'skip') return 'skipped';
+    duplicate(`Voucher ${vno} of ${when} is already in your books as journal ${twin.rows[0].entry_no}.`, 'Voucher number', vno);
+  }
+
+  const book = await bookOf(trx, ctx, l);
+  const made = { vendors: [] as PartyFound[], accounts: [] as { id: number; name: string }[] };
+  const acctOf = (code: string) => l.accounts.get(code) ?? fail(`Account ${code} is missing from your chart.`);
+  // A party on a line: found, or made as a vendor (a customer is never guessed).
+  const partyFor = async (name: string, want: 'vendor' | 'customer' | null) => {
+    if (want === 'customer') {
+      const c = await findParty(trx, book, name);
+      if (!c) fail(`"${name}" is not one of your customers. Add the customer first: only a supplier is made from a voucher.`, 'Party', name);
+      return c!;
+    }
+    const existing = want === null ? await findParty(trx, book, name) : null;
+    if (existing) return existing;
+    const p = await viaMasters(() => findOrMakeParty(trx, book, 'vendor', { name }), { Name: 'Party', State: 'Party' });
+    if (p.made) made.vendors.push(p);
+    if (p.widened) l.made.widened.push(p.name);
+    return p;
+  };
+
+  const lines: DraftLine[] = [];
+  let dr = 0, cr = 0;
+  for (const r of rows) {
+    try {
+      const d = paise(r.debit, 'Debit') ?? 0;
+      const c = paise(r.credit, 'Credit') ?? 0;
+      if (d < 0 || c < 0) fail('Give a debit or a credit, not a negative amount.', d < 0 ? 'Debit' : 'Credit', d < 0 ? r.debit : r.credit);
+      if ((d > 0) === (c > 0)) fail('Give each line a debit or a credit, not both or neither.', 'Debit', r.debit);
+      const side = d > 0 ? 'debit' : 'credit';
+      const name = str(r.account);
+      const partyName = str(r.party);
+      let accountId: number;
+      let contactId: number | null = null;
+      // What is owed to (or by) a party: a blank account with a party, the
+      // payables or receivables by any of their names, or the party's own
+      // name as Tally's party ledger.
+      const owed = async (who: string, want: 'vendor' | 'customer' | null) => {
+        const p = await partyFor(who, want);
+        // A customer alone is what they owe us; anyone we buy from, what we owe them.
+        const toAr = want === 'customer' || (want === null && p.kind === 'customer');
+        accountId = acctOf(toAr ? CODE.AR : CODE.AP).id;
+        contactId = p.id;
+      };
+      const byCode = l.accounts.get(name) ?? l.accountsByName.get(l.key(name));
+      const bank = l.banks.get(l.key(name));
+      const tax = name ? taxLedgerCode(name, side) : null;
+      if (!name) {
+        if (!partyName) fail('Give the account, or the party for what is owed to them.', 'Account', '');
+        await owed(partyName, null);
+      } else if (byCode?.code === CODE.AP || AP_WORDS.test(name)) {
+        if (!partyName) fail(`${name} is what you owe suppliers: name the party on the line.`, 'Party', '');
+        await owed(partyName, 'vendor');
+      } else if (byCode?.code === CODE.AR || AR_WORDS.test(name)) {
+        if (!partyName) fail(`${name} is what customers owe you: name the party on the line.`, 'Party', '');
+        await owed(partyName, 'customer');
+      } else if (byCode) {
+        accountId = byCode.id;
+      } else if (bank) {
+        accountId = bank.ledger_account_id;
+      } else if (tax) {
+        accountId = acctOf(tax).id;
+      } else if (CASH_WORDS.test(name)) {
+        accountId = acctOf(CODE.CASH).id;
+      } else if (await findParty(trx, book, name)) {
+        await owed(name, null);
+      } else if (side === 'debit') {
+        const a = await viaMasters(() => findOrMakeExpenseAccount(trx, book, name, `Made by the expense vouchers import (voucher ${vno})`), { Account: 'Account' });
+        if (a.made) made.accounts.push(a);
+        accountId = a.id;
+      } else {
+        fail(`"${name}" is not in your chart of accounts, nor a bank or cash account. A credit has to name where the money came from or who is owed it, which cannot be guessed: add the account first (Chart of Accounts), or give the party.`, 'Account', name);
+      }
+      // A party named beside an expense or tax line is kept on it, as the journals import keeps it.
+      if (contactId === null && partyName) contactId = (await partyFor(partyName, null)).id;
+      lines.push({ accountId: accountId!, debit: d, credit: c, contactId, description: opt(r.narration) });
+      dr += d; cr += c;
+    } catch (err) {
+      if (err instanceof RowError && err.line === undefined) err.line = Number(r.__line) || undefined;
+      throw err;
+    }
+  }
+  if (dr !== cr) {
+    fail(`Voucher ${vno} does not balance: debits ${rupees(dr)}, credits ${rupees(cr)}, a difference of ${rupees(Math.abs(dr - cr))}. Every voucher's debits and credits have to agree.`, 'Debit / Credit');
+  }
+  const narration = rows.map((r) => str(r.narration)).find(Boolean);
+  const entry = await postEntry(trx, {
+    orgId: ctx.orgId, branchId: ctx.branchId, date: when,
+    memo: (narration ? `${memoBase} — ${narration}` : memoBase).slice(0, 500),
+    sourceType: 'manual', userId: ctx.userId, module: 'accountant', lines,
   });
+  track(l, 'journal_entries', entry.id);
+  for (const v of made.vendors) { track(l, 'contacts', v.id); l.made.vendors.push(v.name); }
+  for (const a of made.accounts) { track(l, 'accounts', a.id); l.made.accounts.push(a.name); }
 };
 
 const linesOf = async (trx: Trx, ctx: ImportContext, l: Lookups, rows: Row[]) => {
@@ -700,6 +1004,7 @@ const purchaseOrders: GroupHandler = async (trx, ctx, l, rows) => {
 
 const GROUPED: Partial<Record<ImportKind, GroupHandler>> = {
   journals, invoices, bills, estimates, 'sales-orders': salesOrders, 'credit-notes': creditNotes, 'purchase-orders': purchaseOrders,
+  'expense-vouchers': expenseVouchers,
 };
 
 /** A failure as the rows the screen lists: the row's own problem, and any more the shared rules found. */
@@ -739,6 +1044,18 @@ export async function runImport(trx: Trx, ctx: ImportContext, kind: ImportKind, 
     const line = Number(rows[i]?.__line);
     return Number.isInteger(line) && line > 0 ? line : i + 2;
   };
+
+  // Tally's Day Book writes a voucher's number and date on its first line only:
+  // a line with neither carries on the voucher above it. Its closing Total
+  // line is a sum, not a voucher line.
+  if (kind === 'expense-vouchers') {
+    let last: Row | null = null;
+    rows = rows.filter((r) => str(r.voucher_no) || !/^(grand\s+)?totals?$/i.test(str(r.account))).map((r) => {
+      if (!str(r.voucher_no) && !str(r.date) && last) return { ...r, voucher_no: last.voucher_no, date: last.date };
+      last = r;
+      return r;
+    });
+  }
 
   // A mandatory field left empty fails its row (and the document it is part of).
   const blank = new Set<number>();
@@ -836,6 +1153,12 @@ export async function runImport(trx: Trx, ctx: ImportContext, kind: ImportKind, 
       if (g.blank) continue;
       await attempt(rowNo(g.first), () => grouped(trx, ctx, l, g.rows), str(g.rows[0][by]) || undefined);
     }
+    // What the documents made on the way, so the check shows it before anything is kept.
+    if (l.made.vendors.length) out.notes.push(`Vendors not in your books, made from the file: ${listed(l.made.vendors)}.`);
+    if (l.made.items.length) out.notes.push(`Items not in your books, made from the file: ${listed(l.made.items)}.`);
+    if (l.made.accounts.length) out.notes.push(`Expense accounts not in your chart, made from the file: ${listed(l.made.accounts)}.`);
+    if (l.made.widened.length) out.notes.push(`Now both a customer and a supplier: ${listed(l.made.widened)}.`);
+    if (l.made.sameGstin.length) out.notes.push(`Found by GSTIN under the name in your books: ${listed(l.made.sameGstin)}.`);
     out.createdIds = l.created;
     return out;
   }

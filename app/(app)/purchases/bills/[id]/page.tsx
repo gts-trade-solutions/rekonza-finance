@@ -318,6 +318,9 @@ export default function BillDetailPage() {
                         ...(bill.tax.cgstPaise ? [['CGST', bill.tax.cgstPaise] as const] : []),
                         ...(bill.tax.sgstPaise ? [[stateTaxLabel(bill.placeOfSupply), bill.tax.sgstPaise] as const] : []),
                         ...(bill.tax.igstPaise ? [['IGST', bill.tax.igstPaise] as const] : []),
+                        ...(bill.tax.cessPaise ? [['Cess', bill.tax.cessPaise] as const] : []),
+                        // The supplier's rounding to its invoice value (a bill imported from a register or Tally).
+                        ...(bill.roundOffPaise ? [['Round off', bill.roundOffPaise] as const] : []),
                       ].map(([label, value]) => (
                         <div key={String(label)} className="flex justify-between gap-4">
                           <dt className="text-muted-foreground">{label}</dt>

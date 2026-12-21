@@ -26,6 +26,10 @@ import { postEntry } from '../ledger/posting';
 import { createBankAccount } from '../services/banking';
 import { booksStartDate } from '../services/opening-balances';
 import { runImport, type ImportContext, type ImportOutcome, type Row } from './run';
+import {
+  docEnv, documentOutcomes, DOCUMENT_TYPES, prepareMasters, voucherAsDocument,
+  type DocEnv, type DocPart, type DocVoucher, type Resolved, type Resolver,
+} from './tally-documents';
 
 import {
   parseTallyMastersXml, NON_ACCOUNTING_TYPES, postsToBooks,
@@ -281,13 +285,20 @@ export async function importTally(trx: Trx, ctx: ImportContext, masters: TallyMa
 // ledgers, but not the GST returns, which are filed from documents raised in
 // this book. Bring vouchers across for periods whose returns Tally filed.
 
-/** Where a Tally ledger's lines go here: an account, and the customer or vendor for a party. */
-type Resolved = { accountId: number; contactId: number | null };
 /** One voucher, in the shape both sources give: lines debit-positive, in paise. */
-interface PostableVoucher {
-  guid: string; voucherType: string; baseType: string; number: string | null; date: string; narration: string | null;
-  lines: { ledger: string; debitPaise: number; creditPaise: number }[];
+type PostableVoucher = DocVoucher;
+
+/**
+ * Vouchers as documents (tally-documents.ts): the book's state for raising
+ * them, and which Tally group a ledger is under, when the masters say.
+ */
+interface AsDocuments {
+  env: DocEnv;
+  partyGroup: (ledger: string) => 'debtor' | 'creditor' | 'other' | null;
 }
+
+/** Whether vouchers come in as invoices, bills, notes and payments, or all as journal entries. */
+export interface VoucherImportOptions { asDocuments?: boolean }
 
 /** A file is not a connected company: its vouchers are kept apart from any connector's under this id. */
 export const FILE_COMPANY_ID = 0;
@@ -313,24 +324,52 @@ async function bookIndex(trx: Trx, orgId: number) {
 }
 
 /**
- * Post vouchers as journal entries, each once. A voucher with a ledger that
+ * Post vouchers, each once: as the document it is where it can be one (and
+ * `docs` is given), else as a journal entry. A voucher with a ledger that
  * names no account here is left out and named, never guessed at; one dated
  * before the books start is in the opening balances already.
  */
 async function postVouchers(
   trx: Trx, ctx: ImportContext, companyId: number, start: string, vouchers: PostableVoucher[],
-  resolve: (ledger: string, v: PostableVoucher, line: PostableVoucher['lines'][number]) => Resolved | null,
-  source = 'Tally',
-): Promise<ImportOutcome> {
-  const out: ImportOutcome = { kind: 'journals', rows: 0, created: 0, skipped: 0, errors: [], notes: [] };
+  resolve: Resolver, source = 'Tally', docs: AsDocuments | null = null,
+): Promise<ImportOutcome[]> {
+  const out: ImportOutcome = { kind: 'journals', ...(docs ? { label: `Journal entries from ${source}` } : {}), rows: 0, created: 0, skipped: 0, errors: [], notes: [] };
   const done = await trx.selectFrom('tally_voucher_imports').select('guid')
     .where('org_id', '=', ctx.orgId).where('company_id', '=', companyId).execute();
   const imported = new Set(done.map((d) => d.guid));
   const unresolved = new Set<string>();
+  const made = new Map<DocPart, { created: number; numbers: string[]; notes: string[] }>();
+  const asJournal: string[] = [];
+  const already: string[] = [];
+  let docSkipped = 0;
   for (const [i, v] of vouchers.entries()) {
-    out.rows++;
     const label = `${v.voucherType}${v.number ? ` ${v.number}` : ''} of ${v.date}`;
-    if (imported.has(v.guid)) { out.skipped++; continue; }
+    if (imported.has(v.guid)) {
+      if (docs && DOCUMENT_TYPES.has(v.baseType)) docSkipped++;
+      else { out.rows++; out.skipped++; }
+      continue;
+    }
+    if (docs && DOCUMENT_TYPES.has(v.baseType)) {
+      await prepareMasters(trx, docs.env, v, resolve, docs.partyGroup);
+      const r = await voucherAsDocument(trx, docs.env, v, resolve, i + 1);
+      if ('made' in r) {
+        await trx.insertInto('tally_voucher_imports').values({ org_id: ctx.orgId, company_id: companyId, guid: v.guid, journal_entry_id: r.journalEntryId }).execute();
+        imported.add(v.guid);
+        const m = made.get(r.made) ?? { created: 0, numbers: [], notes: [] };
+        m.created++;
+        m.numbers.push(r.number);
+        if (r.note) m.notes.push(`${label}: ${r.note}`);
+        made.set(r.made, m);
+        continue;
+      }
+      if ('already' in r) {
+        already.push(`${label} (${r.already})`);
+        docSkipped++;
+        continue;
+      }
+      if (!r.quiet) asJournal.push(`${label}: ${r.journal}`);
+    }
+    out.rows++;
     const placed = v.lines.map((l) => ({ l, r: resolve(l.ledger, v, l) }));
     const missing = [...new Set(placed.filter((p) => !p.r).map((p) => p.l.ledger))];
     if (missing.length) {
@@ -363,16 +402,44 @@ async function postVouchers(
           : 'Bring the chart of accounts, customer and vendor lists along, or add them here with the same names.'),
     );
   }
+  if (!docs) {
+    out.notes.push(
+      `Vouchers from ${start}; anything earlier is in the opening balances. ` +
+        'They post as journal entries and are not part of the GST returns, which are filed from documents raised here.',
+    );
+    return [out];
+  }
+
+  const parts = documentOutcomes(made, source);
+  if (asJournal.length) {
+    out.notes.push(`${asJournal.length} sale, purchase, note, receipt or payment voucher(s) could not be raised as the document they are, so they posted as journal entries (in the books and the ledgers, but not in the GST returns):`);
+    out.notes.push(...asJournal.slice(0, 25).map((x) => `• ${x}.`));
+    if (asJournal.length > 25) out.notes.push(`…and ${asJournal.length - 25} more.`);
+  }
+  if (already.length) {
+    out.notes.push(`${already.length} voucher(s) are already in your books as documents raised here, so they were left out: ${already.slice(0, 8).join('; ')}${already.length > 8 ? '…' : ''}.`);
+  }
+  if (docs.env.noIrn.length) {
+    const inv = parts.find((p) => p.kind === 'invoices') ?? out;
+    inv.notes.push(
+      `${docs.env.noIrn.length} invoice(s) fall under e-invoicing but Tally's file carries no IRN for them: ${docs.env.noIrn.slice(0, 8).join(', ')}${docs.env.noIrn.length > 8 ? '…' : ''}. ` +
+        'They are not sent to the IRP from here. They were issued in Tally, and registered there if they had to be.',
+    );
+  }
+  out.rows += docSkipped;
+  out.skipped += docSkipped;
   out.notes.push(
-    `Vouchers from ${start}; anything earlier is in the opening balances. ` +
-      'They post as journal entries and are not part of the GST returns, which are filed from documents raised here.',
+    `Vouchers from ${start}; anything earlier is in the opening balances. Sales, purchases, credit and debit notes, receipts and payments came in as ` +
+      'invoices, bills, notes and payments, so the invoice and bill lists, the party pages, stock and the GST returns include them. ' +
+      'Contras, journals and anything that did not fit a document posted as journal entries.',
   );
-  return out;
+  return [...parts, out];
 }
 
 export async function importTallyVouchers(
   trx: Trx, ctx: ImportContext, companyId: number, range: { from?: string | null; to?: string | null } = {},
-): Promise<ImportOutcome> {
+  opts: VoucherImportOptions = {},
+): Promise<ImportOutcome[]> {
   const company = await trx.selectFrom('tally_companies').select(['id', 'name'])
     .where('id', '=', companyId).where('org_id', '=', ctx.orgId).executeTakeFirst();
   if (!company) throw new Error('That Tally company is not connected to this book.');
@@ -412,7 +479,7 @@ export async function importTallyVouchers(
   }
 
   const rows = await trx.selectFrom('tally_vouchers')
-    .select(['id', 'guid', 'voucher_type', 'base_type', 'number', 'date', 'narration'])
+    .select(['id', 'guid', 'voucher_type', 'base_type', 'number', 'date', 'narration', 'party', 'reference'])
     .where('company_id', '=', companyId).where('is_cancelled', '=', 0).where('is_optional', '=', 0)
     .where('amount_paise', '>', 0).where('date', '>=', from)
     .$if(!!range.to, (q) => q.where('date', '<=', range.to!))
@@ -426,12 +493,31 @@ export async function importTallyVouchers(
 
   const vouchers: PostableVoucher[] = rows.map((v) => ({
     guid: v.guid, voucherType: v.voucher_type, baseType: v.base_type, number: v.number,
-    date: String(v.date).slice(0, 10), narration: v.narration,
+    date: String(v.date).slice(0, 10), narration: v.narration, party: v.party, reference: v.reference,
     lines: (linesOf.get(v.id) ?? []).map((l) => ({ ledger: l.ledger, debitPaise: Number(l.debit_paise), creditPaise: Number(l.credit_paise) })),
   }));
-  const out = await postVouchers(trx, ctx, companyId, from, vouchers, (ledger) => resolved.get(ledger.toLowerCase()) ?? null);
-  if (range.to) out.notes[out.notes.length - 1] = out.notes[out.notes.length - 1].replace(`Vouchers from ${from};`, `Vouchers from ${from} to ${range.to};`);
+  // The connector mirrors ledger entries, not stock lines: its sales and purchases come in line by ledger.
+  const parentOf = new Map(ledgers.map((l) => [l.name.toLowerCase(), l.parent]));
+  const docs: AsDocuments | null = opts.asDocuments === false ? null : {
+    env: await docEnv(trx, ctx, [],
+      (ledger, contactId, receivable) => {
+        const accountId = book.byCode.get(receivable ? CODE.AR : CODE.AP);
+        if (accountId) resolved.set(ledger.toLowerCase(), { accountId, contactId });
+      },
+      (ledger, accountId) => resolved.set(ledger.toLowerCase(), { accountId, contactId: null })),
+    partyGroup: (ledger) => groupOf(groupMap, parentOf.get(ledger.toLowerCase())),
+  };
+  const out = await postVouchers(trx, ctx, companyId, from, vouchers, (ledger) => resolved.get(ledger.toLowerCase()) ?? null, 'Tally', docs);
+  const last = out[out.length - 1];
+  if (range.to) last.notes[last.notes.length - 1] = last.notes[last.notes.length - 1].replace(`Vouchers from ${from};`, `Vouchers from ${from} to ${range.to};`);
   return out;
+}
+
+/** Which kind of Tally group a ledger is under: a party's, another, or null when no master says. */
+function groupOf(groups: Map<string, string>, parent: string | undefined): 'debtor' | 'creditor' | 'other' | null {
+  if (parent === undefined) return null;
+  const p = primaryOf(groups, parent);
+  return p?.kind === 'debtor' ? 'debtor' : p?.kind === 'creditor' ? 'creditor' : 'other';
 }
 
 /**
@@ -444,7 +530,9 @@ export async function importTallyVouchers(
 export async function importTallyFileVouchers(
   trx: Trx, ctx: ImportContext, fileVouchers: TallyFileVoucher[], masters?: TallyMasters,
   from: { companyId: number; source: string } = { companyId: FILE_COMPANY_ID, source: 'Tally' },
-): Promise<ImportOutcome> {
+  // QuickBooks' journal report names no stock and no tax lines a document could be raised from.
+  opts: VoucherImportOptions = { asDocuments: from.source === 'Tally' },
+): Promise<ImportOutcome[]> {
   const start = (await booksStartDate(trx, ctx.orgId)).date;
   const book = await bookIndex(trx, ctx.orgId);
   const groups = masters?.groups ?? new Map<string, string>();
@@ -454,7 +542,7 @@ export async function importTallyFileVouchers(
   const early = posting.filter((v) => v.date < start);
   const vouchers = posting.filter((v) => v.date >= start);
 
-  const resolve = (ledger: string, v: PostableVoucher, line: PostableVoucher['lines'][number]): Resolved | null => {
+  const resolve: Resolver = (ledger, v, line) => {
     const key = ledger.toLowerCase();
     if (key === 'profit & loss a/c') return accountOnly(book.byCode.get(CODE.RETAINED));
     const parent = parentOf.get(key);
@@ -489,13 +577,20 @@ export async function importTallyFileVouchers(
     return accountOnly(book.byName.get(key));
   };
 
-  const out = await postVouchers(trx, ctx, from.companyId, start, vouchers, resolve, from.source);
+  const docs: AsDocuments | null = opts.asDocuments === false ? null : {
+    env: await docEnv(trx, ctx, masters?.stockItems ?? [],
+      (ledger, contactId, receivable) => book.contactBy.set(ledger.toLowerCase(), { id: contactId, kind: receivable ? 'customer' : 'vendor' }),
+      (ledger, accountId) => book.byName.set(ledger.toLowerCase(), accountId)),
+    partyGroup: (ledger) => groupOf(groups, parentOf.get(ledger.toLowerCase())),
+  };
+  const outs = await postVouchers(trx, ctx, from.companyId, start, vouchers, resolve, from.source, docs);
+  const out = outs[outs.length - 1];
   const left = fileVouchers.length - posting.length;
   if (early.length) out.notes.unshift(`${early.length} voucher(s) are dated before the books start (${start}): they are in the opening balances, so they were left out.`);
   if (left) out.notes.unshift(`${left} voucher(s) in the file post nothing to the books (cancelled, optional, orders, stock or memo vouchers, or entries that do not balance), so they were left out.`);
   out.rows += early.length;
   out.skipped += early.length;
-  return out;
+  return outs;
 }
 
 const accountOnly = (accountId: number | null | undefined): Resolved | null => (accountId ? { accountId, contactId: null } : null);

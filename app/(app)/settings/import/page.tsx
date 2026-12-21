@@ -32,6 +32,7 @@ import { cellText, guessFileKind, readGrid } from '@/lib/imports/read-file';
 import { takeHandedOver, type HandedOver } from '@/lib/imports/handover';
 import { QuickBooksImport } from '@/components/quickbooks/file-import';
 import { PdfInvoiceImport } from '@/components/imports/pdf-invoice-import';
+import { VoucherModeChoice } from '@/components/tally/voucher-mode';
 
 const TABS = ['sheet', 'pdf', 'tally', 'quickbooks'] as const;
 type Tab = (typeof TABS)[number];
@@ -481,8 +482,9 @@ function TallyImport() {
 }
 
 /**
- * After the masters: the company's vouchers, posted here as journal entries.
- * Run it again later and only what is new comes across.
+ * After the masters: the company's vouchers, as invoices, bills, notes and
+ * payments where they are those (the rest as journal entries), or all as
+ * journal entries. Run it again later and only what is new comes across.
  */
 function TallyVouchers({ companies }: { companies: { id: string; name: string }[] }) {
   const [companyId, setCompanyId] = useState(companies[0]?.id ?? '');
@@ -490,12 +492,13 @@ function TallyVouchers({ companies }: { companies: { id: string; name: string }[
   const [to, setTo] = useState('');
   const [result, setResult] = useState<ImportResponse | null>(null);
   const [busy, setBusy] = useState<false | 'check' | 'import'>(false);
+  const [asDocuments, setAsDocuments] = useState(true);
   const run = async (dryRun: boolean) => {
     setBusy(dryRun ? 'check' : 'import');
     try {
-      const r = await imports.tallyVouchers(companyId, from || null, to || null, dryRun);
+      const r = await imports.tallyVouchers(companyId, from || null, to || null, dryRun, asDocuments);
       setResult(r);
-      if (r.committed) toast.success(`${r.outcomes[0]?.created ?? 0} voucher(s) posted`);
+      if (r.committed) toast.success(`${r.outcomes.reduce((t, o) => t + o.created, 0)} voucher(s) brought in`);
     } catch (e) {
       toast.error('The import did not run', { description: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -508,12 +511,12 @@ function TallyVouchers({ companies }: { companies: { id: string; name: string }[
       <div>
         <p className="text-sm font-medium">Vouchers from a connected company</p>
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-          Once the masters are across, every voucher the connector has read from the day these books start comes across
-          as a journal entry, with its Tally type, number and narration — so the ledgers and statements carry on where Tally
-          left off. They are not invoices, so they do not enter the GST returns: bring across periods whose returns Tally
-          already filed. Running it again brings only vouchers not yet posted.
+          Once the masters are across, every voucher the connector has read from the day these books start comes across,
+          so the ledgers and statements carry on where Tally left off. The connector reads ledger entries, not stock lines:
+          a sale or purchase comes in line by ledger. Running it again brings only vouchers not yet brought in.
         </p>
       </div>
+      <VoucherModeChoice value={asDocuments} onChange={(v) => { setAsDocuments(v); setResult(null); }} disabled={!!busy} />
       <div className="grid gap-3 sm:grid-cols-3">
         <label className="space-y-1 text-xs">
           <span className="text-muted-foreground">Company</span>

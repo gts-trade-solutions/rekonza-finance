@@ -60,6 +60,7 @@ const NAME_HINTS: [RegExp, ImportKind][] = [
   [/credit.?note/, 'credit-notes'],
   [/payments?.?received|receipts?/, 'payments-received'],
   [/payments?.?made/, 'payments-made'],
+  [/expense.?voucher|day.?book|journal.?register/, 'expense-vouchers'],
   [/expense/, 'expenses'],
   [/journal/, 'journals'],
   [/opening.?(un)?paid|unpaid|outstanding|opening.?bill/, 'opening-bills'],

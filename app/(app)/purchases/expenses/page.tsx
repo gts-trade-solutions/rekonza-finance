@@ -396,7 +396,7 @@ export default function ExpensesPage() {
               </Dialog>
             )}
           </>
-        }<ModuleMenu slug="expenses" onRefresh={() => void state.refetch()} /></>
+        }<ModuleMenu slug="expenses" also={['expense-vouchers']} onRefresh={() => void state.refetch()} /></>
         }
       />
 

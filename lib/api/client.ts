@@ -3306,12 +3306,12 @@ export const imports = {
   /** The checked invoices: new parties, sales invoices and supplier bills, all or nothing. */
   pdfInvoices: (docs: PdfImportDoc[], dryRun: boolean) => api.post<ImportResponse>('/api/imports', { source: 'pdf-invoices', docs, dryRun }),
   /** Masters, vouchers, or both, from one or more files Tally exported. */
-  tallyFiles: (files: string[], dryRun: boolean) => api.post<ImportResponse>('/api/imports', { source: 'tally-xml', files, dryRun }),
+  tallyFiles: (files: string[], dryRun: boolean, asDocuments = true) => api.post<ImportResponse>('/api/imports', { source: 'tally-xml', files, dryRun, asDocuments }),
   tallyCompany: (companyId: string, dryRun: boolean) =>
     api.post<ImportResponse>('/api/imports', { source: 'tally-company', companyId, dryRun }),
-  /** A connected company's vouchers, posted as journal entries. */
-  tallyVouchers: (companyId: string, from: string | null, to: string | null, dryRun: boolean) =>
-    api.post<ImportResponse>('/api/imports', { source: 'tally-vouchers', companyId, from, to, dryRun }),
+  /** A connected company's vouchers: as invoices, bills, notes and payments (the rest journal entries), or all as journal entries. */
+  tallyVouchers: (companyId: string, from: string | null, to: string | null, dryRun: boolean, asDocuments = true) =>
+    api.post<ImportResponse>('/api/imports', { source: 'tally-vouchers', companyId, from, to, dryRun, asDocuments }),
 };
 
 // ── Status review 7, builder A: audit trail integrity and export ─────────────

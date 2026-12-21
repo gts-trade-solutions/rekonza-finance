@@ -531,7 +531,7 @@ export default function JournalsPage() {
             </Dialog>
             </div>
           )
-        }<ModuleMenu slug="journals" onRefresh={() => void state.refetch()} /></>
+        }<ModuleMenu slug="journals" also={['expense-vouchers']} onRefresh={() => void state.refetch()} /></>
         }
       />
 

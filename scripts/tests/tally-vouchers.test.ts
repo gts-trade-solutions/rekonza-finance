@@ -67,7 +67,7 @@ async function voucher(f: Fixture, guid: string, type: string, date: string, lin
 
 const ctx = (f: Fixture) => ({ orgId: f.orgId, userId: null, branchId: f.branchId, onDuplicate: 'skip' as const });
 
-test('vouchers post as journals, mapped ledger by ledger, once', async () => {
+test('as journal entries only: mapped ledger by ledger, once', async () => {
   await withFixture(async (f) => {
     await voucher(f, 's-1', 'Sales', '2026-05-02', [['Sharma Traders', 11_800_00, 0], ['Sales', 0, 10_000_00], ['Output CGST 9%', 0, 900_00], ['Output SGST 9%', 0, 900_00]]);
     await voucher(f, 'r-1', 'Receipt', '2026-05-20', [['HDFC Current', 11_800_00, 0], ['Sharma Traders', 0, 11_800_00]]);
@@ -76,7 +76,7 @@ test('vouchers post as journals, mapped ledger by ledger, once', async () => {
     // Courier Charges has no account here yet.
     await voucher(f, 'p-1', 'Payment', '2026-05-25', [['Courier Charges', 500_00, 0], ['HDFC Current', 0, 500_00]]);
 
-    const out = await importTallyVouchers(f.trx, ctx(f), f.companyId);
+    const [out] = await importTallyVouchers(f.trx, ctx(f), f.companyId, {}, { asDocuments: false });
     assert.equal(out.created, 2);
     assert.equal(out.errors.length, 1);
     assert.match(out.errors[0].message, /no account for Courier Charges/);
@@ -91,7 +91,7 @@ test('vouchers post as journals, mapped ledger by ledger, once', async () => {
 
     // The missing ledger added, the run repeated: only the new one comes across.
     await f.trx.insertInto('accounts').values({ org_id: f.orgId, code: '6650', name: 'Courier Charges', type: 'expense' }).execute();
-    const again = await importTallyVouchers(f.trx, ctx(f), f.companyId);
+    const [again] = await importTallyVouchers(f.trx, ctx(f), f.companyId, {}, { asDocuments: false });
     assert.equal(again.created, 1);
     assert.equal(again.skipped, 2);
   });

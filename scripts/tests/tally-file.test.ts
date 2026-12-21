@@ -91,7 +91,7 @@ test('masters and vouchers in one upload: the company comes across, every vouche
     const file = parseTallyFiles([tallySampleXml(TODAY)]);
     const masters = await importTally(f.trx, ctx(f), file.masters);
     assert.deepEqual(masters.flatMap((o) => o.errors), []);
-    const out = await importTallyFileVouchers(f.trx, ctx(f), file.vouchers, file.masters);
+    const [out] = await importTallyFileVouchers(f.trx, ctx(f), file.vouchers, file.masters, undefined, { asDocuments: false });
     assert.deepEqual(out.errors, []);
     assert.equal(out.created, 7);
     assert.match(out.notes.join(' '), /2 voucher\(s\) in the file post nothing/);
@@ -110,7 +110,7 @@ test('masters and vouchers in one upload: the company comes across, every vouche
     assert.ok((await verifyLedgerBalances(f.trx, f.orgId)).balanced);
 
     // The same file again: nothing doubles.
-    const again = await importTallyFileVouchers(f.trx, ctx(f), file.vouchers, file.masters);
+    const [again] = await importTallyFileVouchers(f.trx, ctx(f), file.vouchers, file.masters, undefined, { asDocuments: false });
     assert.equal(again.created, 0);
     assert.equal(again.skipped, 7);
   });
@@ -170,7 +170,7 @@ test("a Tally party's page owes what their statement says: opening bills and vou
     ].join('')}</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>`;
     const file = parseTallyFiles([xml]);
     assert.deepEqual((await importTally(f.trx, ctx(f), file.masters)).flatMap((o) => o.errors), []);
-    const out = await importTallyFileVouchers(f.trx, ctx(f), file.vouchers, file.masters);
+    const [out] = await importTallyFileVouchers(f.trx, ctx(f), file.vouchers, file.masters, undefined, { asDocuments: false });
     assert.deepEqual(out.errors, []);
     assert.equal(out.created, 3);
 
@@ -216,7 +216,7 @@ test('vouchers alone, against masters already here: each ledger found by its nam
     const file = parseTallyFiles([xml]);
     assert.equal(file.vouchers.find((x) => x.guid === 'p1')?.lines.find((l) => l.ledger === 'Bosch Ltd')?.debitPaise, 10_000_00);
 
-    const out = await importTallyFileVouchers(f.trx, ctx(f), file.vouchers);
+    const [out] = await importTallyFileVouchers(f.trx, ctx(f), file.vouchers, undefined, undefined, { asDocuments: false });
     assert.equal(out.created, 2);
     assert.equal(out.errors.length, 1);
     assert.match(out.errors[0].message, /no account for Staff Welfare/);

@@ -15,9 +15,20 @@ import {
 import { importHref, importModule } from '@/lib/imports/modules';
 import { usePermission } from '@/lib/store/hooks';
 
-export function ModuleMenu({ slug, onRefresh, children }: {
+/** Another import offered beside the list's own, shown only to a role that may run it. */
+function AlsoImport({ slug }: { slug: string }) {
+  const router = useRouter();
+  const m = importModule(slug);
+  const can = usePermission(m?.module ?? 'sales', 'create');
+  if (!m || !can) return null;
+  return <DropdownMenuItem onClick={() => router.push(importHref(m.slug))} data-slot="module-import-also">Import {m.title}</DropdownMenuItem>;
+}
+
+export function ModuleMenu({ slug, also = [], onRefresh, children }: {
   /** The module's import (lib/imports/modules.ts). */
   slug: string;
+  /** Other imports for the same list ("Import Expense Vouchers" beside "Import Expenses"). */
+  also?: string[];
   /** Refresh List; without it the page reloads. */
   onRefresh?: () => void;
   /** More items, after Export. */
@@ -40,6 +51,7 @@ export function ModuleMenu({ slug, onRefresh, children }: {
             <DropdownMenuSubTrigger><Upload className="mr-2 size-4 text-primary" /> Import</DropdownMenuSubTrigger>
             <DropdownMenuSubContent>
               <DropdownMenuItem onClick={() => router.push(importHref(m.slug))} data-slot="module-import">Import {m.title}</DropdownMenuItem>
+              {also.map((a) => <AlsoImport key={a} slug={a} />)}
             </DropdownMenuSubContent>
           </DropdownMenuSub>
         )}

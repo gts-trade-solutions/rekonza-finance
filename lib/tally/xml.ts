@@ -64,6 +64,34 @@ export interface TallyFileLine {
   creditPaise: number;
 }
 
+/** A stock line of an invoice-mode voucher: what was sold or bought, before tax. */
+export interface TallyStockLine {
+  item: string;
+  /** Billed quantity, in the item's unit. */
+  qty: number;
+  unit: string | null;
+  /** Per unit, in paise, as Tally priced it; null when the file gives none. */
+  ratePaise: number | null;
+  /** The taxable value of the line, positive, in paise. */
+  amountPaise: number;
+  discountPct: number | null;
+  /** The sales or purchase ledger the line is allocated to. */
+  ledger: string | null;
+  hsn: string | null;
+  /** The line's GST rate (the IGST rate: CGST and SGST are half each), when the voucher carries it. */
+  gstRatePct: number | null;
+}
+
+/** One bill a party's entry is set against: "New Ref" raises one, "Agst Ref" settles one. */
+export interface TallyBillRef {
+  name: string;
+  /** New Ref, Agst Ref, Advance or On Account. */
+  type: string;
+  /** Positive, in paise. */
+  amountPaise: number;
+  creditDays: number | null;
+}
+
 export interface TallyFileVoucher {
   /** Tally's own id for the voucher, so a second import of the same file adds nothing. */
   guid: string;
@@ -79,6 +107,17 @@ export interface TallyFileVoucher {
   cancelled: boolean;
   optional: boolean;
   lines: TallyFileLine[];
+  /** The supplier's own bill number on a purchase ("Supplier Invoice No."). */
+  reference?: string | null;
+  partyGstin?: string | null;
+  /** The state Tally gave as the place of supply, by name or code. */
+  placeOfSupply?: string | null;
+  /** Invoice-mode stock lines, when the voucher has them. */
+  stock?: TallyStockLine[];
+  /** The party's bill-wise details. */
+  billRefs?: TallyBillRef[];
+  /** The e-invoice Tally registered for it, when it did. */
+  irn?: { irn: string; ackNo: string | null; ackDate: string | null } | null;
 }
 
 export interface TallyFile {
@@ -275,6 +314,66 @@ function voucherLines(body: string): TallyFileLine[] {
   }));
 }
 
+/** " 10 Nos" or "2.500 Kgs" → the number and its unit. */
+function quantity(v: string | null): { qty: number; unit: string | null } {
+  const m = /(-?[\d,]*\.?\d+)\s*([A-Za-z][A-Za-z.]*)?/.exec(v ?? '');
+  return m ? { qty: Math.abs(Number(m[1].replace(/,/g, ''))) || 0, unit: m[2] ?? null } : { qty: 0, unit: null };
+}
+
+/** The IGST-equivalent rate in a block's GST rate details: IGST as given, or CGST and SGST added up. */
+function gstRateIn(body: string): number | null {
+  const rates = blocks(body, 'RATEDETAILS.LIST').map((r) => ({ head: tag(r.body, 'GSTRATEDUTYHEAD') ?? '', rate: Number(tag(r.body, 'GSTRATE') ?? NaN) }))
+    .filter((r) => Number.isFinite(r.rate));
+  const igst = rates.find((r) => /igst|integrated/i.test(r.head));
+  if (igst) return igst.rate;
+  const halves = rates.filter((r) => /cgst|sgst|utgst|central|state/i.test(r.head));
+  return halves.length === 2 ? halves[0].rate + halves[1].rate : null;
+}
+
+/** The stock lines of an invoice-mode voucher. */
+function stockLines(body: string): TallyStockLine[] {
+  const out: TallyStockLine[] = [];
+  for (const name of ['ALLINVENTORYENTRIES.LIST', 'INVENTORYENTRIES.LIST']) {
+    for (const inv of blocks(body, name)) {
+      const mine = ownFields(inv.body);
+      const item = tag(mine, 'STOCKITEMNAME');
+      if (!item) continue;
+      const billed = quantity(tag(mine, 'BILLEDQTY') ?? tag(mine, 'ACTUALQTY'));
+      const rateText = tag(mine, 'RATE');
+      const rate = rateText ? Number(rateText.split('/')[0].replace(/[^0-9.-]/g, '')) : NaN;
+      const alloc = blocks(inv.body, 'ACCOUNTINGALLOCATIONS.LIST')[0]?.body ?? '';
+      const discount = Number((tag(mine, 'DISCOUNT') ?? '').replace(/[^0-9.]/g, ''));
+      out.push({
+        item,
+        qty: billed.qty,
+        unit: billed.unit ?? (rateText?.split('/')[1]?.trim() || null),
+        ratePaise: Number.isFinite(rate) && rate > 0 ? Math.round(rate * 100) : null,
+        amountPaise: Math.abs(debitPaise(tag(mine, 'AMOUNT'))),
+        discountPct: discount > 0 && discount < 100 ? discount : null,
+        ledger: alloc ? tag(ownFields(alloc), 'LEDGERNAME') : null,
+        hsn: (tag(mine, 'GSTHSNNAME') ?? tag(mine, 'HSNCODE'))?.replace(/\s/g, '') || null,
+        gstRatePct: gstRateIn(inv.body),
+      });
+    }
+    if (out.length) break;
+  }
+  return out;
+}
+
+/** The party's bill-wise details: on its own entry, or on whichever entry carries any. */
+function billRefsOf(body: string, party: string | null): TallyBillRef[] {
+  const entries = ['ALLLEDGERENTRIES.LIST', 'LEDGERENTRIES.LIST'].flatMap((n) => blocks(body, n));
+  const mine = entries.find((e) => party && tag(ownFields(e.body), 'LEDGERNAME')?.toLowerCase() === party.toLowerCase());
+  const from = mine ?? entries.find((e) => blocks(e.body, 'BILLALLOCATIONS.LIST').length);
+  if (!from) return [];
+  return blocks(from.body, 'BILLALLOCATIONS.LIST').map((b) => ({
+    name: tag(b.body, 'NAME') ?? '',
+    type: tag(b.body, 'BILLTYPE') ?? 'New Ref',
+    amountPaise: Math.abs(debitPaise(tag(b.body, 'AMOUNT'))),
+    creditDays: days(tag(b.body, 'BILLCREDITPERIOD')),
+  })).filter((b) => b.amountPaise > 0);
+}
+
 export function parseTallyVouchersXml(xml: string, voucherTypes?: Map<string, string>): TallyFileVoucher[] {
   const out: TallyFileVoucher[] = [];
   for (const v of blocks(xml, 'VOUCHER')) {
@@ -284,6 +383,10 @@ export function parseTallyVouchersXml(xml: string, voucherTypes?: Map<string, st
     const number = tag(v.body, 'VOUCHERNUMBER');
     const guid = tag(v.body, 'GUID') ?? attr(v.attrs, 'REMOTEID') ?? attr(v.attrs, 'VCHKEY')
       ?? `${date}|${voucherType}|${number ?? ''}|${tag(v.body, 'MASTERID') ?? out.length}`;
+    const party = tag(v.body, 'PARTYLEDGERNAME') ?? tag(v.body, 'PARTYNAME');
+    // The voucher's own fields, not those of its entries' allocations.
+    const own = ownFields(v.body);
+    const irn = tag(own, 'IRN') ?? tag(own, 'IRNNUMBER') ?? tag(own, 'EINVOICEIRN');
     out.push({
       guid: guid.slice(0, 100),
       voucherType: voucherType.slice(0, 100),
@@ -291,10 +394,16 @@ export function parseTallyVouchersXml(xml: string, voucherTypes?: Map<string, st
       number: number?.slice(0, 100) ?? null,
       date,
       narration: tag(v.body, 'NARRATION'),
-      party: tag(v.body, 'PARTYLEDGERNAME') ?? tag(v.body, 'PARTYNAME'),
+      party,
       cancelled: yes(tag(v.body, 'ISCANCELLED')) || yes(tag(v.body, 'ISDELETED')),
       optional: yes(tag(v.body, 'ISOPTIONAL')),
       lines: voucherLines(v.body),
+      reference: own && tag(own, 'REFERENCE')?.slice(0, 100) || null,
+      partyGstin: (own && (tag(own, 'PARTYGSTIN') ?? tag(own, 'CONSIGNEEGSTIN')))?.toUpperCase() || null,
+      placeOfSupply: own && (tag(own, 'PLACEOFSUPPLY') ?? tag(own, 'STATENAME')) || null,
+      stock: stockLines(v.body),
+      billRefs: billRefsOf(v.body, party),
+      irn: irn ? { irn: irn.slice(0, 64), ackNo: own && (tag(own, 'IRNACKNO') ?? tag(own, 'ACKNO')) || null, ackDate: tallyDate(own && tag(own, 'IRNACKDATE')) } : null,
     });
   }
   return out;

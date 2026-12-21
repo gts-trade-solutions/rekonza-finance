@@ -31,6 +31,7 @@ import { toast } from 'sonner';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Outcomes } from '@/components/shared/import-outcomes';
+import { VoucherModeChoice } from '@/components/tally/voucher-mode';
 import { formatINR } from '@/lib/money';
 import { dayLabel } from '@/lib/date-range';
 import { ApiError, imports, type ImportResponse } from '@/lib/api/client';
@@ -165,6 +166,8 @@ export function TallyFileImport({ onOtherFiles }: {
   const [reading, setReading] = useState(false);
   const [result, setResult] = useState<ImportResponse | null>(null);
   const [busy, setBusy] = useState<false | 'check' | 'import'>(false);
+  /** Sales, purchases, notes, receipts and payments as those documents (the default), or all as journal entries. */
+  const [asDocuments, setAsDocuments] = useState(true);
   /** The online demo answered that it saves nothing. */
   const [demo, setDemo] = useState(false);
   /** Tally data files chosen (Company.900…): not read, only explained. */
@@ -242,7 +245,7 @@ export function TallyFileImport({ onOtherFiles }: {
   const run = async (dryRun: boolean) => {
     setBusy(dryRun ? 'check' : 'import');
     try {
-      const r = await imports.tallyFiles(xmls, dryRun);
+      const r = await imports.tallyFiles(xmls, dryRun, asDocuments);
       setResult(r);
       if (r.committed) toast.success('Brought in from Tally');
     } catch (e) {
@@ -362,8 +365,14 @@ export function TallyFileImport({ onOtherFiles }: {
                   {summary.cancelled ? ` ${summary.cancelled} cancelled or optional;` : ''}
                   {summary.nonAccounting ? ` ${summary.nonAccounting} orders, notes, stock or memo vouchers;` : ''}
                   {summary.unbalanced ? ` ${summary.unbalanced} whose entries do not balance;` : ''}
-                  {' '}the rest come across as journal entries with their Tally type, number and narration.
+                  {' '}the rest come across {asDocuments ? 'as invoices, bills, notes and payments, and contras and journals as journal entries' : 'as journal entries with their Tally type, number and narration'}.
                 </p>
+              )}
+              {summary.posting > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-xs font-medium">How the vouchers come in</p>
+                  <VoucherModeChoice value={asDocuments} onChange={(v) => { setAsDocuments(v); setResult(null); }} disabled={!!busy} />
+                </div>
               )}
               {combined && combined.notes.length > 0 && (
                 <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground" data-slot="tally-report-notes">
@@ -372,8 +381,10 @@ export function TallyFileImport({ onOtherFiles }: {
               )}
               <p className="text-xs text-muted-foreground">
                 Ledgers become customers, vendors, bank and cash accounts and accounts; their balances become opening balances on the day the books start
-                (Accountant → Opening Balances). Vouchers dated before that day are already in those openings. Vouchers are not invoices, so they do not
-                enter the GST returns: bring across periods whose returns Tally already filed.
+                (Accountant → Opening Balances). Vouchers dated before that day are already in those openings.
+                {asDocuments
+                  ? ' Each sale, purchase and note is checked against Tally\'s own total and tax before it is kept; one that would come out differently, or that no document can carry, posts as a journal entry instead, and the check says why. Invoices are never sent to the IRP from here: an IRN Tally registered is kept.'
+                  : ' As journal entries they do not enter the GST returns: bring across periods whose returns Tally already filed.'}
               </p>
               {tooBig && <p className="text-sm text-destructive">These files come to {(bytes / 1048576).toFixed(1)} MB; up to 24 MB go in one import. Export the Day Book a quarter at a time.</p>}
               {demo && (
