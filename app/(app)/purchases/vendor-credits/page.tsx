@@ -57,7 +57,11 @@ const today = () => new Date().toISOString().slice(0, 10);
  * an item picked by hand. Sent as the credit's lines (migration 131), so the
  * goods leave stock and their FIFO layer, and on a perpetual book Inventory.
  */
-interface GoodsLine { key: string; itemId: string; billLineId: string | null; name: string; cameIn: number | null; qty: number; ratePaise: number; gstRatePct: number }
+interface GoodsLine {
+  key: string; itemId: string; billLineId: string | null; name: string; cameIn: number | null; qty: number; ratePaise: number; gstRatePct: number;
+  /** A line with no item (a cost Tally's debit note credited by ledger) keeps its own words and HSN/SAC through an Edit. */
+  description?: string | null; hsnSac?: string | null;
+}
 const short = (d: string) => new Date(d).toLocaleDateString('en-IN');
 
 /** The list row with the bill it is against, by number (api/purchase-documents). */
@@ -102,7 +106,10 @@ export default function VendorCreditsPage() {
       setGstRate(vc.gstRatePct); setItcClaimed(vc.itcClaimed); setDate(vc.date);
       const ls = vc.lines ?? [];
       setMode(ls.length ? 'goods' : 'amount');
-      setGoods(ls.map((l, i) => ({ key: `e${i}`, itemId: l.itemId ?? '', billLineId: l.billLineId, name: l.itemName ?? l.description ?? 'Item', cameIn: null, qty: l.qty, ratePaise: l.ratePaise, gstRatePct: l.gstRatePct })));
+      setGoods(ls.map((l, i) => ({
+        key: `e${i}`, itemId: l.itemId ?? '', billLineId: l.billLineId, name: l.itemName ?? l.description ?? 'Item', cameIn: null, qty: l.qty, ratePaise: l.ratePaise, gstRatePct: l.gstRatePct,
+        description: l.description, hsnSac: l.hsnSac,
+      })));
       setOpen(true);
     } catch (e) {
       toast.error(e instanceof ApiError ? e.message : 'That vendor credit could not be opened.');
@@ -152,7 +159,10 @@ export default function VendorCreditsPage() {
     const input = {
       vendorId, date, reason, againstBillId: billId || null, amountPaise: mode === 'amount' ? amount : 0, gstRatePct: gstRate, itcClaimed,
       lines: mode === 'goods'
-        ? sent.map((g) => ({ itemId: g.itemId, billLineId: g.billLineId, qty: g.qty, ratePaise: g.ratePaise, gstRatePct: g.gstRatePct }))
+        ? sent.map((g) => ({
+          itemId: g.itemId, billLineId: g.billLineId, qty: g.qty, ratePaise: g.ratePaise, gstRatePct: g.gstRatePct,
+          ...(g.description ? { description: g.description } : {}), ...(g.hsnSac ? { hsnSac: g.hsnSac } : {}),
+        }))
         : [],
     };
     const result = editing
@@ -318,7 +328,10 @@ export default function VendorCreditsPage() {
                         <tbody>
                           {goods.map((g, i) => (
                             <tr key={g.key} className="border-t" data-slot="vc-goods-row">
-                              <td className="py-1 pr-2">{g.name || stockItems.data?.items.find((it) => String(it.id) === String(g.itemId))?.name || 'Item'}</td>
+                              <td className="py-1 pr-2">
+                                {g.name || stockItems.data?.items.find((it) => String(it.id) === String(g.itemId))?.name || 'Item'}
+                                {g.hsnSac && <span className="ml-1.5 text-[11px] text-muted-foreground" data-slot="vc-goods-hsn">HSN/SAC {g.hsnSac}</span>}
+                              </td>
                               <td className="py-1 text-right tabular">{g.cameIn ?? '—'}</td>
                               <td className="py-1 text-right"><Input type="number" min={0} step="any" value={g.qty || ''} placeholder="0" className="h-7 w-20 text-right" data-slot="vc-goods-qty"
                                 onChange={(e) => setGoods(goods.map((x, k) => (k === i ? { ...x, qty: Math.max(0, Number(e.target.value) || 0) } : x)))} /></td>

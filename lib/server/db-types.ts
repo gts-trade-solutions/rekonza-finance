@@ -3624,6 +3624,14 @@ export interface TallyLedgerMap {
   updated_by_user_id: number | null;
 }
 
+export interface TallyLedgerGst {
+  details: Json;
+  id: Generated<number>;
+  ledger_name: string;
+  org_id: number;
+  updated_at: Generated<Date>;
+}
+
 export interface TallyLedgers {
   closing_paise: Generated<number>;
   company_id: number;
@@ -4198,6 +4206,7 @@ export interface DB {
   tally_connectors: TallyConnectors;
   tally_exports: TallyExports;
   tally_groups: TallyGroups;
+  tally_ledger_gst: TallyLedgerGst;
   tally_ledger_map: TallyLedgerMap;
   tally_ledgers: TallyLedgers;
   tally_stock_items: TallyStockItems;

@@ -102,7 +102,10 @@ test('Tally: the XML reads with debits positive', () => {
   assert.equal(murugan.bills.length, 2);
   assert.equal(murugan.bills[0].date, '2026-02-10');
   assert.ok(m.ledgers.some((l) => l.name === 'Lakshmi Auto & Co'), 'entities decoded');
-  assert.deepEqual(m.stockItems[0], { name: 'Brake Pad', unit: 'Nos', hsn: '8708', gstRatePct: 18, qty: 10, valuePaise: 50_000_00 });
+  // gstChain: its own GST details, by date (lib/tally/xml.ts), for a voucher to take the rate in force on its day.
+  assert.deepEqual(m.stockItems[0], {
+    name: 'Brake Pad', unit: 'Nos', hsn: '8708', gstRatePct: 18, gstChain: [[{ from: null, hsn: '8708', gstRatePct: 18 }]], qty: 10, valuePaise: 50_000_00,
+  });
 });
 
 test('Tally: a company comes across, and its openings agree', async () => {

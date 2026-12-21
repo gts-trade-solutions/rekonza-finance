@@ -35,6 +35,24 @@ export interface TallyLedger {
   bills: { ref: string; date: string | null; amountPaise: number; creditDays: number | null }[];
   /** What the account is called where it came from ("QuickBooks: Other Current Assets"), for its description here. */
   note?: string;
+  /**
+   * Its own HSN/SAC and GST rate details (a sales or purchase ledger, for an
+   * accounting invoice). Empty when Tally wrote the details and they name
+   * nothing; absent when the file says nothing either way (a report).
+   */
+  gst?: TallyGstDetail[];
+}
+
+/**
+ * A master's GST details from one date on: its HSN or SAC code and its GST
+ * rate (the IGST rate; CGST and SGST are half each). A ledger, a ledger group,
+ * a stock item or a stock group can each carry them, as a list by date.
+ */
+export interface TallyGstDetail {
+  /** ISO date the details apply from; null when Tally gave none. */
+  from: string | null;
+  hsn: string | null;
+  gstRatePct: number | null;
 }
 
 export interface TallyStockItem {
@@ -46,6 +64,12 @@ export interface TallyStockItem {
   valuePaise: number;
   /** Tally's stock items are all goods; QuickBooks also lists services. */
   kind?: 'goods' | 'service';
+  /** Its stock group, whose HSN and rate it takes when it names none of its own. */
+  parent?: string | null;
+  /** Its own GST details and its stock groups', nearest first (the first list its own, maybe empty), for a voucher's date. */
+  gstChain?: TallyGstDetail[][];
+  /** Its HSN is its stock group's, not its own. */
+  hsnInherited?: boolean;
   salePricePaise?: number | null;
   purchasePricePaise?: number | null;
 }
@@ -56,6 +80,10 @@ export interface TallyMasters {
   stockItems: TallyStockItem[];
   /** A company's own voucher types ("GST Sales") and the type each is based on ("Sales"). */
   voucherTypes?: Map<string, string>;
+  /** Ledger groups that carry GST details ("Sales Accounts" with an HSN/SAC), for the ledgers under them. */
+  groupGst?: Map<string, TallyGstDetail[]>;
+  /** Stock groups: each one's parent and GST details, for the stock items under them. */
+  stockGroups?: Map<string, { parent: string; gst: TallyGstDetail[] }>;
 }
 
 export interface TallyFileLine {
@@ -80,6 +108,19 @@ export interface TallyStockLine {
   hsn: string | null;
   /** The line's GST rate (the IGST rate: CGST and SGST are half each), when the voucher carries it. */
   gstRatePct: number | null;
+}
+
+/**
+ * What a ledger entry itself names for GST: TallyPrime writes the HSN/SAC and
+ * rate on each sales or purchase ledger line of an accounting invoice (one
+ * with no stock lines), from the ledger, its group or the company.
+ */
+export interface TallyLedgerTax {
+  ledger: string;
+  hsn: string | null;
+  gstRatePct: number | null;
+  /** The entry's amount, debit positive, in paise. */
+  amountPaise: number;
 }
 
 /** One bill a party's entry is set against: "New Ref" raises one, "Agst Ref" settles one. */
@@ -114,6 +155,8 @@ export interface TallyFileVoucher {
   placeOfSupply?: string | null;
   /** Invoice-mode stock lines, when the voucher has them. */
   stock?: TallyStockLine[];
+  /** The ledger entries that name an HSN/SAC or a GST rate of their own. */
+  ledgerTax?: TallyLedgerTax[];
   /** The party's bill-wise details. */
   billRefs?: TallyBillRef[];
   /** The e-invoice Tally registered for it, when it did. */
@@ -176,11 +219,133 @@ const days = (v: string | null) => {
 export const tallyDate = (v: string | null) => (v && /^\d{8}$/.test(v) ? `${v.slice(0, 4)}-${v.slice(4, 6)}-${v.slice(6, 8)}` : null);
 const yes = (v: string | null) => /^yes$/i.test(v ?? '');
 
+/** An HSN or SAC as Tally may hold it ("8708 30 00", "8708.30"), as its digits; null for anything that is not a code. */
+export function hsnText(v: string | null | undefined): string | null {
+  const s = (v ?? '').replace(/[\s.]/g, '');
+  return /^\d{2,8}$/.test(s) ? s : null;
+}
+
+/**
+ * A master's GST details by date: its HSN/SAC Details and GST Details lists
+ * (TallyPrime 3 keeps the two apart; earlier releases and Tally.ERP 9 put the
+ * HSN in the GST details), or a bare HSNCODE of its own.
+ */
+function gstDetailsOf(body: string): TallyGstDetail[] {
+  const out: TallyGstDetail[] = [];
+  for (const h of blocks(body, 'HSNDETAILS.LIST')) {
+    const hsn = hsnText(tag(ownFields(h.body), 'HSNCODE'));
+    if (hsn) out.push({ from: tallyDate(tag(h.body, 'APPLICABLEFROM')), hsn, gstRatePct: null });
+  }
+  for (const g of blocks(body, 'GSTDETAILS.LIST')) {
+    const mine = ownFields(g.body);
+    const hsn = hsnText(tag(mine, 'HSNCODE'));
+    // Exempt, Nil Rated and Non-GST supplies carry no tax: a rate of 0, which
+    // stops a group's rate being taken. A taxable rate of 0 is one not filled in.
+    const untaxed = /exempt|nil|non[\s-]*gst/i.test(tag(mine, 'TAXABILITY') ?? '');
+    const gstRatePct = untaxed ? 0 : gstRateIn(g.body) || null;
+    if (hsn || gstRatePct !== null) out.push({ from: tallyDate(tag(g.body, 'APPLICABLEFROM')), hsn, gstRatePct });
+  }
+  const own = hsnText(tag(ownFields(body), 'HSNCODE'));
+  if (own && !out.some((d) => d.hsn)) out.push({ from: null, hsn: own, gstRatePct: null });
+  return out;
+}
+
+/**
+ * The HSN and the rate a master's details give on a date, each from the latest
+ * entry that applies by then (a rate can change while the code stays). With no
+ * date, the latest of all. Before the first date, nothing when `strict`, else
+ * the first.
+ */
+export function gstDetailOn(list: TallyGstDetail[] | undefined, date?: string | null, strict = false): { hsn: string | null; gstRatePct: number | null } {
+  const sorted = [...(list ?? [])].sort((a, b) => (a.from ?? '').localeCompare(b.from ?? ''));
+  const applies = date ? sorted.filter((d) => !d.from || d.from <= date) : sorted;
+  const latest = <K extends 'hsn' | 'gstRatePct'>(k: K): TallyGstDetail[K] => {
+    for (let i = applies.length - 1; i >= 0; i--) if (applies[i][k] !== null) return applies[i][k];
+    return strict ? null : sorted.find((d) => d[k] !== null)?.[k] ?? null;
+  };
+  return { hsn: latest('hsn'), gstRatePct: latest('gstRatePct') };
+}
+
+/**
+ * The GST details that apply to a ledger, nearest first: its own (the first
+ * list, empty when it has none), then each group's up the tree that has any.
+ * Tally takes a ledger's HSN/SAC and rate from the nearest level that names
+ * one, each on its own.
+ */
+export function ledgerGstChain(masters: Pick<TallyMasters, 'groups' | 'groupGst'>, ledger: Pick<TallyLedger, 'parent' | 'gst'>): TallyGstDetail[][] {
+  return [ledger.gst ?? [], ...groupsChain(masters.groups, masters.groupGst, ledger.parent)];
+}
+/** The groups' GST details above a master, nearest first, those with any. */
+function groupsChain(parents: Map<string, string>, gst: Map<string, TallyGstDetail[]> | undefined, from: string | null | undefined): TallyGstDetail[][] {
+  const out: TallyGstDetail[][] = [];
+  let g = from ?? '';
+  for (let i = 0; i < 30 && g; i++) {
+    const d = gst?.get(g);
+    if (d?.length) out.push(d);
+    g = parents.get(g) ?? '';
+  }
+  return out;
+}
+/** Whether a chain names anything at all. */
+export const chainSays = (chain: TallyGstDetail[][] | undefined) => !!chain?.some((l) => l.length);
+
+/**
+ * The HSN and rate a chain gives on a date: each from the nearest level whose
+ * details apply by then; failing that, from the nearest that has any. Says
+ * whether the rate is a group's rather than the master's own (the first list).
+ */
+export function gstOnChain(chain: TallyGstDetail[][], date?: string | null): { hsn: string | null; gstRatePct: number | null; rateInherited: boolean } {
+  let hsn: string | null = null;
+  let gstRatePct: number | null = null;
+  let rateAt = -1;
+  for (const strict of [true, false]) {
+    chain.forEach((list, i) => {
+      const d = gstDetailOn(list, date, strict);
+      hsn ??= d.hsn;
+      if (gstRatePct === null && d.gstRatePct !== null) { gstRatePct = d.gstRatePct; rateAt = i; }
+    });
+  }
+  return { hsn, gstRatePct, rateInherited: rateAt > 0 };
+}
+
+/**
+ * A stock item with no HSN or rate of its own takes its stock group's, up the
+ * groups, as Tally does: its chain is completed, and its latest code and rate
+ * (for the item made from it) read from that.
+ */
+function fromStockGroups(items: TallyStockItem[], stockGroups: Map<string, { parent: string; gst: TallyGstDetail[] }>) {
+  if (!stockGroups.size) return;
+  const parents = new Map([...stockGroups].map(([k, v]) => [k, v.parent]));
+  const gst = new Map([...stockGroups].map(([k, v]) => [k, v.gst]));
+  for (const s of items) {
+    const own = s.gstChain?.[0] ?? [];
+    const chain = [own, ...groupsChain(parents, gst, s.parent)];
+    if (!chainSays(chain)) continue;
+    s.gstChain = chain;
+    const ownHsn = gstDetailOn(own).hsn;
+    const latest = gstOnChain(chain);
+    s.hsn = latest.hsn;
+    s.gstRatePct = latest.gstRatePct;
+    s.hsnInherited = !ownHsn && !!latest.hsn;
+  }
+}
+
 // ── Masters ──────────────────────────────────────────────────────────────────
 
 export function parseTallyMastersXml(xml: string): TallyMasters {
   const groups = new Map<string, string>();
-  for (const g of blocks(xml, 'GROUP')) groups.set(nameAttr(g.attrs, g.body), tag(g.body, 'PARENT') ?? '');
+  const groupGst = new Map<string, TallyGstDetail[]>();
+  for (const g of blocks(xml, 'GROUP')) {
+    const name = nameAttr(g.attrs, g.body);
+    groups.set(name, tag(ownFields(g.body), 'PARENT') ?? tag(g.body, 'PARENT') ?? '');
+    const gst = gstDetailsOf(g.body);
+    if (name && gst.length) groupGst.set(name, gst);
+  }
+  const stockGroups = new Map<string, { parent: string; gst: TallyGstDetail[] }>();
+  for (const g of blocks(xml, 'STOCKGROUP')) {
+    const name = nameAttr(g.attrs, g.body);
+    if (name) stockGroups.set(name, { parent: tag(ownFields(g.body), 'PARENT') ?? '', gst: gstDetailsOf(g.body) });
+  }
 
   const voucherTypes = new Map<string, string>();
   for (const t of blocks(xml, 'VOUCHERTYPE')) {
@@ -193,6 +358,8 @@ export function parseTallyMastersXml(xml: string): TallyMasters {
     const mailing = blocks(l.body, 'LEDMAILINGDETAILS.LIST')[0]?.body ?? '';
     // Its own opening balance, not one of its bills': each bill carries an OPENINGBALANCE too.
     const mine = ownFields(l.body);
+    const gst = gstDetailsOf(l.body);
+    const saysGst = /<(GSTDETAILS|HSNDETAILS)\.LIST[\s>]/.test(l.body);
     const address = blocks(mailing || l.body, 'ADDRESS.LIST')
       .flatMap((a) => blocks(a.body, 'ADDRESS').map((x) => unescapeXml(x.body).trim()))
       .filter(Boolean).join(', ');
@@ -214,25 +381,35 @@ export function parseTallyMastersXml(xml: string): TallyMasters {
         amountPaise: debitPaise(tag(b.body, 'OPENINGBALANCE')),
         creditDays: days(tag(b.body, 'BILLCREDITPERIOD')),
       })).filter((b) => b.amountPaise !== 0),
+      ...(gst.length || saysGst ? { gst } : {}),
     };
   }).filter((l) => l.name);
 
   const stockItems: TallyStockItem[] = blocks(xml, 'STOCKITEM').map((s) => {
-    const gst = blocks(s.body, 'GSTDETAILS.LIST').map((g) => g.body).join('');
-    const igst = blocks(gst, 'RATEDETAILS.LIST').find((r) => /IGST|Integrated/i.test(tag(r.body, 'GSTRATEDUTYHEAD') ?? ''));
+    // Its latest HSN and rate; Tally.ERP 9 keeps both in GST details, TallyPrime 3 apart.
+    const own = gstDetailsOf(s.body);
+    const gst = gstDetailOn(own);
     const qty = Number((tag(s.body, 'OPENINGBALANCE') ?? '').replace(/[^0-9.-]/g, '')) || 0;
+    const parent = tag(ownFields(s.body), 'PARENT');
     return {
       name: nameAttr(s.attrs, s.body),
       unit: tag(s.body, 'BASEUNITS'),
-      hsn: tag(gst, 'HSNCODE') ?? tag(s.body, 'HSNCODE'),
-      gstRatePct: igst ? Number(tag(igst.body, 'GSTRATE')) || null : null,
+      hsn: gst.hsn,
+      gstRatePct: gst.gstRatePct,
+      ...(parent ? { parent } : {}),
+      ...(own.length ? { gstChain: [own] } : {}),
       qty: Math.abs(qty),
       // Stock is an asset: Tally writes its value as a debit, negative.
       valuePaise: Math.abs(debitPaise(tag(s.body, 'OPENINGVALUE'))),
     };
   }).filter((s) => s.name);
+  fromStockGroups(stockItems, stockGroups);
 
-  return { groups, ledgers, stockItems, voucherTypes };
+  return {
+    groups, ledgers, stockItems, voucherTypes,
+    ...(groupGst.size ? { groupGst } : {}),
+    ...(stockGroups.size ? { stockGroups } : {}),
+  };
 }
 
 // ── Vouchers ─────────────────────────────────────────────────────────────────
@@ -284,6 +461,14 @@ function ownFields(body: string): string {
   return s;
 }
 
+const INVENTORY = ['ALLINVENTORYENTRIES.LIST', 'INVENTORYENTRIES.LIST', 'INVENTORYENTRIESIN.LIST', 'INVENTORYENTRIESOUT.LIST'];
+/** A voucher without its stock lines (their accounting allocations are ledger entries too). */
+function withoutInventory(body: string, names = INVENTORY): string {
+  let rest = body;
+  for (const name of names) rest = rest.replace(new RegExp(`<${esc(name)}(\\s[^>]*)?>[\\s\\S]*?</${esc(name)}>`, 'g'), '');
+  return rest;
+}
+
 /**
  * The ledger entries of a voucher: those on the voucher itself and, in an
  * invoice-mode voucher, the sales or purchase ledger each stock line is
@@ -301,9 +486,9 @@ function voucherLines(body: string): TallyFileLine[] {
   };
   // Inventory first, and cut out, so its accounting allocations are not read twice.
   let rest = body;
-  for (const name of ['ALLINVENTORYENTRIES.LIST', 'INVENTORYENTRIES.LIST', 'INVENTORYENTRIESIN.LIST', 'INVENTORYENTRIESOUT.LIST']) {
+  for (const name of INVENTORY) {
     for (const inv of blocks(rest, name)) for (const a of blocks(inv.body, 'ACCOUNTINGALLOCATIONS.LIST')) take(a.body);
-    rest = rest.replace(new RegExp(`<${esc(name)}(\\s[^>]*)?>[\\s\\S]*?</${esc(name)}>`, 'g'), '');
+    rest = withoutInventory(rest, [name]);
   }
   for (const name of ['ALLLEDGERENTRIES.LIST', 'LEDGERENTRIES.LIST']) for (const e of blocks(rest, name)) take(e.body);
   // One line per ledger and side, as the journal keeps it.
@@ -351,11 +536,33 @@ function stockLines(body: string): TallyStockLine[] {
         amountPaise: Math.abs(debitPaise(tag(mine, 'AMOUNT'))),
         discountPct: discount > 0 && discount < 100 ? discount : null,
         ledger: alloc ? tag(ownFields(alloc), 'LEDGERNAME') : null,
-        hsn: (tag(mine, 'GSTHSNNAME') ?? tag(mine, 'HSNCODE'))?.replace(/\s/g, '') || null,
+        hsn: hsnText(tag(mine, 'GSTHSNNAME')) ?? hsnText(tag(mine, 'HSNCODE')),
         gstRatePct: gstRateIn(inv.body),
       });
     }
     if (out.length) break;
+  }
+  return out;
+}
+
+/**
+ * The ledger entries that name their own HSN/SAC or GST rate. TallyPrime
+ * writes them on the sales or purchase ledger's line of an accounting invoice
+ * (GSTHSNNAME, as on a stock line, and the rate details); a stock line's own
+ * are read with the stock line.
+ */
+function ledgerTaxOf(body: string): TallyLedgerTax[] {
+  const out: TallyLedgerTax[] = [];
+  for (const name of ['ALLLEDGERENTRIES.LIST', 'LEDGERENTRIES.LIST']) {
+    for (const e of blocks(withoutInventory(body), name)) {
+      const mine = ownFields(e.body);
+      const ledger = tag(mine, 'LEDGERNAME');
+      const amountPaise = debitPaise(tag(mine, 'AMOUNT'));
+      if (!ledger || !amountPaise) continue;
+      const hsn = hsnText(tag(mine, 'GSTHSNNAME')) ?? hsnText(tag(mine, 'HSNCODE')) ?? hsnText(tag(mine, 'GSTHSNCODE'));
+      const gstRatePct = gstRateIn(e.body);
+      if (hsn || gstRatePct !== null) out.push({ ledger, hsn, gstRatePct, amountPaise });
+    }
   }
   return out;
 }
@@ -387,6 +594,7 @@ export function parseTallyVouchersXml(xml: string, voucherTypes?: Map<string, st
     // The voucher's own fields, not those of its entries' allocations.
     const own = ownFields(v.body);
     const irn = tag(own, 'IRN') ?? tag(own, 'IRNNUMBER') ?? tag(own, 'EINVOICEIRN');
+    const ledgerTax = ledgerTaxOf(v.body);
     out.push({
       guid: guid.slice(0, 100),
       voucherType: voucherType.slice(0, 100),
@@ -402,6 +610,7 @@ export function parseTallyVouchersXml(xml: string, voucherTypes?: Map<string, st
       partyGstin: (own && (tag(own, 'PARTYGSTIN') ?? tag(own, 'CONSIGNEEGSTIN')))?.toUpperCase() || null,
       placeOfSupply: own && (tag(own, 'PLACEOFSUPPLY') ?? tag(own, 'STATENAME')) || null,
       stock: stockLines(v.body),
+      ...(ledgerTax.length ? { ledgerTax } : {}),
       billRefs: billRefsOf(v.body, party),
       irn: irn ? { irn: irn.slice(0, 64), ackNo: own && (tag(own, 'IRNACKNO') ?? tag(own, 'ACKNO')) || null, ackDate: tallyDate(own && tag(own, 'IRNACKDATE')) } : null,
     });
@@ -412,7 +621,9 @@ export function parseTallyVouchersXml(xml: string, voucherTypes?: Map<string, st
 /** Everything in one or more files: masters and vouchers together, whichever each holds. */
 export function parseTallyFiles(xmls: string[]): TallyFile {
   const voucherTypes = new Map<string, string>();
-  const masters: TallyMasters = { groups: new Map(), ledgers: [], stockItems: [], voucherTypes };
+  const groupGst = new Map<string, TallyGstDetail[]>();
+  const stockGroups = new Map<string, { parent: string; gst: TallyGstDetail[] }>();
+  const masters: TallyMasters = { groups: new Map(), ledgers: [], stockItems: [], voucherTypes, groupGst, stockGroups };
   const seenLedger = new Set<string>();
   const seenItem = new Set<string>();
   let company: string | null = null;
@@ -421,9 +632,13 @@ export function parseTallyFiles(xmls: string[]): TallyFile {
     company ??= tag(xml, 'SVCURRENTCOMPANY') ?? tag(xml, 'COMPANYNAME');
     for (const [k, v] of m.groups) masters.groups.set(k, v);
     for (const [k, v] of m.voucherTypes ?? []) voucherTypes.set(k, v);
+    for (const [k, v] of m.groupGst ?? []) groupGst.set(k, v);
+    for (const [k, v] of m.stockGroups ?? []) stockGroups.set(k, v);
     for (const l of m.ledgers) if (!seenLedger.has(l.name.toLowerCase())) { seenLedger.add(l.name.toLowerCase()); masters.ledgers.push(l); }
     for (const s of m.stockItems) if (!seenItem.has(s.name.toLowerCase())) { seenItem.add(s.name.toLowerCase()); masters.stockItems.push(s); }
   }
+  // A stock group in one file and its items in another.
+  fromStockGroups(masters.stockItems, stockGroups);
   const seenVoucher = new Set<string>();
   const vouchers: TallyFileVoucher[] = [];
   for (const { xml } of all) {

@@ -19,20 +19,23 @@ import 'server-only';
 // a debit is positive.
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { sql } from 'kysely';
 import type { Executor, Trx } from '../db';
 import type { Paise } from '../../types';
 import { CODE } from '../ledger/chart-of-accounts';
 import { postEntry } from '../ledger/posting';
 import { createBankAccount } from '../services/banking';
 import { booksStartDate } from '../services/opening-balances';
+import { getPolicies } from '../services/org-settings';
+import { checkHsnCode, type HsnDigits } from '../../tax/hsn';
 import { runImport, type ImportContext, type ImportOutcome, type Row } from './run';
 import {
-  docEnv, documentOutcomes, DOCUMENT_TYPES, prepareMasters, voucherAsDocument,
+  docEnv, documentOutcomes, keptLedgerGst, DOCUMENT_TYPES, prepareMasters, voucherAsDocument,
   type DocEnv, type DocPart, type DocVoucher, type LedgerGroup, type Resolved, type Resolver,
 } from './tally-documents';
 
 import {
-  parseTallyMastersXml, NON_ACCOUNTING_TYPES, postsToBooks,
+  chainSays, ledgerGstChain, parseTallyMastersXml, NON_ACCOUNTING_TYPES, postsToBooks,
   type TallyMasters, type TallyFileVoucher,
 } from '../../tally/xml';
 
@@ -228,8 +231,18 @@ export async function importTally(trx: Trx, ctx: ImportContext, masters: TallyMa
     if (l.balancePaise) ledgerOpenings.set(code, (ledgerOpenings.get(code) ?? 0) + l.balancePaise);
   }
 
+  // A code a stock item takes from its stock group, that this book cannot print
+  // (Settings → Items digits), is left off rather than stop the import: before
+  // group codes were read, the item came in without one.
+  const digits = (await getPolicies(trx, ctx.orgId)).hsn.digits as HsnDigits;
+  const leftOff: string[] = [];
+  const codeOf = (s: TallyMasters['stockItems'][number]) => {
+    if (!s.hsn || !/^\d{4,8}$/.test(s.hsn)) return null;
+    if (s.hsnInherited && !checkHsnCode(s.hsn, { digits }).ok) { leftOff.push(`${s.name} (${s.hsn})`); return null; }
+    return s.hsn;
+  };
   const items: Row[] = masters.stockItems.map((s) => ({
-    name: s.name, kind: s.kind ?? 'goods', hsn_sac: s.hsn && /^\d{4,8}$/.test(s.hsn) ? s.hsn : null,
+    name: s.name, kind: s.kind ?? 'goods', hsn_sac: codeOf(s),
     unit: s.unit ? (UNITS[s.unit.toLowerCase().replace(/[^a-z]/g, '')] ?? 'OTH') : 'NOS',
     gst_rate: s.gstRatePct, track_stock: s.kind === 'service' ? 'no' : 'yes',
     sale_price: s.salePricePaise ? (s.salePricePaise / 100).toFixed(2) : null,
@@ -266,8 +279,56 @@ export async function importTally(trx: Trx, ctx: ImportContext, masters: TallyMa
   if (guessed.length) {
     notes.unshift(`${guessed.length} part${guessed.length === 1 ? 'y has' : 'ies have'} no state or GSTIN in Tally and were placed in your own state: ${guessed.slice(0, 5).join(', ')}${guessed.length > 5 ? '…' : ''}. Check them before invoicing.`);
   }
+  if (leftOff.length) {
+    notes.push(`${leftOff.length} stock item${leftOff.length === 1 ? '' : 's'} came in without the HSN ${leftOff.length === 1 ? 'its' : 'their'} stock group gives in Tally, as this book cannot print that code (Settings → Items asks for ${digits} digits): ${listed(leftOff)}. Give ${leftOff.length === 1 ? 'it' : 'them'} the full code in Items.`);
+  }
+  const coded = await keepLedgerGst(trx, ctx.orgId, masters);
+  if (coded) notes.push(`${coded} ledger${coded === 1 ? ' has' : 's have'} an HSN/SAC or GST rate in Tally (${coded === 1 ? 'its own or its' : 'their own or their'} group's): kept, so vouchers under ${coded === 1 ? 'it' : 'them'} with no stock line carry it, now or in a later import.`);
   outcomes[0].notes.push(...notes);
   return outcomes;
+}
+
+/**
+ * What a masters file gives each ledger for GST, its own HSN/SAC and rate or
+ * its group's, kept so vouchers brought in later find their codes (migration
+ * 140), under the ledger's name in lower case. Each level is replaced only by
+ * what the file says of it: the ledger's own details when Tally wrote them
+ * (even empty), its groups' when the file has its group. So a file of a few
+ * ledgers, or a report (which says nothing of GST), keeps what was known.
+ * Returns how many ledgers the file leaves with details.
+ */
+async function keepLedgerGst(trx: Trx, orgId: number, masters: TallyMasters): Promise<number> {
+  // Only Tally's own masters export says anything of GST: the connector's
+  // mirror and a Trial Balance bring groups and ledgers but no GST details,
+  // and change nothing kept.
+  const saysGst = masters.ledgers.some((l) => l.gst !== undefined) || !!masters.groupGst?.size;
+  if (!saysGst) return 0;
+  const groupsInFile = (l: TallyMasters['ledgers'][number]) => !!l.parent && masters.groups.has(l.parent);
+  const said = masters.ledgers.filter((l) => l.gst !== undefined || groupsInFile(l));
+  const name = (l: { name: string }) => l.name.toLowerCase().slice(0, 200);
+  const before = await keptLedgerGst(trx, orgId);
+  const rows: { org_id: number; ledger_name: string; details: string }[] = [];
+  const cleared: string[] = [];
+  for (const l of said) {
+    const kept = before.get(name(l)) ?? [];
+    const chain = [l.gst ?? kept[0] ?? [], ...(groupsInFile(l) ? ledgerGstChain(masters, l).slice(1) : kept.slice(1))];
+    if (chainSays(chain)) rows.push({ org_id: orgId, ledger_name: name(l), details: JSON.stringify(chain) });
+    else if (before.has(name(l))) cleared.push(name(l));
+  }
+  try {
+    for (let i = 0; i < rows.length; i += 200) {
+      await trx.insertInto('tally_ledger_gst').values(rows.slice(i, i + 200))
+        .onDuplicateKeyUpdate({ details: sql`VALUES(details)` }).execute();
+    }
+    for (let i = 0; i < cleared.length; i += 200) {
+      await trx.deleteFrom('tally_ledger_gst').where('org_id', '=', orgId).where('ledger_name', 'in', cleared.slice(i, i + 200)).execute();
+    }
+  } catch (err) {
+    // A database not yet migrated (MySQL 1146): the masters still come in.
+    if ((err as { errno?: number } | null)?.errno === 1146) return 0;
+    throw err;
+  }
+  return rows.length;
 }
 
 // ── Vouchers ─────────────────────────────────────────────────────────────────
@@ -604,7 +665,8 @@ export async function importTallyFileVouchers(
   const docs: AsDocuments | null = opts.asDocuments === false ? null : {
     env: await docEnv(trx, ctx, masters?.stockItems ?? [],
       (ledger, contactId, receivable) => book.contactBy.set(ledger.toLowerCase(), { id: contactId, kind: receivable ? 'customer' : 'vendor' }),
-      (ledger, accountId) => book.byName.set(ledger.toLowerCase(), accountId)),
+      (ledger, accountId) => book.byName.set(ledger.toLowerCase(), accountId),
+      { masters, fromFile: from.source === 'Tally' }),
     partyGroup: (ledger) => groupOf(groups, parentOf.get(ledger.toLowerCase())),
   };
   const outs = await postVouchers(trx, ctx, from.companyId, start, vouchers, resolve, from.source, docs);

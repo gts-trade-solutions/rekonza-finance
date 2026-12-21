@@ -32,14 +32,17 @@ import { ApiError } from '../http';
 import { toPaiseFromSql } from '../money-sql';
 import { computeLineTax } from '../../tax/gst';
 import { toUqc } from '../../tax/uqc';
+import { checkHsnCode } from '../../tax/hsn';
 import { PORTAL_GST_RATES, readStateCode } from '../../imports/invoice-csv-json';
-import type { TallyBillRef, TallyStockItem, TallyStockLine } from '../../tally/xml';
+import {
+  chainSays, gstOnChain, ledgerGstChain, type TallyBillRef, type TallyGstDetail, type TallyLedgerTax, type TallyMasters, type TallyStockItem, type TallyStockLine,
+} from '../../tally/xml';
 import { createInvoice, type InvoiceLineInput } from '../services/sales';
 import { createBill, type BillLineInput } from '../services/purchases';
 import { createCreditNote } from '../services/sales-documents';
 import { createVendorCredit, type VendorCreditLineInput } from '../services/purchase-documents';
 import { makePayment, receivePayment, type AllocationInput } from '../services/payments';
-import { findOrMakeItem, findOrMakeParty, loadMasterBook, makeExpenseAccount, MasterProblem, type MasterBook } from './auto-masters';
+import { ensureHsnCode, findOrMakeItem, findOrMakeParty, loadMasterBook, makeExpenseAccount, MasterProblem, type MasterBook } from './auto-masters';
 import type { ImportContext, ImportOutcome } from './run';
 
 /** One voucher, in the shape both sources give: lines debit-positive, in paise. */
@@ -50,6 +53,8 @@ export interface DocVoucher {
   partyGstin?: string | null;
   placeOfSupply?: string | null;
   stock?: TallyStockLine[];
+  /** Ledger entries that name their own HSN/SAC or rate (an accounting invoice's lines, in TallyPrime). */
+  ledgerTax?: TallyLedgerTax[];
   billRefs?: TallyBillRef[];
   irn?: { irn: string; ackNo: string | null; ackDate: string | null } | null;
   lines: { ledger: string; debitPaise: number; creditPaise: number }[];
@@ -125,6 +130,16 @@ export interface DocEnv {
   banks: Map<number, { id: number; kind: string; name: string }>;
   /** Stock items in the same upload, for their HSN code and rate. */
   fileItems: Map<string, TallyStockItem>;
+  /**
+   * The HSN/SAC and rate Tally gives a ledger on a date: its own, else its
+   * group's, up the groups; from the upload's masters, else from those an
+   * earlier masters file brought (tally_ledger_gst).
+   */
+  ledgerGst: (ledger: string, date: string) => { hsn: string | null; gstRatePct: number | null; rateInherited: boolean };
+  /** The vouchers come from a Tally file, not the connector. */
+  fromFile: boolean;
+  /** What the voucher being raised had left off (a code this book cannot take), for its outcome. */
+  lineNotes: string[];
   /** A party made on the way: the resolver learns it, so a journal entry finds it too. */
   learnParty: (ledger: string, contactId: number, receivable: boolean) => void;
   /** An account made on the way, likewise. */
@@ -152,14 +167,42 @@ export type LedgerGroup = 'debtor' | 'creditor' | 'bank' | 'income' | 'expense' 
 const MONEY_NAME = /\b(cash|bank|petty)\b/i;
 const refKey = (contactId: number, name: string) => `${contactId}|${name.trim().toLowerCase()}`;
 
+/** What Tally gives a ledger for GST: the upload's masters first, else what an earlier masters file left in tally_ledger_gst. */
+function ledgerGstFrom(masters: Pick<TallyMasters, 'ledgers' | 'groups' | 'groupGst'> | undefined, kept: Map<string, TallyGstDetail[][]>): DocEnv['ledgerGst'] {
+  const chains = new Map<string, TallyGstDetail[][]>();
+  for (const l of masters?.ledgers ?? []) chains.set(l.name.toLowerCase(), ledgerGstChain(masters!, l));
+  return (ledger, date) => {
+    const key = ledger.toLowerCase();
+    const chain = chains.get(key);
+    return gstOnChain(chainSays(chain) ? chain! : kept.get(key) ?? [], date);
+  };
+}
+
+/** A table a database not yet migrated lacks (MySQL 1146): the import goes on without what it holds. */
+const noTable = (err: unknown) => (err as { errno?: number } | null)?.errno === 1146;
+
+/** The GST details earlier Tally masters files gave each ledger, by name in lower case (as they are kept). */
+export async function keptLedgerGst(trx: Trx, orgId: number): Promise<Map<string, TallyGstDetail[][]>> {
+  try {
+    const rows = await trx.selectFrom('tally_ledger_gst').select(['ledger_name', 'details']).where('org_id', '=', orgId).execute();
+    return new Map(rows.map((r) => [r.ledger_name.toLowerCase(), (typeof r.details === 'string' ? JSON.parse(r.details) : r.details) as unknown as TallyGstDetail[][]]));
+  } catch (err) {
+    if (noTable(err)) return new Map();
+    throw err;
+  }
+}
+
 export async function docEnv(
   trx: Trx, ctx: ImportContext, fileItems: TallyStockItem[],
   learnParty: DocEnv['learnParty'], learnAccount: DocEnv['learnAccount'],
+  /** A file's masters, when the upload has them; fromFile also reads what earlier masters files left (never for the connector, whose company may be another). */
+  opts: { masters?: Pick<TallyMasters, 'ledgers' | 'groups' | 'groupGst'>; fromFile?: boolean } = {},
 ): Promise<DocEnv> {
-  const [branch, accounts, banks] = await Promise.all([
+  const [branch, accounts, banks, kept] = await Promise.all([
     trx.selectFrom('branches').select('state_code').where('id', '=', ctx.branchId).where('org_id', '=', ctx.orgId).executeTakeFirstOrThrow(),
     trx.selectFrom('accounts').select(['id', 'code', 'type', 'name']).where('org_id', '=', ctx.orgId).execute(),
     trx.selectFrom('bank_accounts').select(['id', 'kind', 'name', 'ledger_account_id']).where('org_id', '=', ctx.orgId).execute(),
+    opts.fromFile ? keptLedgerGst(trx, ctx.orgId) : Promise.resolve(new Map<string, TallyGstDetail[][]>()),
   ]);
   return {
     ctx,
@@ -169,6 +212,9 @@ export async function docEnv(
     accountByCode: new Map(accounts.map((a) => [a.code, a.id])),
     banks: new Map(banks.map((b) => [b.ledger_account_id, { id: b.id, kind: b.kind, name: b.name }])),
     fileItems: new Map(fileItems.map((s) => [s.name.toLowerCase(), s])),
+    ledgerGst: ledgerGstFrom(opts.masters, kept),
+    fromFile: !!opts.fromFile,
+    lineNotes: [],
     learnParty, learnAccount,
     noIrn: [],
     made: { customers: [], vendors: [], expense: [], income: [] },
@@ -274,6 +320,8 @@ interface Line {
   amount: number;
   /** A rate the line itself or its master names; null when only the voucher's totals can say. */
   rate: number | null;
+  /** The rate is only a group's (Tally's stock or ledger group): a first guess, set aside when the tax says otherwise. */
+  weak?: boolean;
   /** A tracked stock item: a bill takes its own stock account, not the purchase ledger. */
   tracked: boolean;
 }
@@ -290,6 +338,13 @@ function priced(qty: number, ratePaise: number | null, discountPct: number | nul
     if (computeLineTax({ ...t, gstRatePct: 0, supplyType: 'nil_or_exempt' }).taxable === amount) return t;
   }
   return qty > 0 ? tries[tries.length - 1] : { qty: 1, ratePaise: amount, discountPct: 0 };
+}
+
+/** A line's quantity and rate with no discount, its taxable value still Tally's: one lot of it, where the quantity cannot divide it to the paisa (a stock line keeps its quantity). */
+function undiscounted(l: Line): { qty: number; ratePaise: number } {
+  const p = priced(l.qty, null, null, l.amount);
+  const exact = computeLineTax({ ...p, gstRatePct: 0, supplyType: 'nil_or_exempt' }).taxable === l.amount;
+  return exact || l.tracked ? p : { qty: 1, ratePaise: l.amount };
 }
 
 interface Fitted { rates: number[]; cessPct: number; taxable: number; cgst: number; sgst: number; igst: number; cess: number }
@@ -320,13 +375,23 @@ function fitRates(lines: Line[], supply: SupplyType, want: { cgst: number; sgst:
     return fits(f) ? f : null;
   }
   const candidates: number[][] = [];
+  /** The rates given, and one rate for the lines without, from the tax left over. */
+  const withRest = (known: (number | null)[]) => {
+    const knownTax = lines.reduce((t, l, i) => t + (known[i] !== null ? Math.round((l.amount * known[i]!) / 100) : 0), 0);
+    const rest = lines.filter((_, i) => known[i] === null).reduce((t, l) => t + l.amount, 0);
+    const r = rest ? snapRate(((gst - knownTax) / rest) * 100) : null;
+    return r !== null ? known.map((k) => k ?? r) : null;
+  };
   const known = lines.map((l) => l.rate);
   if (known.every((r) => r !== null)) candidates.push(known as number[]);
   if (known.some((r) => r === null)) {
-    const knownTax = lines.reduce((t, l) => t + (l.rate !== null ? Math.round((l.amount * l.rate) / 100) : 0), 0);
-    const rest = lines.filter((l) => l.rate === null).reduce((t, l) => t + l.amount, 0);
-    const r = rest ? snapRate(((gst - knownTax) / rest) * 100) : null;
-    if (r !== null) candidates.push(known.map((k) => k ?? r));
+    const c = withRest(known);
+    if (c) candidates.push(c);
+  }
+  // A group's rate is a guess: without it, the rest from what is left over.
+  if (lines.some((l) => l.weak && l.rate !== null)) {
+    const c = withRest(lines.map((l) => (l.weak ? null : l.rate)));
+    if (c) candidates.push(c);
   }
   const one = base ? snapRate((gst / base) * 100) : null;
   if (one !== null) candidates.push(lines.map(() => one));
@@ -390,17 +455,25 @@ async function tradeLines(
   const lines: Line[] = [];
   for (const s of v.stock ?? []) {
     const master = env.fileItems.get(s.item.toLowerCase());
+    // The item's code and rate on the voucher's date: its own, else its stock group's.
+    const tally = master?.gstChain ? gstOnChain(master.gstChain, v.date)
+      : { hsn: master?.hsn ?? null, gstRatePct: master?.gstRatePct ?? null, rateInherited: false };
+    const lineCode = usable(env, s.hsn, `the ${s.item} line`);
+    const masterCode = usable(env, tally.hsn, `the stock item ${s.item}`);
     let item;
     try {
       item = await findOrMakeItem(trx, env.book, {
-        name: s.item, kind: 'goods', hsnSac: s.hsn ?? master?.hsn ?? null, unit: toUqc(s.unit ?? master?.unit) ?? null,
-        gstRatePct: s.gstRatePct ?? master?.gstRatePct ?? rateInName(s.ledger) ?? null,
+        name: s.item, kind: 'goods', hsnSac: lineCode ?? masterCode, unit: toUqc(s.unit ?? master?.unit) ?? null,
+        gstRatePct: s.gstRatePct ?? tally.gstRatePct ?? rateInName(s.ledger) ?? null,
       });
     } catch (err) {
       if (err instanceof MasterProblem) notDoc(`the stock item ${s.item} could not be added: ${err.message}`);
       throw err;
     }
     const row = await trx.selectFrom('items').select(['gst_rate_pct', 'hsn_sac', 'track_inventory', 'uqc']).where('id', '=', item.id).executeTakeFirstOrThrow();
+    // The code on the line: Tally's on the line, else the item's here, else Tally's master's.
+    let hsn = lineCode ?? row.hsn_sac ?? masterCode;
+    if (hsn && hsn !== row.hsn_sac) hsn = await listHsn(trx, env, hsn, s.gstRatePct ?? tally.gstRatePct, s.item, `the stock item ${s.item}`) ?? row.hsn_sac;
     // The stock line's value comes out of the ledger it is allocated to (or the only one there is).
     const key = s.ledger?.toLowerCase();
     const from = (key && carry.get(key)) || (carry.size === 1 ? [...carry.values()][0] : null);
@@ -408,22 +481,85 @@ async function tradeLines(
     const account = from?.p.accountId && env.accounts.get(from.p.accountId)?.type === head ? from.p.accountId : null;
     const p = priced(s.qty, s.ratePaise, s.discountPct, s.amountPaise);
     lines.push({
-      itemId: item.id, accountId: account, description: item.name, hsn: s.hsn ?? row.hsn_sac ?? null,
+      itemId: item.id, accountId: account, description: item.name, hsn,
       qty: p.qty, uqc: toUqc(s.unit) ?? row.uqc, ratePaise: p.ratePaise, discountPct: p.discountPct, amount: s.amountPaise,
-      rate: s.gstRatePct ?? master?.gstRatePct ?? (item.made ? null : Number(row.gst_rate_pct)) ?? rateInName(s.ledger),
+      rate: s.gstRatePct ?? tally.gstRatePct ?? (item.made ? null : Number(row.gst_rate_pct)) ?? rateInName(s.ledger),
+      weak: s.gstRatePct === null && tally.gstRatePct !== null && tally.rateInherited,
       tracked: Number(row.track_inventory) === 1,
     });
   }
   for (const { p, left } of carry.values()) {
     if (left < 0) notDoc(`its stock lines come to more than the ${p.ledger} ledger carries`);
     if (left === 0) continue;
-    lines.push({
-      itemId: null, accountId: p.accountId, description: p.ledger, hsn: null, qty: 1, uqc: null,
-      ratePaise: left, discountPct: 0, amount: left, rate: rateInName(p.ledger), tracked: false,
-    });
+    for (const part of ledgerParts(env, v, p.ledger, left, side)) {
+      const code = usable(env, part.hsn, `the ${p.ledger} ledger`);
+      lines.push({
+        itemId: null, accountId: p.accountId, description: p.ledger, hsn: code && await listHsn(trx, env, code, part.rate, p.ledger, `the ${p.ledger} ledger`),
+        qty: 1, uqc: null, ratePaise: part.amount, discountPct: 0, amount: part.amount,
+        rate: part.rate ?? rateInName(p.ledger), weak: part.weak, tracked: false,
+      });
+    }
   }
   if (!lines.length) notDoc('it has no line of value to raise a document for');
   return { lines, discount };
+}
+
+/**
+ * A value ledger's share of a voucher, with the HSN/SAC and rate Tally gives
+ * it: on the entry itself (TallyPrime writes them on an accounting invoice's
+ * lines), else on the ledger's master, else on its group's. The same ledger
+ * entered twice under two codes or rates stays two lines, so the GSTR-1 HSN
+ * summary has each.
+ */
+type LedgerPart = { amount: number; hsn: string | null; rate: number | null; weak: boolean };
+function ledgerParts(env: DocEnv, v: DocVoucher, ledger: string, left: number, side: 1 | -1): LedgerPart[] {
+  const master = env.ledgerGst(ledger, v.date);
+  const masterWeak = master.gstRatePct !== null && master.rateInherited;
+  const key = ledger.toLowerCase();
+  const byCode = new Map<string, LedgerPart>();
+  for (const t of v.ledgerTax ?? []) {
+    const amount = t.amountPaise * -side;
+    if (t.ledger.toLowerCase() !== key || amount <= 0) continue;
+    const hsn = t.hsn ?? master.hsn;
+    const rate = t.gstRatePct ?? master.gstRatePct;
+    const weak = t.gstRatePct === null && masterWeak;
+    const at = byCode.get(`${hsn}|${rate}|${weak}`);
+    if (at) at.amount += amount;
+    else byCode.set(`${hsn}|${rate}|${weak}`, { amount, hsn, rate, weak });
+  }
+  const parts = [...byCode.values()];
+  if (parts.length > 1 && parts.reduce((t, x) => t + x.amount, 0) === left) return parts;
+  return [parts[0] ? { ...parts[0], amount: left } : { amount: left, hsn: master.hsn, rate: master.gstRatePct, weak: masterWeak }];
+}
+
+/** Something left off the document, said in its outcome (once). */
+const lineNote = (env: DocEnv, text: string) => { if (!env.lineNotes.includes(text)) env.lineNotes.push(text); };
+
+/**
+ * A code from Tally this book can print, as the item form checks it (Settings
+ * → Items digits). One it cannot is left off the line and said, as before
+ * codes were read: the document still comes in. A credit note in a book that
+ * needs a code on every line is then refused, and posts as a journal entry
+ * that says both.
+ */
+function usable(env: DocEnv, code: string | null | undefined, whose: string): string | null {
+  if (!code) return null;
+  const check = checkHsnCode(code, { digits: env.book.hsnDigits });
+  if (check.ok) return code;
+  lineNote(env, `the HSN/SAC ${code} Tally gives ${whose} was left off (${(check.problem ?? 'not a code').replace(/\.$/, '')})`);
+  return null;
+}
+
+/** An HSN/SAC from Tally put on the book's list, as one typed into an item would be; the code, or null when the list will not take it (said). */
+async function listHsn(trx: Trx, env: DocEnv, code: string, rate: number | null, description: string, whose: string): Promise<string | null> {
+  try {
+    await ensureHsnCode(trx, env.book, code, rate, description);
+    return code;
+  } catch (err) {
+    if (!(err instanceof MasterProblem)) throw err;
+    lineNote(env, `the HSN/SAC ${code} Tally gives ${whose} was left off (${err.message.replace(/\.$/, '')})`);
+    return null;
+  }
 }
 
 /** A trade discount on the voucher, spread over its lines the way Tally's GST reads it, when that is what its tax says. */
@@ -855,15 +991,17 @@ async function asVendorCredit(trx: Trx, env: DocEnv, v: DocVoucher, placed: Plac
   if (notCost) notDoc(`it credits ${notCost.ledger} (${notCost.role}), and a vendor credit here can only take the cost back out of Purchases`);
   const others = [...new Set(placed.filter((p) => p.net < 0 && p.role === 'expense' && p.code !== CODE.PURCHASES).map((p) => p.ledger))];
   const note = others.length ? `Tally credited ${others.join(', ')}; the vendor credit takes it back out of Purchases.` : undefined;
-  const itemised = fit.lines.every((l) => l.itemId);
-  const one = new Set(fit.fitted.rates).size === 1 ? fit.fitted.rates[0] : null;
-  if (!itemised && one === null) notDoc('it takes back costs at more than one GST rate without stock lines');
+  // Line by line, a ledger's as well as a stock item's, so each keeps its HSN/SAC
+  // and rate (and costs at two rates come in as one credit). A vendor credit's
+  // lines carry no discount: a line priced with one is priced again without it.
+  const lines = fit.lines.map((l, i): VendorCreditLineInput => {
+    const p = l.discountPct ? undiscounted(l) : l;
+    return { itemId: l.itemId, description: l.description, hsnSac: l.hsn, qty: p.qty, ratePaise: p.ratePaise, gstRatePct: fit.fitted.rates[i] };
+  });
   const made = await createVendorCredit(trx, orgId, userId, {
     branchId, vendorId, date: v.date, againstBillId, applyImmediately: !!againstBillId,
     reason: (v.narration || `Tally ${v.voucherType}${v.number ? ` ${v.number}` : ''}`).slice(0, 255),
-    amountPaise: fit.fitted.taxable,
-    lines: itemised ? fit.lines.map((l, i): VendorCreditLineInput => ({ itemId: l.itemId, description: l.description, hsnSac: l.hsn, qty: l.qty, ratePaise: l.ratePaise, gstRatePct: fit.fitted.rates[i] })) : null,
-    gstRatePct: one ?? undefined, itcClaimed: true,
+    amountPaise: fit.fitted.taxable, lines, itcClaimed: true,
   });
   await checkAgainstTally(trx, env, made.journalEntryId, vendorId, { party: total, ...want });
   return { made: 'vendor-credits', journalEntryId: made.journalEntryId!, number: made.number, note };
@@ -910,6 +1048,7 @@ async function asMoney(trx: Trx, env: DocEnv, v: DocVoucher, placed: Placed[], k
  * after all (the savepoint then has taken back everything it made).
  */
 export async function voucherAsDocument(trx: Trx, env: DocEnv, v: DocVoucher, resolve: Resolver, n: number): Promise<DocResult> {
+  env.lineNotes = [];
   const placed = place(env, v, resolve);
   // Money paid or received with no customer or supplier in it (rent, a cash withdrawal) is a journal entry, as in Tally.
   if ((v.baseType === 'Receipt' || v.baseType === 'Payment') && !placed.some((p) => p.role === 'party')) {
@@ -935,19 +1074,24 @@ export async function voucherAsDocument(trx: Trx, env: DocEnv, v: DocVoucher, re
     }
     if ('journal' in r || 'already' in r) await sql`ROLLBACK TO SAVEPOINT ${sp}`.execute(trx);
     else await sql`RELEASE SAVEPOINT ${sp}`.execute(trx);
+    if ('made' in r && env.lineNotes.length) return { ...r, note: [r.note, ...env.lineNotes].filter(Boolean).join('; ') };
+    if ('journal' in r && env.lineNotes.length) return { ...r, journal: [r.journal, ...env.lineNotes].join('; ') };
     return r;
   } catch (err) {
     await sql`ROLLBACK TO SAVEPOINT ${sp}`.execute(trx);
     const why = err instanceof NotADocument ? err.message
       : err instanceof MasterProblem ? err.message
-        : err instanceof ApiError ? `this book refused it as a document: ${err.message}`
+        : err instanceof ApiError ? `this book refused it as a document: ${err.message}` +
+          // Said where the code was looked for, so it can be set at the source.
+          (/no HSN or SAC code/.test(err.message) && env.fromFile && !env.lineNotes.length
+            ? ' Tally\'s file gives none for it: not on the voucher\'s line, nor on the ledger or its group in the masters.' : '')
           // A number or key the book holds once, met again (MySQL 1062): the
           // statement alone failed, so after the savepoint the import goes on.
           : (err as { errno?: number; code?: string } | null)?.errno === 1062 || (err as { code?: string } | null)?.code === 'ER_DUP_ENTRY'
             ? 'a number it carries is already used by another document here'
             : null;
     if (why === null) throw err;
-    return { journal: why };
+    return { journal: [why, ...env.lineNotes].join('; ') };
   }
 }
 

@@ -601,7 +601,7 @@ export const vendorCredits = {
   update: (id: string, input: {
     branchId: string; vendorId: string; date: string; reason: string; againstBillId: string | null;
     amountPaise: number; gstRatePct: number; itcClaimed: boolean;
-    lines?: { itemId: string | null; billLineId: string | null; qty: number; ratePaise: number; gstRatePct: number }[];
+    lines?: { itemId: string | null; billLineId: string | null; qty: number; ratePaise: number; gstRatePct: number; description?: string | null; hsnSac?: string | null }[];
   }) => api.put<{ id: string; number: string; totalPaise: number; journalEntryId: string | null }>(`/api/vendor-credits/${id}`, input),
   remove: (id: string, reason?: string | null) =>
     api.delete<{ deleted: true; number: string }>(`/api/vendor-credits/${id}${reason ? `?reason=${encodeURIComponent(reason)}` : ''}`),

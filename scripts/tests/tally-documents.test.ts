@@ -15,7 +15,8 @@ import { setBooksStartDate } from '../../lib/server/services/opening-balances';
 import { importTally, importTallyFileVouchers, importTallyVouchers } from '../../lib/server/imports/tally';
 import { getPolicies, setPolicies } from '../../lib/server/services/org-settings';
 import type { ImportOutcome } from '../../lib/server/imports/run';
-import { parseTallyFiles } from '../../lib/tally/xml';
+import { gstDetailOn, gstOnChain, ledgerGstChain, parseTallyFiles } from '../../lib/tally/xml';
+import { tallyJsonToXml } from '../../lib/tally/json';
 import { tallySampleXml } from '../../lib/tally/sample';
 
 interface Fixture { trx: Trx; orgId: number; branchId: number; acc: Record<string, number> }
@@ -435,6 +436,306 @@ test('a reference that names nothing here settles the oldest the party owes, as 
     assert.deepEqual(errorsOf(outs), []);
     const inv = await f.trx.selectFrom('invoices').select(['status', 'amount_paid']).where('org_id', '=', f.orgId).where('number', '=', 'A1').executeTakeFirstOrThrow();
     assert.deepEqual([inv.status, money(inv.amount_paid)], ['partially_paid', 1_000]);
+  });
+});
+
+// ── HSN and SAC codes, wherever Tally keeps them ──────────────────────────────
+/** GST rate details as TallyPrime writes them: CGST and SGST half each, IGST whole, cess. */
+const rateDetails = (rate: number) => [['CGST', rate / 2], ['SGST/UTGST', rate / 2], ['IGST', rate], ['Cess', 0]]
+  .map(([h, r]) => `<RATEDETAILS.LIST><GSTRATEDUTYHEAD>${h}</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>Based on Value</GSTRATEVALUATIONTYPE><GSTRATE> ${r}</GSTRATE></RATEDETAILS.LIST>`).join('');
+/** TallyPrime 3's HSN/SAC Details, from a date. */
+const hsnDetails = (from: string, code: string) =>
+  `<HSNDETAILS.LIST><APPLICABLEFROM>${from.replace(/-/g, '')}</APPLICABLEFROM><HSNCODE>${code}</HSNCODE><SRCOFHSNDETAILS>Specify Details Here</SRCOFHSNDETAILS></HSNDETAILS.LIST>`;
+/** GST Details from a date; Tally.ERP 9 and the first TallyPrime releases keep the HSN in them too. */
+const gstDetails = (from: string, rate: number, code = '') =>
+  `<GSTDETAILS.LIST><APPLICABLEFROM>${from.replace(/-/g, '')}</APPLICABLEFROM>${code ? `<HSNCODE>${code}</HSNCODE>` : ''}<TAXABILITY>Taxable</TAXABILITY>` +
+  `<STATEWISEDETAILS.LIST><STATENAME>&#4; Any</STATENAME>${rateDetails(rate)}</STATEWISEDETAILS.LIST></GSTDETAILS.LIST>`;
+const master = (kind: 'GROUP' | 'LEDGER' | 'STOCKGROUP' | 'STOCKITEM', name: string, parent: string, extra = '') =>
+  `<TALLYMESSAGE><${kind} NAME="${esc(name)}"><PARENT>${esc(parent)}</PARENT>${extra}</${kind}></TALLYMESSAGE>`;
+/** A sales or purchase ledger's line on an accounting invoice, with the HSN/SAC (and rate) TallyPrime writes on it. */
+const codedEntry = (ledger: string, rupees: number, hsn: string, rate?: number) =>
+  `<ALLLEDGERENTRIES.LIST><GSTHSNNAME>${hsn}</GSTHSNNAME><GSTHSNDESCRIPTION>Services</GSTHSNDESCRIPTION><LEDGERNAME>${esc(ledger)}</LEDGERNAME>` +
+  `<AMOUNT>${amt(rupees)}</AMOUNT>${rate ? rateDetails(rate) : ''}</ALLLEDGERENTRIES.LIST>`;
+
+/** A company's masters: HSN/SAC on a group, on ledgers (by date), and on a stock group. */
+const HSN_MASTERS = envelope([
+  master('GROUP', 'Service Income', 'Sales Accounts', hsnDetails('2025-04-01', '998714') + gstDetails('2025-04-01', 18)),
+  master('LEDGER', 'Repair Charges', 'Service Income'),
+  // The code changed on 1 April 2026; a voucher takes the one in force on its date.
+  master('LEDGER', 'Consulting Fees', 'Sales Accounts', gstDetails('2017-07-01', 18, '998311') + gstDetails('2026-04-01', 18, '998312')),
+  master('LEDGER', 'AMC Charges', 'Sales Accounts', hsnDetails('2025-04-01', '9987 13')),
+  master('LEDGER', 'Misc Income', 'Indirect Incomes'),
+  master('LEDGER', 'Kaveri Motors', 'Sundry Debtors'),
+  master('STOCKGROUP', 'Brake Parts', 'Spares', gstDetails('2025-04-01', 18, '87083000')),
+  master('STOCKGROUP', 'Spares', ''),
+  master('STOCKITEM', 'Brake Pad Set', 'Brake Parts', '<BASEUNITS>Nos</BASEUNITS>'),
+]);
+
+test('HSN and SAC codes read from wherever Tally keeps them: the voucher line, the ledger by date, its group, the stock group; and from JSON alike', () => {
+  const file = parseTallyFiles([HSN_MASTERS, envelope([voucher({
+    guid: 'h1', type: 'Sales', no: 'S/1', date: '2026-06-01', party: 'Kaveri Motors',
+    body: entry('Kaveri Motors', 1_770) + codedEntry('Repair Charges', -1_000, '9987 19', 18) + codedEntry('Repair Charges', -500, 'Not Applicable') +
+      entry('CGST', -135) + entry('SGST', -135),
+  })])]);
+  const { masters } = file;
+  assert.deepEqual(masters.groupGst?.get('Service Income'), [
+    { from: '2025-04-01', hsn: '998714', gstRatePct: null }, { from: '2025-04-01', hsn: null, gstRatePct: 18 },
+  ]);
+  const led = (n: string) => masters.ledgers.find((l) => l.name === n)!;
+  assert.equal(led('Repair Charges').gst, undefined, 'none of its own: its group says');
+  assert.deepEqual(gstDetailOn(led('Consulting Fees').gst, '2026-03-31'), { hsn: '998311', gstRatePct: 18 });
+  assert.deepEqual(gstDetailOn(led('Consulting Fees').gst, '2026-06-01'), { hsn: '998312', gstRatePct: 18 });
+  assert.deepEqual(gstDetailOn(led('AMC Charges').gst, '2026-06-01'), { hsn: '998713', gstRatePct: null });
+  const pad = masters.stockItems.find((s) => s.name === 'Brake Pad Set')!;
+  assert.deepEqual([pad.hsn, pad.gstRatePct, pad.parent], ['87083000', 18, 'Brake Parts'], 'from its stock group');
+  // The voucher's own line names its code and rate; a line naming "Not Applicable" names none.
+  assert.deepEqual(file.vouchers[0].ledgerTax, [{ ledger: 'Repair Charges', hsn: '998719', gstRatePct: 18, amountPaise: -1_000_00 }]);
+
+  // TallyPrime's JSON export is the same objects in lower case, lists as arrays.
+  const json = JSON.stringify({ tallymessage: [
+    { metadata: { type: 'Group', name: 'Service Income' }, parent: 'Sales Accounts', hsndetails: [{ applicablefrom: '20250401', hsncode: '998714' }] },
+    { metadata: { type: 'Ledger', name: 'Repair Charges' }, parent: 'Service Income' },
+    { metadata: { type: 'Voucher', vchtype: 'Sales', remoteid: 'j1' }, date: '20260601', vouchertypename: 'Sales', vouchernumber: 'S/2', partyledgername: 'Kaveri Motors',
+      allledgerentries: [
+        { ledgername: 'Kaveri Motors', amount: '-1180.00' },
+        { ledgername: 'Repair Charges', gsthsnname: '998714', amount: '1000.00', ratedetails: [{ gstratedutyhead: 'IGST', gstrate: '18' }] },
+        { ledgername: 'IGST', amount: '180.00' },
+      ] },
+  ] });
+  const fromJson = parseTallyFiles([tallyJsonToXml(json)]);
+  assert.deepEqual(fromJson.masters.groupGst?.get('Service Income'), [{ from: '2025-04-01', hsn: '998714', gstRatePct: null }]);
+  assert.deepEqual(fromJson.vouchers[0].ledgerTax, [{ ledger: 'Repair Charges', hsn: '998714', gstRatePct: 18, amountPaise: -1_000_00 }]);
+});
+
+test('a book that asks for an HSN on every line: Tally\'s ledger-only notes and invoices come in as documents with Tally\'s codes', async () => {
+  await withFixture(async (f) => {
+    const me = null;
+    await setPolicies(f.trx, f.orgId, me, { hsn: { digits: 6 } });
+    const K = 'Kaveri Motors';
+    const file = parseTallyFiles([HSN_MASTERS, envelope([
+      // The group's SAC, on a sale under a ledger with none of its own.
+      voucher({ guid: 's1', type: 'Sales', no: 'R/1', date: '2026-06-01', party: K,
+        body: entry(K, 5_900, bills([['R/1', 'New Ref', 5_900]])) + entry('Repair Charges', -5_000) + entry('CGST', -450) + entry('SGST', -450) }),
+      // One ledger entered twice under two codes: two lines, each with its own.
+      voucher({ guid: 's2', type: 'Sales', no: 'R/2', date: '2026-06-02', party: K,
+        body: entry(K, 1_770) + codedEntry('Repair Charges', -1_000, '998714') + codedEntry('Repair Charges', -500, '998729') + entry('CGST', -135) + entry('SGST', -135) }),
+      // Credit notes with no stock line: the group's code, the ledger's code in force on the date, the line's own over the ledger's.
+      voucher({ guid: 'c1', type: 'Credit Note', no: 'CN/1', date: '2026-06-10', party: K,
+        body: entry('Repair Charges', 1_000) + entry('CGST', 90) + entry('SGST', 90) + entry(K, -1_180, bills([['R/1', 'Agst Ref', 1_180]])) }),
+      voucher({ guid: 'c2', type: 'Credit Note', no: 'CN/2', date: '2026-06-11', party: K,
+        body: entry('Consulting Fees', 500) + entry('CGST', 45) + entry('SGST', 45) + entry(K, -590) }),
+      voucher({ guid: 'c3', type: 'Credit Note', no: 'CN/3', date: '2026-06-12', party: K,
+        body: codedEntry('AMC Charges', 200, '998719') + entry('CGST', 18) + entry('SGST', 18) + entry(K, -236) }),
+      // A ledger with no code anywhere: still a journal entry in this book, and the reason says where Tally was looked in.
+      voucher({ guid: 'c4', type: 'Credit Note', no: 'CN/4', date: '2026-06-13', party: K,
+        body: entry('Misc Income', 100) + entry('CGST', 9) + entry('SGST', 9) + entry(K, -118) }),
+      // A four-digit code where this book prints six: the invoice comes in without it, as before codes were read, and says so.
+      voucher({ guid: 's3', type: 'Sales', no: 'R/3', date: '2026-06-14', party: K,
+        body: entry(K, 1_180) + codedEntry('Repair Charges', -1_000, '9987') + entry('CGST', -90) + entry('SGST', -90) }),
+    ])]);
+    assert.deepEqual(errorsOf(await importTally(f.trx, ctx(f), file.masters)), []);
+    const outs = await importTallyFileVouchers(f.trx, ctx(f), file.vouchers, file.masters);
+    assert.deepEqual(errorsOf(outs), []);
+    assert.equal(part(outs, 'Sales invoices')?.created, 3);
+    assert.equal(part(outs, 'Credit notes')?.created, 3);
+    const journals = part(outs, 'Journal entries')!;
+    assert.equal(journals.created, 1);
+    assert.match(journals.notes.join('\n'), /CN\/4 of 2026-06-13: .*no HSN or SAC code.*Tally's file gives none for it/);
+    assert.match(part(outs, 'Sales invoices')!.notes.join('\n'),
+      /R\/3 of 2026-06-14: the HSN\/SAC 9987 Tally gives the Repair Charges ledger was left off \(9987 has 4 digits; your settings print SAC with 6/);
+
+    const invLines = async (number: string) => (await f.trx.selectFrom('invoice_lines as l').innerJoin('invoices as i', 'i.id', 'l.invoice_id')
+      .select(['l.hsn_sac', 'l.taxable', 'l.gst_rate_pct']).where('i.org_id', '=', f.orgId).where('i.number', '=', number).orderBy('l.line_no').execute())
+      .map((l) => [l.hsn_sac, money(l.taxable), Number(l.gst_rate_pct)]);
+    assert.deepEqual(await invLines('R/1'), [['998714', 5_000, 18]]);
+    assert.deepEqual(await invLines('R/2'), [['998714', 1_000, 18], ['998729', 500, 18]]);
+    assert.deepEqual(await invLines('R/3'), [[null, 1_000, 18]]);
+    const noteLines = async (number: string) => (await f.trx.selectFrom('credit_note_lines as l').innerJoin('credit_notes as n', 'n.id', 'l.credit_note_id')
+      .select(['l.hsn_sac', 'l.taxable']).where('n.org_id', '=', f.orgId).where('n.number', '=', number).execute())
+      .map((l) => [l.hsn_sac, money(l.taxable)]);
+    assert.deepEqual(await noteLines('CN/1'), [['998714', 1_000]]);
+    assert.deepEqual(await noteLines('CN/2'), [['998312', 500]]);
+    assert.deepEqual(await noteLines('CN/3'), [['998719', 200]]);
+    // Each code is on the book's list, as one typed into an item would be.
+    const listed = (await f.trx.selectFrom('hsn_codes').select('code').where('org_id', '=', f.orgId).execute()).map((h) => h.code).sort();
+    // The masters import gave the stock item its stock group's code too.
+    assert.deepEqual(listed, ['87083000', '998312', '998714', '998719', '998729']);
+    const pad = await f.trx.selectFrom('items').select('hsn_sac').where('org_id', '=', f.orgId).where('name', '=', 'Brake Pad Set').executeTakeFirstOrThrow();
+    assert.equal(pad.hsn_sac, '87083000');
+    assert.ok((await verifyLedgerBalances(f.trx, f.orgId)).balanced);
+  });
+});
+
+test('masters one day, vouchers alone the next: the codes the masters gave the ledgers are kept for them', async () => {
+  await withFixture(async (f) => {
+    await setPolicies(f.trx, f.orgId, null, { hsn: { digits: 6 } });
+    const K = 'Kaveri Motors';
+    const masters = await importTally(f.trx, ctx(f), parseTallyFiles([HSN_MASTERS]).masters);
+    assert.deepEqual(errorsOf(masters), []);
+    assert.match(masters.flatMap((o) => o.notes).join('\n'), /3 ledgers have an HSN\/SAC or GST rate in Tally/);
+    // A Day Book from Tally.ERP 9: no code on its lines, and no masters with it.
+    const dayBook = (guid: string, no: string, date: string, ledger: string) => envelope([voucher({ guid, type: 'Credit Note', no, date, party: K,
+      body: entry(ledger, 1_000) + entry('CGST', 90) + entry('SGST', 90) + entry(K, -1_180) })]);
+    const first = await importTallyFileVouchers(f.trx, ctx(f), parseTallyFiles([dayBook('d1', 'CN/1', '2026-06-01', 'Repair Charges')]).vouchers);
+    assert.deepEqual(errorsOf(first), []);
+    assert.equal(part(first, 'Credit notes')?.created, 1);
+    const second = await importTallyFileVouchers(f.trx, ctx(f), parseTallyFiles([dayBook('d2', 'CN/2', '2026-06-01', 'Consulting Fees')]).vouchers);
+    assert.equal(part(second, 'Credit notes')?.created, 1);
+    const codes = await f.trx.selectFrom('credit_note_lines as l').innerJoin('credit_notes as n', 'n.id', 'l.credit_note_id')
+      .select(['n.number', 'l.hsn_sac']).where('n.org_id', '=', f.orgId).orderBy('n.number').execute();
+    assert.deepEqual(codes.map((c) => [c.number, c.hsn_sac]), [['CN/1', '998714'], ['CN/2', '998312']], 'the group\'s; the ledger\'s in force on the date');
+
+    // The masters again, Tally having cleared the ledger's code: what was kept goes, and the next note has none to take.
+    await importTally(f.trx, ctx(f), parseTallyFiles([envelope([master('LEDGER', 'Consulting Fees', 'Sales Accounts', '<GSTDETAILS.LIST><APPLICABLEFROM>20170701</APPLICABLEFROM></GSTDETAILS.LIST>')])]).masters);
+    const kept = async () => (await f.trx.selectFrom('tally_ledger_gst').select('ledger_name').where('org_id', '=', f.orgId).execute()).map((r) => r.ledger_name).sort();
+    assert.deepEqual(await kept(), ['amc charges', 'repair charges']);
+    const third = await importTallyFileVouchers(f.trx, ctx(f), parseTallyFiles([dayBook('d3', 'CN/3', '2026-06-02', 'Consulting Fees')]).vouchers);
+    assert.match(part(third, 'Journal entries')!.notes.join('\n'), /CN\/3 .*no HSN or SAC code/);
+
+    // A file of one ledger, with no groups in it: its group's code, kept before, stays.
+    await importTally(f.trx, ctx(f), parseTallyFiles([envelope([master('LEDGER', 'Repair Charges', 'Service Income', '<GSTDETAILS.LIST></GSTDETAILS.LIST>')])]).masters);
+    // The connector's mirror and a Trial Balance say nothing of GST: nothing kept changes.
+    await importTally(f.trx, ctx(f), { groups: new Map([['Service Income', 'Sales Accounts']]), ledgers: [{ name: 'Repair Charges', parent: 'Service Income', balancePaise: 0, gstin: null, pan: null, stateName: null, email: null, phone: null, address: null, pincode: null, creditDays: null, bills: [] }], stockItems: [] });
+    assert.deepEqual(await kept(), ['amc charges', 'repair charges']);
+    const fourth = await importTallyFileVouchers(f.trx, ctx(f), parseTallyFiles([dayBook('d4', 'CN/5', '2026-06-03', 'Repair Charges')]).vouchers);
+    assert.equal(part(fourth, 'Credit notes')?.created, 1);
+  });
+});
+
+test('exempt in Tally stops a group\'s rate; a code that starts after the voucher leaves the group\'s in force', () => {
+  const file = parseTallyFiles([envelope([
+    master('GROUP', 'Store Sales', 'Sales Accounts', gstDetails('2017-07-01', 18, '998599')),
+    master('LEDGER', 'Exempt Sales', 'Store Sales', '<GSTDETAILS.LIST><APPLICABLEFROM>20170701</APPLICABLEFROM><TAXABILITY>Exempt</TAXABILITY></GSTDETAILS.LIST>'),
+    master('LEDGER', 'New Line Sales', 'Store Sales', hsnDetails('2026-04-01', '998600')),
+    master('STOCKGROUP', 'Groceries', '', gstDetails('2017-07-01', 18, '19059090')),
+    master('STOCKITEM', 'Milk 500ml', 'Groceries', '<GSTDETAILS.LIST><APPLICABLEFROM>20170701</APPLICABLEFROM><TAXABILITY>Nil Rated</TAXABILITY></GSTDETAILS.LIST>'),
+  ])]);
+  const { masters } = file;
+  const chainOf = (n: string) => ledgerGstChain(masters, masters.ledgers.find((l) => l.name === n)!);
+  assert.deepEqual(gstOnChain(chainOf('Exempt Sales'), '2026-06-01'), { hsn: '998599', gstRatePct: 0, rateInherited: false });
+  assert.deepEqual(gstOnChain(chainOf('New Line Sales'), '2025-06-01'), { hsn: '998599', gstRatePct: 18, rateInherited: true }, 'its own code starts later');
+  assert.deepEqual(gstOnChain(chainOf('New Line Sales'), '2026-06-01'), { hsn: '998600', gstRatePct: 18, rateInherited: true });
+  const milk = masters.stockItems[0];
+  assert.deepEqual([milk.hsn, milk.gstRatePct, milk.hsnInherited], ['19059090', 0, true], 'nil rated: 0, not the group\'s 18');
+});
+
+test('a stock group\'s rate is a first guess: when the voucher\'s tax says otherwise, the rest is worked out', async () => {
+  await withFixture(async (f) => {
+    const file = parseTallyFiles([HSN_MASTERS, envelope([
+      master('STOCKITEM', 'Wiper Blade', 'Brake Parts', gstDetails('2025-04-01', 5, '85124000')),
+      voucher({ guid: 'w1', type: 'Sales', no: 'W/1', date: '2026-06-01', party: 'Kaveri Motors',
+        body: entry('Kaveri Motors', 2_330) + stock('Brake Pad Set', 2, 500, -1_000, 'Sales') + stock('Wiper Blade', 4, 250, -1_000, 'Sales') +
+          entry('CGST', -165) + entry('SGST', -165) }),
+    ])]);
+    const outs = await importTallyFileVouchers(f.trx, ctx(f), file.vouchers, file.masters);
+    assert.deepEqual(errorsOf(outs), []);
+    assert.equal(part(outs, 'Sales invoices')?.created, 1, part(outs, 'Journal entries')?.notes.join(' '));
+    const rates = await f.trx.selectFrom('invoice_lines').select(['description', 'gst_rate_pct', 'hsn_sac']).where('org_id', '=', f.orgId).orderBy('line_no').execute();
+    assert.deepEqual(rates.map((r) => [r.description, Number(r.gst_rate_pct), r.hsn_sac]), [['Brake Pad Set', 28, '87083000'], ['Wiper Blade', 5, '85124000']]);
+  });
+});
+
+test('a code a stock item takes from its stock group, too short for this book, is left off and the masters still come in', async () => {
+  await withFixture(async (f) => {
+    await setPolicies(f.trx, f.orgId, null, { hsn: { digits: 6 } });
+    const outs = await importTally(f.trx, ctx(f), parseTallyFiles([envelope([
+      master('STOCKGROUP', 'Spares', '', gstDetails('2025-04-01', 18, '8708')),
+      master('STOCKITEM', 'Brake Pad', 'Spares', '<BASEUNITS>Nos</BASEUNITS>'),
+      master('STOCKITEM', 'Clutch Plate', 'Spares', gstDetails('2025-04-01', 18, '87089300') + '<BASEUNITS>Nos</BASEUNITS>'),
+    ])]).masters);
+    assert.deepEqual(errorsOf(outs), []);
+    assert.match(outs.flatMap((o) => o.notes).join('\n'), /1 stock item came in without the HSN its stock group gives in Tally.*Brake Pad \(8708\)/);
+    const items = await f.trx.selectFrom('items').select(['name', 'hsn_sac']).where('org_id', '=', f.orgId).orderBy('name').execute();
+    assert.deepEqual(items.map((i) => [i.name, i.hsn_sac]), [['Brake Pad', null], ['Clutch Plate', '87089300']]);
+  });
+});
+
+test('a stock line with no code, for an item this book holds without one, takes the code of Tally\'s stock group', async () => {
+  await withFixture(async (f) => {
+    await f.trx.insertInto('items').values({ org_id: f.orgId, kind: 'goods', name: 'Brake Pad Set', uqc: 'NOS', gst_rate_pct: '18.00', hsn_sac: null } as never).execute();
+    const file = parseTallyFiles([HSN_MASTERS, envelope([voucher({ guid: 'b1', type: 'Sales', no: 'B/1', date: '2026-06-01', party: 'Kaveri Motors',
+      body: entry('Kaveri Motors', 1_180) + stock('Brake Pad Set', 2, 500, -1_000, 'Sales') + entry('CGST', -90) + entry('SGST', -90) })])]);
+    const outs = await importTallyFileVouchers(f.trx, ctx(f), file.vouchers, file.masters);
+    assert.deepEqual(errorsOf(outs), []);
+    assert.equal(part(outs, 'Sales invoices')?.created, 1);
+    const line = await f.trx.selectFrom('invoice_lines').select('hsn_sac').where('org_id', '=', f.orgId).executeTakeFirstOrThrow();
+    assert.equal(line.hsn_sac, '87083000');
+  });
+});
+
+test('purchases and debit notes carry Tally\'s codes as sales do: bills, debit notes to a supplier and to a customer, stock lines; and kept codes for a later Day Book', async () => {
+  await withFixture(async (f) => {
+    await setPolicies(f.trx, f.orgId, null, { hsn: { digits: 6 } });
+    const K = 'Kaveri Motors';
+    const L = 'Lakshmi Auto Components';
+    const file = parseTallyFiles([HSN_MASTERS, envelope([
+      master('GROUP', 'Workshop Costs', 'Purchase Accounts', hsnDetails('2025-04-01', '998729') + gstDetails('2025-04-01', 18)),
+      master('LEDGER', 'Outsourced Repairs', 'Workshop Costs'),
+      master('LEDGER', 'Freight Inward', 'Direct Expenses', gstDetails('2017-07-01', 12, '996511')),
+      master('LEDGER', 'Purchase @ 18%', 'Purchase Accounts'),
+      master('LEDGER', L, 'Sundry Creditors'),
+      // A purchase with no stock line: its ledger's group's SAC.
+      voucher({ guid: 'p1', type: 'Purchase', no: '1', date: '2026-06-01', party: L, head: '<REFERENCE>LB/1</REFERENCE>',
+        body: entry('Outsourced Repairs', 2_000) + entry('Input CGST', 180) + entry('Input SGST', 180) + entry(L, -2_360, bills([['LB/1', 'New Ref', 2_360]])) }),
+      // Two ledgers at two rates: the ledger's own code and rate, and the line's own code over the group's.
+      voucher({ guid: 'p2', type: 'Purchase', no: '2', date: '2026-06-02', party: L, head: '<REFERENCE>LB/2</REFERENCE>',
+        body: entry('Freight Inward', 1_000) + codedEntry('Outsourced Repairs', 500, '998719', 18) + entry('Input CGST', 105) + entry('Input SGST', 105) + entry(L, -1_710) }),
+      // Goods bought: the stock group's code.
+      voucher({ guid: 'p3', type: 'Purchase', no: '3', date: '2026-06-03', party: L, head: '<REFERENCE>LB/3</REFERENCE>',
+        body: stock('Brake Pad Set', 4, 500, 2_000, 'Purchase @ 18%') + entry('Input CGST', 180) + entry('Input SGST', 180) + entry(L, -2_360) }),
+      // A debit note to the supplier with no stock line, at two rates: a vendor credit, line by line, each with its code.
+      voucher({ guid: 'd1', type: 'Debit Note', no: 'DN/1', date: '2026-06-10', party: L,
+        body: entry(L, 1_740) + entry('Freight Inward', -500) + entry('Outsourced Repairs', -1_000) + entry('Input CGST', -120) + entry('Input SGST', -120) }),
+      // Goods sent back to the supplier.
+      voucher({ guid: 'd2', type: 'Debit Note', no: 'DN/2', date: '2026-06-11', party: L,
+        body: entry(L, 590) + stock('Brake Pad Set', 1, 500, -500, 'Purchase @ 18%') + entry('Input CGST', -45) + entry('Input SGST', -45) }),
+      // A debit note to a customer (charged more after the sale): an invoice-kind debit note with the ledger's group's SAC.
+      voucher({ guid: 'd3', type: 'Debit Note', no: 'DR/1', date: '2026-06-12', party: K,
+        body: entry(K, 1_180) + entry('Repair Charges', -1_000) + entry('CGST', -90) + entry('SGST', -90) }),
+    ])]);
+    assert.deepEqual(errorsOf(await importTally(f.trx, ctx(f), file.masters)), []);
+    const outs = await importTallyFileVouchers(f.trx, ctx(f), file.vouchers, file.masters);
+    assert.deepEqual(errorsOf(outs), []);
+    assert.equal(part(outs, 'Purchase bills')?.created, 3, part(outs, 'Journal entries')?.notes.join(' '));
+    assert.equal(part(outs, 'Vendor credits')?.created, 2, part(outs, 'Journal entries')?.notes.join(' '));
+    assert.equal(part(outs, 'Debit notes')?.created, 1, part(outs, 'Journal entries')?.notes.join(' '));
+    assert.equal(part(outs, 'Journal entries')?.created ?? 0, 0);
+
+    const billLines = async (no: string) => (await f.trx.selectFrom('bill_lines as l').innerJoin('bills as b', 'b.id', 'l.bill_id')
+      .select(['l.description', 'l.hsn_sac', 'l.taxable', 'l.gst_rate_pct']).where('b.org_id', '=', f.orgId).where('b.vendor_invoice_no', '=', no).orderBy('l.line_no').execute())
+      .map((l) => [l.description, l.hsn_sac, money(l.taxable), Number(l.gst_rate_pct)]);
+    assert.deepEqual(await billLines('LB/1'), [['Outsourced Repairs', '998729', 2_000, 18]]);
+    assert.deepEqual(await billLines('LB/2'), [['Freight Inward', '996511', 1_000, 12], ['Outsourced Repairs', '998719', 500, 18]]);
+    assert.deepEqual((await billLines('LB/3')).map((l) => [l[1], l[2], l[3]]), [['87083000', 2_000, 18]]);
+
+    const creditLines = async () => (await f.trx.selectFrom('vendor_credit_lines as l').innerJoin('vendor_credits as c', 'c.id', 'l.vendor_credit_id')
+      .select(['c.reason', 'l.description', 'l.hsn_sac', 'l.qty', 'l.taxable', 'l.gst_rate_pct']).where('c.org_id', '=', f.orgId).orderBy('c.id').orderBy('l.line_no').execute())
+      .map((l) => [l.description, l.hsn_sac, Number(l.qty), money(l.taxable), Number(l.gst_rate_pct)]);
+    assert.deepEqual(await creditLines(), [
+      ['Freight Inward', '996511', 1, 500, 12], ['Outsourced Repairs', '998729', 1, 1_000, 18],
+      ['Brake Pad Set', '87083000', 1, 500, 18],
+    ]);
+    const credits = await f.trx.selectFrom('vendor_credits').select(['total']).where('org_id', '=', f.orgId).orderBy('id').execute();
+    assert.deepEqual(credits.map((c) => money(c.total)), [1_740, 590]);
+
+    const debit = await f.trx.selectFrom('invoice_lines as l').innerJoin('invoices as i', 'i.id', 'l.invoice_id')
+      .select(['i.doc_kind', 'l.hsn_sac', 'l.taxable']).where('i.org_id', '=', f.orgId).execute();
+    assert.deepEqual(debit.map((d) => [d.doc_kind, d.hsn_sac, money(d.taxable)]), [['debit_note', '998714', 1_000]]);
+
+    // A Day Book alone the next day: the codes the masters gave are kept for the purchase ledgers too.
+    const later = await importTallyFileVouchers(f.trx, ctx(f), parseTallyFiles([envelope([
+      voucher({ guid: 'p4', type: 'Purchase', no: '4', date: '2026-06-20', party: L, head: '<REFERENCE>LB/4</REFERENCE>',
+        body: entry('Outsourced Repairs', 1_000) + entry('Freight Inward', 1_000) + entry('Input CGST', 150) + entry('Input SGST', 150) + entry(L, -2_300) }),
+      voucher({ guid: 'd4', type: 'Debit Note', no: 'DN/3', date: '2026-06-21', party: L,
+        body: entry(L, 118) + entry('Outsourced Repairs', -100) + entry('Input CGST', -9) + entry('Input SGST', -9) }),
+      // Goods sent back at 10% off their rate: a vendor credit's line takes no discount, so it is priced at what Tally credited.
+      voucher({ guid: 'd5', type: 'Debit Note', no: 'DN/4', date: '2026-06-22', party: L,
+        body: entry(L, 1_062) + stock('Brake Pad Set', 2, 500, -900, 'Purchase @ 18%') + entry('Input CGST', -81) + entry('Input SGST', -81) }),
+    ])]).vouchers);
+    assert.deepEqual(errorsOf(later), []);
+    assert.deepEqual(await billLines('LB/4'), [['Outsourced Repairs', '998729', 1_000, 18], ['Freight Inward', '996511', 1_000, 12]]);
+    assert.deepEqual((await creditLines()).slice(3), [['Outsourced Repairs', '998729', 1, 100, 18], ['Brake Pad Set', '87083000', 2, 900, 18]]);
+    assert.ok((await verifyLedgerBalances(f.trx, f.orgId)).balanced);
   });
 });
 
