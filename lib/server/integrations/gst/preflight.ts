@@ -19,6 +19,7 @@ import 'server-only';
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { isValidGstin, GST_STATES } from '../../../tax/gst';
+import { UQC_CODES } from '../../../tax/uqc';
 import type { EinvoiceSource, EinvoiceLine } from './einvoice-payload';
 import { isServiceLine } from './einvoice-payload';
 
@@ -52,17 +53,8 @@ export interface PreflightOptions {
 
 // ── Reference data ───────────────────────────────────────────────────────────
 
-/**
- * The official unit-of-quantity codes. An invented one — 'PIECE' instead of
- * 'PCS', 'KG' instead of 'KGS' — is a rejection, and it is the mistake people
- * make when typing a unit by hand rather than picking it.
- */
-export const UQC_CODES = new Set([
-  'BAG', 'BAL', 'BDL', 'BKL', 'BOU', 'BOX', 'BTL', 'BUN', 'CAN', 'CBM', 'CCM',
-  'CMS', 'CTN', 'DOZ', 'DRM', 'GGK', 'GMS', 'GRS', 'GYD', 'KGS', 'KLR', 'KME',
-  'MLT', 'MTR', 'MTS', 'NOS', 'PAC', 'PCS', 'PRS', 'QTL', 'ROL', 'SET', 'SQF',
-  'SQM', 'SQY', 'TBS', 'TGM', 'THD', 'TON', 'TUB', 'UGS', 'UNT', 'YDS', 'OTH',
-]);
+/** The official unit-of-quantity codes (lib/tax/uqc.ts, shared with the CSV-to-JSON converter). */
+export { UQC_CODES };
 
 /**
  * Every rate the IRP will accept, including ones no longer used on new

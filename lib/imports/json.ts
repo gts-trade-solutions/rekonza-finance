@@ -55,7 +55,8 @@ function pickRows(json: unknown, kind: ImportKind): Obj[] {
   if (typeof json.module === 'string' && json.module !== exportKey && Array.isArray(json.rows)) {
     throw new Error(`This file is an export of ${json.module}, not ${TEMPLATES[kind].title.toLowerCase()}.`);
   }
-  for (const key of ['rows', 'data', exportKey, kind]) {
+  // "credit_notes" as well as "credit-notes": Invoices → Convert CSV to JSON writes the plain keys.
+  for (const key of ['rows', 'data', exportKey, kind, kind.replace(/-/g, '_')]) {
     if (Array.isArray(json[key])) return (json[key] as unknown[]).filter(isObj);
   }
   throw new Error('No list of rows was found in the JSON file. Give an array, or { "rows": [ … ] }.');

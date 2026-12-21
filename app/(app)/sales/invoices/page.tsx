@@ -14,7 +14,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import { useMemo, useState } from 'react';
-import { Download, FileCheck2, FileJson, Mail, Plus, Receipt, Send } from 'lucide-react';
+import { Download, FileCheck2, FileCode2, FileJson, Mail, Plus, Receipt, Send } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { PaymentSummary } from '@/components/shared/payment-summary';
@@ -27,6 +27,7 @@ import { Money } from '@/components/shared/money';
 import { InvoiceStatus } from '@/components/shared/invoice-status';
 import { EInvoiceMark } from '@/components/shared/einvoice-mark';
 import { EmptyState } from '@/components/shared/empty-state';
+import { InvoiceCsvJsonDialog } from '@/components/sales/invoice-csv-json-dialog';
 import { AsyncPage, LoadingRows, Refreshing } from '@/components/shared/async-state';
 import { usePermission } from '@/lib/store/hooks';
 import { ALL_TIME, type RangeValue } from '@/lib/date-range';
@@ -63,6 +64,8 @@ export default function InvoicesPage() {
 
   const [filter, setFilter] = useState<string>('all');
   const [range, setRange] = useState<RangeValue>(() => ({ ...ALL_TIME, mode: 'all' }));
+  // ⋯ → Convert CSV to JSON: invoices made elsewhere, as GSTR-1, e-invoice or plain JSON.
+  const [csvJson, setCsvJson] = useState(false);
 
   // The GST portal's GSTR-1 JSON for one month: the month the list is on, or the one the person
   // names when the list shows all dates. Built on the server from every invoice and note of the
@@ -181,11 +184,15 @@ export default function InvoicesPage() {
           {/* The client (2026-11-28): "convert all the data to export JSON format here, GST connected".
               The month's invoices, credit and debit notes as the GST portal's GSTR-1 JSON, from the list itself. */}
           <DropdownMenuItem onClick={() => void exportGstJson()} data-slot="module-gst-json"><FileJson className="mr-2 size-4 text-primary" /> GST JSON (GSTR-1, portal upload)</DropdownMenuItem>
+          {/* The client (2026-12-21): "csv convert to json option for invoices". A CSV of invoices from another
+              program becomes the GSTR-1 file, the e-invoice bulk file or plain JSON, in the browser; nothing is saved. */}
+          <DropdownMenuItem onClick={() => setCsvJson(true)} data-slot="module-csv-json"><FileCode2 className="mr-2 size-4 text-primary" /> Convert CSV to JSON</DropdownMenuItem>
           {/* Zoho's ⋯ → Preferences: Invoice Preferences. */}
           <DropdownMenuItem onClick={() => router.push('/settings/preferences/invoices')} data-slot="module-preferences">Preferences</DropdownMenuItem>
         </ModuleMenu></>
         }
       />
+      {csvJson && <InvoiceCsvJsonDialog open onOpenChange={setCsvJson} />}
 
       <AsyncPage state={state} loading={<LoadingRows rows={8} />}>
         {(data) => {
