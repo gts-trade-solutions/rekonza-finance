@@ -18,6 +18,8 @@ export async function middleware(req: NextRequest) {
   if (pathname === '/api/ai/reports/download' && (req.method === 'GET' || req.method === 'POST')) return NextResponse.next();
   // The PDF import reads its own sample PDFs on the demo (app/api/imports/pdf), and nothing else.
   if (req.method === 'POST' && pathname === '/api/imports/pdf') return NextResponse.next();
+  // The proforma assistant runs on the recorded sample company and saves nothing (lib/server/ai/proforma-demo.ts).
+  if (req.method === 'POST' && pathname === '/api/ai/proforma') return NextResponse.next();
   // Typing a GSTIN or CIN fills what the number itself says (state, PAN, kind,
   // year of incorporation): the routes answer that on the demo, without a book.
   if (req.method === 'GET' && (pathname === '/api/gst/portal/gstin' || pathname === '/api/company-lookup')) return NextResponse.next();

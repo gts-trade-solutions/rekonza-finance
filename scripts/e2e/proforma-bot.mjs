@@ -1,0 +1,352 @@
+// The proforma assistant, through the screens, on the seeded demo book:
+//
+//   - Sales → Sales Orders → "Proforma with AI": an existing customer typed,
+//     Back one answer, goods from the buttons with the stock card, quantity,
+//     5% off, a new service with its SAC code and rate, the review, the panel
+//     closed and opened again with the conversation still there, "send both
+//     ways": the done card's WhatsApp and mail links, the proforma printed, the
+//     share link opening signed out, the new service in Items;
+//   - the AI page (or the Ask panel): a new company by its GSTIN (a typo
+//     refused first), its address, a product, quantity and discount in one
+//     answer, the totals worked out here and compared, WhatsApp to a typed
+//     number, the new customer on file;
+//   - a sales user makes one; a viewer sees no button and is refused by the API.
+//
+// With DEMO=1, against the online demo build (DEMO_SNAPSHOT=1): the same
+// questions on the recording, nothing saved or sent.
+//
+//   BASE=http://localhost:5041 node scripts/e2e/proforma-bot.mjs
+//   DEMO=1 BASE=http://localhost:5042 node scripts/e2e/proforma-bot.mjs
+
+import { chromium } from 'playwright';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
+const BASE = (process.env.BASE || 'http://localhost:5041').replace(/\/$/, '');
+const DEMO = process.env.DEMO === '1';
+const recording = JSON.parse(readFileSync(path.join(process.cwd(), 'lib', 'server', 'ai', 'proforma-demo.json'), 'utf8'));
+
+const browser = await chromium.launch({ channel: 'chrome', headless: true });
+let pass = 0, fail = 0;
+const ok = (label, good, detail = '') => { console.log(`${good ? 'PASS' : 'FAIL'}  ${label}${detail ? `  — ${detail}` : ''}`); good ? pass++ : fail++; return good; };
+const tag = String(Date.now()).slice(-6);
+const errors = [];
+
+async function session(who) {
+  const ctx = await browser.newContext({ viewport: { width: 1500, height: 950 } });
+  const page = await ctx.newPage();
+  page.setDefaultTimeout(60000);
+  page.on('pageerror', (e) => errors.push(`${who} pageerror: ${String(e.message).slice(0, 200)}`));
+  page.on('console', (m) => {
+    if (m.type() !== 'error') return;
+    const t = m.text();
+    if (/favicon|DevTools|Failed to load resource.*(400|403|404)/i.test(t)) return;
+    errors.push(`${who} console: ${t.slice(0, 200)}`);
+  });
+  page.on('response', (r) => { if (r.status() >= 500) errors.push(`${who} HTTP ${r.status()} ${r.url().replace(BASE, '')}`); });
+  if (DEMO) {
+    await page.goto(`${BASE}/login?demo=1`, { waitUntil: 'domcontentloaded', timeout: 180000 });
+    const opened = await page.evaluate(async (role) => (await fetch('/api/auth/demo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role }) })).ok, who === 'arun' ? 'admin' : who);
+    if (!opened) throw new Error('the demo book did not open');
+  } else {
+    await page.goto(`${BASE}/login`, { waitUntil: 'domcontentloaded', timeout: 180000 });
+    await page.locator('#email').fill(`${who}@raceautospares.in`);
+    await page.locator('#password').fill('Rekonza@2026');
+    await page.getByRole('button', { name: /^Sign in$/ }).click();
+    await page.waitForURL(/\/dashboard/, { timeout: 180000 });
+  }
+  const go = async (p) => {
+    await page.goto(`${BASE}${p}`, { waitUntil: 'domcontentloaded', timeout: 180000 });
+    await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
+    await page.waitForTimeout(400);
+  };
+  const api = (method, p, body) => page.evaluate(async ([m, u, b]) => {
+    const r = await fetch(u, { method: m, credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: b ? JSON.stringify(b) : undefined });
+    let j = null; try { j = await r.json(); } catch { /* none */ }
+    return { status: r.status, body: j };
+  }, [method, p, body]);
+  return { ctx, page, go, api };
+}
+
+/** Drives one proforma bot on the page: its step, its buttons, its answer box. */
+function driver(page, scope) {
+  const bot = page.locator(`${scope} [data-slot="proforma-bot"]`).first();
+  const settle = async () => {
+    await bot.waitFor({ state: 'visible' });
+    await page.waitForFunction((el) => {
+      const s = el?.getAttribute('data-step');
+      return s && s !== 'busy' && s !== 'starting';
+    }, await bot.elementHandle(), { timeout: 60000 });
+    await page.waitForTimeout(150);
+    return bot.getAttribute('data-step');
+  };
+  const lastBot = () => bot.locator('[data-slot="proforma-bot-message"]');
+  return {
+    bot,
+    step: settle,
+    async expect(label, want) {
+      const s = await settle();
+      return ok(label, s === want, `step ${s}, wanted ${want}; last: ${(await lastBot().last().innerText()).slice(0, 160).replace(/\s+/g, ' ')}`);
+    },
+    async pick(id) {
+      await settle();
+      await bot.locator(`[data-option="${id}"]:not([disabled])`).last().click();
+      return settle();
+    },
+    async options(prefix) {
+      await settle();
+      return bot.locator(`[data-option^="${prefix}"]:not([disabled])`).evaluateAll((els) => els.map((e) => ({ id: e.getAttribute('data-option'), text: e.innerText })));
+    },
+    async say(text) {
+      await settle();
+      const box = bot.locator('[data-slot="proforma-input"]');
+      await box.fill(text);
+      await box.press('Enter');
+      return settle();
+    },
+    /** The bot's messages since the last answer. */
+    async latest() {
+      const all = await lastBot().evaluateAll((els) => els.map((e) => ({ tone: e.getAttribute('data-tone'), text: e.innerText })));
+      return all;
+    },
+    progress: () => bot.locator('[data-slot="proforma-progress"]').innerText(),
+  };
+}
+
+/** A GSTIN's check character (the GSTN's mod-36 rule). */
+function withCheck(first14) {
+  const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  let sum = 0;
+  for (let i = 0; i < 14; i++) {
+    const p = chars.indexOf(first14[i]) * (i % 2 ? 2 : 1);
+    sum += Math.floor(p / 36) + (p % 36);
+  }
+  return first14 + chars[(36 - (sum % 36)) % 36];
+}
+// On the demo, the recording's sample GSTIN (its GST record fills the address); on a book, one new to it each run.
+const GSTIN = DEMO ? '29AAKCS4821M1ZS' : withCheck(`29AAKCS${tag.slice(-4)}M1Z`);
+const BAD_GSTIN = GSTIN.slice(0, 14) + (GSTIN[14] === '1' ? '2' : '1');
+
+const rupees = (paise) => `₹${(paise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const firstWordUnique = recording.items.filter((i) => i.kind === 'goods' && i.stock).find((i) => {
+  const w = i.name.split(/\s+/)[0].toLowerCase();
+  return w.length > 4 && recording.items.filter((j) => j.name.toLowerCase().includes(w)).length === 1;
+});
+
+try {
+  // ── 1. Sales Orders → Proforma with AI, as the admin. ─────────────────────
+  const admin = await session('arun');
+  const { page } = admin;
+  await admin.go('/sales/sales-orders');
+  ok('Sales Orders has the "Proforma with AI" button', await page.locator('[data-slot="doc-proforma-ai"]').count() === 1);
+  await page.locator('[data-slot="doc-proforma-ai"]').click();
+  const b = driver(page, '[data-slot="ai-panel"]');
+  await b.expect('it opens on question 1', 'company');
+  ok('question 1 of 9', /Question 1 of 9/.test(await b.progress()), await b.progress());
+  if (DEMO) ok('the demo says nothing is saved', /demo: nothing is saved/.test(await b.progress()));
+  const recent = await b.options('cust:');
+  ok('recent customers are offered as buttons', recent.length >= 3, recent.map((r) => r.text.split('\n')[0]).join(', '));
+
+  await b.say('apex motors');
+  await b.expect('a customer typed in lower case is found', 'kind');
+  ok('their card shows the GSTIN on file', /29AABCA1111A1ZN/.test(await b.bot.locator('[data-slot="proforma-customer"]').last().innerText()));
+  await b.bot.getByRole('button', { name: 'Back one answer' }).click();
+  await b.expect('Back one answer goes back to question 1', 'company');
+  await b.pick(recent.find((r) => /Apex/.test(r.text))?.id ?? recent[0].id);
+  await b.expect('picked from the buttons instead', 'kind');
+
+  await b.pick('kind:goods');
+  await b.expect('goods → which product', 'product');
+  const popular = await b.options('item:');
+  ok('the products sold most are buttons, with rate and GST', popular.length >= 4 && popular.every((p) => /₹.*GST \d+%/.test(p.text)), popular.map((p) => p.text.split('\n')[0]).join(', '));
+  // Names, not ids: a book seeded afresh numbers its items differently from the recording.
+  const byName = (label) => recording.items.find((i) => i.name === label.split('\n')[0]);
+  const stocked = popular.find((p) => byName(p.text)?.stock) ?? popular[0];
+  const stockedItem = { name: stocked.text.split('\n')[0] };
+  await b.pick(stocked.id);
+  await b.expect('the product → its quantity', 'qty');
+  const stockCard = await b.bot.locator('[data-slot="proforma-stock"]').last().innerText();
+  const onHand = Number(stockCard.match(/(-?[\d,.]+)\s+\w+\s+in stock/i)?.[1]?.replace(/,/g, '') ?? NaN);
+  ok('question 6: the stock on hand is shown', Number.isFinite(onHand), stockCard.replace(/\s+/g, ' '));
+  if (DEMO) ok('as recorded', onHand === byName(stocked.text)?.stock?.onHand, `${onHand}`);
+  const many = (Number.isFinite(onHand) ? Math.max(0, onHand) : 5) + 7;
+  await b.say(String(many));
+  await b.expect('quantity → discount', 'discount');
+  ok('more than the stock is warned about, not refused', (await b.latest()).some((m) => m.tone === 'warn' && /in stock against/.test(m.text)));
+  await b.pick('disc:5');
+  await b.expect('discount → add another?', 'more');
+  ok('the line is summed up as it is added', (await b.latest()).some((m) => m.tone === 'ok' && /^Added /.test(m.text) && /less 5%/.test(m.text)));
+
+  await b.pick('more:yes');
+  await b.pick('kind:service');
+  const service = `Wheel alignment check ${tag}`;
+  let s = await b.say(`${service} 2 nos`);
+  if (s === 'product-pick') {
+    // A run before this one added a service of a close name: it is offered, with "add as new".
+    ok('a name close to one on file is offered, with "add as new"', (await b.options('newitem')).length === 1);
+    s = await b.pick('newitem');
+  }
+  ok('a new service is taken as new, and asks its SAC code', s === 'new-hsn', s);
+  s = await b.say('998714');
+  if (s === 'new-gst') s = await b.pick('rate:18');
+  ok('the SAC code → the rate (unit OTH for a service)', s === 'new-rate', s);
+  s = await b.say('750');
+  ok('the quantity given with the name is kept: straight to the discount', s === 'discount', s);
+  await b.pick('disc:none');
+  await b.pick('more:no');
+  await b.expect('no more → the review', 'review');
+  const preview = b.bot.locator('[data-slot="proforma-preview"]').last();
+  const previewText = await preview.innerText();
+  ok('the preview has both lines, the new one marked', previewText.includes(stockedItem?.name ?? '') && previewText.includes(service) && /new/i.test(previewText), previewText.slice(0, 300).replace(/\s+/g, ' '));
+  ok('Apex is in Karnataka: IGST', /IGST/.test(previewText));
+  const total = await b.bot.locator('[data-slot="proforma-total"]').last().innerText();
+
+  // Closed half-way, the conversation is still there when the panel opens again.
+  await b.bot.getByRole('button', { name: 'Close' }).click();
+  ok('Close hides the panel', !(await page.locator('[data-slot="ai-panel"]').first().isVisible()));
+  await page.locator('[data-slot="ai-launcher"]').click();
+  await b.expect('opened again: still at the review', 'review');
+  ok('with the same total', (await b.bot.locator('[data-slot="proforma-total"]').last().innerText()) === total, total);
+  await b.bot.getByRole('button', { name: 'Close' }).click();
+  await page.locator('[data-slot="doc-proforma-ai"]').click();
+  await b.expect('"Proforma with AI" pressed again shows the proforma under way, not a new one', 'review');
+
+  await b.pick('review:ok');
+  await b.expect('Looks right → question 9, send', 'send');
+  ok('the send buttons show the email and number on file', /\+91/.test((await b.options('send:whatsapp'))[0]?.text ?? ''));
+  await b.pick('send:both');
+  await b.expect('email and number on file: made at once', 'done');
+  const doneCard = await b.bot.locator('[data-slot="proforma-done"]').last().innerText();
+  const pi = doneCard.match(/PI\/[\w-]+\/\d+/)?.[0];
+  ok('the done card names the proforma number and the total', !!pi && doneCard.includes(total.replace(/\s/g, '')) || doneCard.includes(total), doneCard.replace(/\s+/g, ' '));
+  const links = await b.bot.locator('[data-slot="proforma-links"] a').evaluateAll((els) => els.map((e) => ({ text: e.innerText.trim(), href: e.getAttribute('href') })));
+  const wa = links.find((l) => /WhatsApp/.test(l.text));
+  if (DEMO) {
+    ok('the demo makes nothing and says so', (await b.latest()).some((m) => /Nothing is sent from the online demo/.test(m.text)) && !links.length);
+  } else {
+    ok('Send on WhatsApp: wa.me, the number on file, the message with a link', !!wa && /^https:\/\/wa\.me\/91\d{10}\?text=/.test(wa.href) && /\/share\//.test(decodeURIComponent(wa.href)), wa?.href.slice(0, 120));
+    const mailLink = links.find((l) => /mail app/.test(l.text));
+    ok('no email server here: "Email it from my mail app" with the message filled in', !!mailLink && /^mailto:/.test(mailLink.href) && (await b.latest()).some((m) => m.tone === 'warn' && /Email is not set up/.test(m.text)), mailLink?.href.slice(0, 80));
+    const open = links.find((l) => l.text === 'Open the proforma');
+    ok('Open the proforma links to its print', /^\/print\/sales-order\/\d+\?as=proforma$/.test(open?.href ?? ''), open?.href);
+    ok('progress says made', /Proforma made/.test(await b.progress()));
+    // The Sales Orders list behind the panel shows the new order without a reload.
+    const soNumber = doneCard.match(/SO\/[\w-]+\/\d+/)?.[0];
+    await page.waitForTimeout(1500);
+    ok('the list behind shows the new sales order', !!soNumber && (await page.locator('table').first().innerText()).includes(soNumber), soNumber);
+
+    // The proforma, printed.
+    await admin.go(open.href);
+    const printed = await page.locator('body').innerText();
+    ok('it prints as a Proforma Invoice with its number', /Proforma Invoice/i.test(printed) && printed.includes(pi), pi);
+    ok('with both lines', printed.includes(stockedItem.name) && printed.includes(service));
+    // The order, at its stage.
+    const soId = open.href.match(/sales-order\/(\d+)/)[1];
+    await admin.go(`/sales/sales-orders/${soId}`);
+    await page.getByText('Details', { exact: true }).first().click();
+    await page.waitForTimeout(500);
+    ok('the sales order is at Proforma sent', /Stage\s*Proforma sent/i.test(await page.locator('main').innerText()));
+    // The link in the WhatsApp message opens the proforma for someone not signed in.
+    const share = decodeURIComponent(wa.href).match(/https?:\/\/\S+\/share\/[\w-]+/)?.[0];
+    const stranger = await browser.newContext();
+    const sp = await stranger.newPage();
+    await sp.goto(share.replace(/^https?:\/\/[^/]+/, BASE), { waitUntil: 'domcontentloaded', timeout: 120000 });
+    await sp.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
+    const shared = await sp.locator('body').innerText();
+    ok('the WhatsApp link opens the proforma, signed out', /Proforma Invoice/i.test(shared) && shared.includes(pi), share);
+    await stranger.close();
+    const masters = (await admin.api('GET', '/api/masters')).body;
+    ok('the new service is in Items, SAC 998714, ₹750', masters.items.some((i) => i.name === service && i.hsnSac === '998714'), JSON.stringify(masters.items.find((i) => i.name === service) ?? null).slice(0, 160));
+  }
+
+  // ── 2. A new company by GSTIN, typed answers. ──────────────────────────────
+  const company = `Kaveri Test ${tag}`;
+  await admin.go('/ai');
+  let b2;
+  if (await page.locator('[data-slot="ai-input"]').count()) {
+    await page.locator('[data-slot="ai-input"]').fill(`make a proforma for ${company}`);
+    await page.locator('[data-slot="ai-input"]').press('Enter');
+    b2 = driver(page, 'main');
+    let first = await b2.step();
+    // Runs before this one added a "Kaveri Test …": offered, with "add as new".
+    if (first === 'company-pick') first = await b2.pick('newco');
+    ok('a proforma asked for on the AI page opens the assistant with question 1 answered', first === 'gstin', first);
+  } else {
+    await page.locator('[data-slot="ai-proforma"]').click();
+    b2 = driver(page, 'main');
+    let first = await b2.say(company);
+    if (first === 'company-pick') first = await b2.pick('newco');
+    ok('a new company → its GSTIN', first === 'gstin', first);
+  }
+  s = await b2.say(BAD_GSTIN);
+  ok('a GSTIN with a wrong check character is refused, asked again', s === 'gstin' && (await b2.latest()).some((m) => m.tone === 'warn' && /does not match/.test(m.text)));
+  // On the demo this is a sample with a GST record; here, without a lookup key, the number alone.
+  s = await b2.say(GSTIN.toLowerCase());
+  if (s === 'address') {
+    ok('the address comes from the GST record', /Peenya|Bengaluru/i.test(await b2.bot.locator('[data-slot="proforma-customer"]').last().innerText()));
+    s = await b2.pick('addr:ok');
+  } else {
+    ok('no GST record here: the state from the number, the address asked', s === 'address-text' && (await b2.latest()).some((m) => /Karnataka/.test(m.text)), s);
+    s = await b2.say('Plot 9, Peenya Industrial Area, Bengaluru 560058');
+  }
+  ok('→ goods or service', s === 'kind', s);
+  const word = firstWordUnique.name.split(/\s+/)[0].toLowerCase();
+  s = await b2.say(`${word} 3 nos 10%`);
+  ok(`a product named with its quantity and discount ("${word} 3 nos 10%") is added at once`, s === 'more', s);
+  s = await b2.say('no');
+  ok('"no" → the review', s === 'review', s);
+  const gross = firstWordUnique.ratePaise * 3;
+  const taxable = gross - Math.round(gross * 0.1);
+  const tax = Math.round((taxable * firstWordUnique.gstRatePct) / 100);
+  const want = Math.round((taxable + tax) / 100) * 100;
+  const total2 = await b2.bot.locator('[data-slot="proforma-total"]').last().innerText();
+  ok('the total is the GST arithmetic: 3 × rate less 10% plus IGST, rounded', total2.replace(/\s/g, '') === rupees(want), `${total2} vs ${rupees(want)}`);
+  s = await b2.say('yes');
+  ok('"yes" → send', s === 'send', s);
+  s = await b2.say('whatsapp');
+  ok('"whatsapp" with no number on file → asks the number', s === 'phone', s);
+  s = await b2.say('98400 12345');
+  ok('the number → made', s === 'done', s);
+  if (!DEMO) {
+    const links2 = await b2.bot.locator('[data-slot="proforma-links"] a').evaluateAll((els) => els.map((e) => e.getAttribute('href')));
+    ok('WhatsApp to the typed number', links2.some((h) => /^https:\/\/wa\.me\/919840012345\?/.test(h)));
+    const masters = (await admin.api('GET', '/api/masters')).body;
+    const c = masters.contacts.find((x) => x.name === company || x.displayName === company);
+    ok('the new customer is on file with the GSTIN', !!c && c.gstin === GSTIN, JSON.stringify(c ?? null).slice(0, 200));
+  }
+  await admin.ctx.close();
+
+  // ── 3. Roles. ──────────────────────────────────────────────────────────────
+  if (!DEMO) {
+    const sales = await session('vikram');
+    await sales.go('/sales/sales-orders');
+    ok('a sales user has the button', await sales.page.locator('[data-slot="doc-proforma-ai"]').count() === 1);
+    await sales.page.locator('[data-slot="doc-proforma-ai"]').click();
+    const b3 = driver(sales.page, '[data-slot="ai-panel"]');
+    await b3.say('apex motors');
+    await b3.say(`${word} 1 nos`);
+    await b3.pick('disc:none');
+    await b3.pick('more:no');
+    await b3.pick('review:ok');
+    s = await b3.pick('send:none');
+    ok('a sales user makes one, not sent', s === 'done', s);
+    await b3.bot.getByRole('button', { name: 'Close' }).click();
+    await sales.page.locator('[data-slot="doc-proforma-ai"]').click();
+    await b3.expect('once made and closed, the button starts a new proforma', 'company');
+    await sales.ctx.close();
+
+    const viewer = await session('deepa');
+    await viewer.go('/sales/sales-orders');
+    ok('a viewer has no button', await viewer.page.locator('[data-slot="doc-proforma-ai"]').count() === 0);
+    const refused = await viewer.api('POST', '/api/ai/proforma', {});
+    ok('and the API refuses a viewer', refused.status === 403, String(refused.status));
+    await viewer.ctx.close();
+  }
+} catch (err) {
+  ok('the run finished', false, String(err?.stack ?? err).slice(0, 600));
+}
+
+ok('no page errors, no server errors', errors.length === 0, errors.slice(0, 6).join(' | '));
+await browser.close();
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

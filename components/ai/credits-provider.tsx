@@ -6,7 +6,8 @@
 // The top bar, the corner assistant and the assistant's page all show the
 // same number from here, so an answered question or a purchase moves every
 // one of them at once. It also owns the two things any screen may want to
-// open: the top-up dialog, and the corner assistant.
+// open: the top-up dialog, and the corner assistant — asking about the books,
+// or the proforma assistant (components/ai/proforma-bot.tsx).
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
@@ -24,6 +25,14 @@ export interface CreditsContextValue {
   topUp: () => void;
   assistantOpen: boolean;
   setAssistantOpen: (open: boolean) => void;
+  /** The proforma assistant in the corner panel, with what was typed to start it; null for asking about the books. */
+  proforma: { seed: string | null; nonce: number; done?: boolean } | null;
+  /** Open the corner panel on the proforma assistant: the one under way, or a new one when a request is given. */
+  openProforma: (seed?: string | null) => void;
+  /** Back to asking about the books. */
+  closeProforma: () => void;
+  /** The proforma under way is made: the next open starts a new one. */
+  finishProforma: () => void;
 }
 
 const noop = () => {};
@@ -35,6 +44,10 @@ const CreditsContext = createContext<CreditsContextValue>({
   topUp: noop,
   assistantOpen: false,
   setAssistantOpen: noop,
+  proforma: null,
+  openProforma: noop,
+  closeProforma: noop,
+  finishProforma: noop,
 });
 
 export function CreditsProvider({ children }: { children: React.ReactNode }) {
@@ -42,6 +55,7 @@ export function CreditsProvider({ children }: { children: React.ReactNode }) {
   const [wallet, setWallet] = useState<AiWallet | null>(null);
   const [topUpOpen, setTopUpOpen] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
+  const [proforma, setProforma] = useState<{ seed: string | null; nonce: number; done?: boolean } | null>(null);
 
   const refresh = useCallback(async () => {
     if (!canUseAi) {
@@ -72,10 +86,17 @@ export function CreditsProvider({ children }: { children: React.ReactNode }) {
 
   const setAvailable = useCallback((mc: number) => setWallet((w) => (w ? { ...w, availableMc: mc } : w)), []);
   const topUp = useCallback(() => setTopUpOpen(true), []);
+  const openProforma = useCallback((seed?: string | null) => {
+    // Opened again with nothing new to say: the proforma under way is shown, not thrown away.
+    setProforma((p) => (p && !p.done && !seed ? p : { seed: seed ?? null, nonce: (p?.nonce ?? 0) + 1 }));
+    setAssistantOpen(true);
+  }, []);
+  const closeProforma = useCallback(() => setProforma(null), []);
+  const finishProforma = useCallback(() => setProforma((p) => (p && !p.done ? { ...p, done: true } : p)), []);
 
   const value = useMemo<CreditsContextValue>(
-    () => ({ wallet, refresh, setAvailable, topUp, assistantOpen, setAssistantOpen }),
-    [wallet, refresh, setAvailable, topUp, assistantOpen],
+    () => ({ wallet, refresh, setAvailable, topUp, assistantOpen, setAssistantOpen, proforma, openProforma, closeProforma, finishProforma }),
+    [wallet, refresh, setAvailable, topUp, assistantOpen, proforma, openProforma, closeProforma, finishProforma],
   );
 
   return (

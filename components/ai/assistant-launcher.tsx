@@ -13,19 +13,29 @@
 // the panel or moving to another page does not lose it, and an answer being
 // written keeps arriving — the button shows a dot when it lands. The full page
 // takes over a conversation, with the history beside it.
+//
+// The same panel holds the proforma assistant (components/ai/proforma-bot.tsx),
+// which makes a proforma invoice by asking the client's nine questions. It
+// needs no AI credits, so it is there for anyone who may raise a sales order,
+// even where asking about the books is switched off; a question that asks for
+// a proforma ("make a proforma for Ravi Motors") opens it instead of being
+// charged as a question.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import {
-  ArrowUp, Loader2, Maximize2, MessageCircle, MessageSquarePlus, Sparkles, Square, TriangleAlert, Wallet, X,
+  ArrowUp, FileText, Loader2, Maximize2, MessageCircle, MessageSquarePlus, Sparkles, Square, TriangleAlert, Wallet, X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { ai, type AiSuggestion } from '@/lib/api/ai';
 import { MC_PER_CREDIT, TRIAL_CREDITS, formatCredits } from '@/lib/billing/catalog';
 import { cn } from '@/lib/utils';
+import { usePermission } from '@/lib/store/hooks';
+import { asksForProforma } from '@/lib/ai/proforma-parse';
+import { ProformaBot } from './proforma-bot';
 import { AssistantMessage, StreamingMessage, UserMessage } from './messages';
 import { useCredits } from './credits-provider';
 import { MAX_QUESTION_CHARS, useAiChat } from './use-ai-chat';
@@ -36,7 +46,11 @@ const SEEN_KEY = 'rekonza-ai-launcher-seen';
 const isPhone = () => window.matchMedia('(max-width: 639.98px)').matches;
 
 export function AssistantLauncher() {
-  const { wallet, setAvailable, topUp, assistantOpen: open, setAssistantOpen: setOpen } = useCredits();
+  const { wallet, setAvailable, topUp, assistantOpen: open, setAssistantOpen: setOpen, proforma, openProforma, closeProforma, finishProforma } = useCredits();
+  const canProforma = usePermission('sales', 'create');
+  /** Asking about the books is on, or an administrator may turn it on. */
+  const askOn = !!wallet && wallet.mode !== 'unconfigured' && (wallet.enabled || wallet.canManage);
+  const showBot = !!proforma || !askOn;
   const pathname = usePathname();
   const router = useRouter();
   const onAiPage = pathname === '/ai' || !!pathname?.startsWith('/ai/');
@@ -83,6 +97,11 @@ export function AssistantLauncher() {
     if (!isPhone()) textRef.current?.focus();
   }, [open]);
 
+  // Where asking about the books is off, the panel is the proforma assistant.
+  useEffect(() => {
+    if (open && !askOn && canProforma && !proforma) openProforma();
+  }, [open, askOn, canProforma, proforma, openProforma]);
+
   // The assistant's own page has the whole conversation on it already.
   useEffect(() => {
     if (onAiPage) setOpen(false);
@@ -121,12 +140,14 @@ export function AssistantLauncher() {
     if (nearBottom || !streaming) el.scrollTo({ top: el.scrollHeight, behavior: streaming ? 'auto' : 'smooth' });
   }, [messages, streaming, open]);
 
-  if (!wallet || wallet.mode === 'unconfigured' || onAiPage) return null;
-  // Someone who can neither ask nor turn it on has nothing to open.
-  if (!wallet.enabled && !wallet.canManage) return null;
+  if (onAiPage) return null;
+  // Someone who can neither ask, nor turn it on, nor raise a proforma has nothing to open.
+  if (!askOn && !canProforma) return null;
 
   const close = () => {
     setOpen(false);
+    // A proforma made and closed is finished with: the panel opens afresh next time.
+    if (proforma?.done) closeProforma();
     // The button is hidden under the panel on a phone; focus it once it is back.
     requestAnimationFrame(() => launcherRef.current?.focus());
   };
@@ -134,6 +155,12 @@ export function AssistantLauncher() {
   const send = (raw: string) => {
     const question = raw.trim();
     if (!question || streaming) return;
+    // A proforma to make, not a question about the books: the proforma assistant, free.
+    if (canProforma && asksForProforma(question)) {
+      setInput('');
+      openProforma(question);
+      return;
+    }
     if (question.length > MAX_QUESTION_CHARS) {
       toast.error(`Questions can be up to ${MAX_QUESTION_CHARS.toLocaleString('en-IN')} characters.`);
       return;
@@ -167,11 +194,16 @@ export function AssistantLauncher() {
 
   return (
     <>
-      {open && (
+      {/* A proforma half-made stays put while the panel is closed, so closing it loses nothing. */}
+      {(open || (showBot && !!proforma)) && (
         <div
           role="dialog"
-          aria-label="AI assistant"
-          className="fixed inset-0 z-40 flex flex-col bg-card no-print sm:inset-auto sm:bottom-[5.25rem] sm:right-5 sm:h-[min(40rem,calc(100dvh-7.5rem))] sm:w-[25rem] sm:rounded-lg sm:border sm:shadow-2xl"
+          aria-label={showBot ? 'Proforma assistant' : 'AI assistant'}
+          hidden={!open}
+          className={cn(
+            'fixed inset-0 z-40 flex flex-col bg-card no-print sm:inset-auto sm:bottom-[5.25rem] sm:right-5 sm:h-[min(40rem,calc(100dvh-7.5rem))] sm:w-[25rem] sm:rounded-lg sm:border sm:shadow-2xl',
+            !open && 'hidden',
+          )}
           data-slot="ai-panel"
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
@@ -180,6 +212,10 @@ export function AssistantLauncher() {
             }
           }}
         >
+          {showBot || !wallet ? (
+            <ProformaBot key={proforma?.nonce ?? 0} seed={proforma?.seed ?? null} onClose={close} onAsk={askOn ? closeProforma : undefined} onFinished={finishProforma} />
+          ) : (
+          <>
           <header className="flex items-center gap-2 border-b px-3 py-2.5 sm:px-4">
             <span className="grid size-8 shrink-0 place-items-center rounded-full bg-primary/10 text-primary" aria-hidden>
               <Sparkles className="size-4" />
@@ -247,6 +283,22 @@ export function AssistantLauncher() {
                     report behind it.
                   </p>
                 </div>
+                {canProforma && (
+                  <button
+                    type="button"
+                    onClick={() => openProforma()}
+                    className="flex w-full items-start gap-3 rounded-md border border-primary/30 bg-primary/5 px-3 py-2.5 text-left transition-colors hover:border-primary/60 hover:bg-primary/10"
+                    data-slot="ai-panel-proforma"
+                  >
+                    <FileText className="mt-0.5 size-4 shrink-0 text-primary" />
+                    <span>
+                      <span className="block text-[13px] font-semibold">Make a proforma invoice</span>
+                      <span className="block text-xs leading-snug text-muted-foreground">
+                        Nine quick questions: company, GSTIN, product, quantity, discount, then email or WhatsApp. No credits.
+                      </span>
+                    </span>
+                  </button>
+                )}
                 {suggestions === null ? (
                   <p className="flex items-center gap-2 text-xs text-muted-foreground">
                     <Loader2 className="size-3.5 animate-spin" /> Finding questions for your book…
@@ -359,6 +411,8 @@ export function AssistantLauncher() {
                 </form>
               )}
             </footer>
+          )}
+          </>
           )}
         </div>
       )}

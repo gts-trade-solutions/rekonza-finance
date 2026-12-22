@@ -70,9 +70,12 @@ test('a key signs in as its role in its maker\'s name until revoked, expired or 
       d = await trx.selectFrom('webhook_deliveries').select(['status', 'attempts', 'response_code', 'next_attempt_at']).where('id', '=', queued[0].id).executeTakeFirstOrThrow();
       assert.deepEqual([d.status, d.attempts], ['delivered', 2]);
 
-      const body = seen[0].body;
+      // Its own hook's delivery: a seeded book may have one of its own waiting too.
+      const mine = seen.find((x) => x.secret === hook.secret);
+      assert.ok(mine, 'delivered with its own secret');
+      const body = mine.body;
       assert.deepEqual(JSON.parse(body).data, { type: 'invoice', id: '42', label: 'INV/26-27/0042', detail: null, actor: 'Owner' });
-      const sig = sign(seen[0].secret, 1700000000, body);
+      const sig = sign(mine.secret, 1700000000, body);
       assert.equal(sig, `t=1700000000,v1=${createHmac('sha256', hook.secret!).update(`1700000000.${body}`).digest('hex')}`);
       throw rollback;
     });

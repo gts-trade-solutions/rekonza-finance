@@ -1,0 +1,398 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// Reading what someone types to the proforma assistant.
+//
+// The assistant asks one question at a time, and every question has buttons,
+// but people type: "ravi motor" for Ravi Motors Pvt Ltd, "10 nos", "5%",
+// "₹500 off", "no discount", "yes", a GSTIN pasted with the company name in
+// front of it. These readers turn that into the answer, without an AI model,
+// so the assistant answers at once, costs no credits and works the same on
+// the online demo. Nothing here touches the books.
+//
+// No server imports: the tests, the server and the browser all use it.
+// ─────────────────────────────────────────────────────────────────────────────
+
+import { GST_STATES, isValidGstin } from '../tax/gst';
+
+// ── Names ────────────────────────────────────────────────────────────────────
+
+/** Words that say what kind of company it is, not which one. */
+const NOISE = new Set([
+  'pvt', 'private', 'ltd', 'limited', 'llp', 'co', 'company', 'inc', 'corp', 'corporation', 'the', 'ms', 'm', 's', 'and',
+  'opc', 'pl', 'plc', 'enterprise', 'enterprises',
+]);
+
+/** A name as letters, digits and single spaces, without "Pvt Ltd", "M/s" and the like. */
+export function normName(s: string): string {
+  const words = s
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/m\/s\.?/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean);
+  const kept = words.filter((w) => !NOISE.has(w));
+  // "The Company" is still a name: keep the words when nothing else is left.
+  return (kept.length ? kept : words).join(' ');
+}
+
+/** Edit distance, with a swap of two neighbouring letters counted as one edit. */
+function distance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const d: number[][] = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  }
+  return d[a.length][b.length];
+}
+
+/** 1 for the same text, falling towards 0 as more letters differ. */
+export function similarity(a: string, b: string): number {
+  const longest = Math.max(a.length, b.length);
+  return longest ? 1 - distance(a, b) / longest : 1;
+}
+
+/**
+ * How well a typed name fits a name on file, from 0 to 1. The same name is 1;
+ * the start of it ("ravi" for Ravi Motors) or every word typed found in it is
+ * close to 1; a typo or two ("ravi motrs") still scores well.
+ */
+export function scoreName(typed: string, onFile: string): number {
+  const q = normName(typed);
+  const c = normName(onFile);
+  if (!q || !c) return 0;
+  if (q === c) return 1;
+  const qs = q.replace(/ /g, '');
+  const cs = c.replace(/ /g, '');
+  if (qs === cs) return 0.99;
+  let best = 0;
+  if (c.startsWith(q) || cs.startsWith(qs)) best = Math.max(best, 0.9 + 0.08 * (qs.length / cs.length));
+  const qt = q.split(' ');
+  const ct = c.split(' ');
+  const hit = (t: string) => ct.some((w) => w === t || (t.length >= 2 && w.startsWith(t)) || (t.length >= 4 && similarity(t, w) >= 0.75));
+  const share = qt.filter(hit).length / qt.length;
+  // Every word typed is in the name: strong, more so the more of the name it covers.
+  if (share === 1) best = Math.max(best, 0.8 + 0.15 * Math.min(1, qt.length / ct.length));
+  else best = Math.max(best, share * 0.7);
+  best = Math.max(best, similarity(qs, cs) * 0.95);
+  if (qs.length >= 3 && cs.includes(qs)) best = Math.max(best, 0.82);
+  return Math.min(1, best);
+}
+
+export interface Ranked<T> {
+  row: T;
+  score: number;
+}
+
+/** The rows whose name fits what was typed, best first; none under the floor. */
+export function rankByName<T>(typed: string, rows: T[], nameOf: (r: T) => string | (string | null)[], opts: { limit?: number; floor?: number } = {}): Ranked<T>[] {
+  const floor = opts.floor ?? 0.55;
+  const out: Ranked<T>[] = [];
+  for (const row of rows) {
+    const names = ([] as (string | null)[]).concat(nameOf(row)).filter((n): n is string => !!n);
+    const score = Math.max(0, ...names.map((n) => scoreName(typed, n)));
+    if (score >= floor) out.push({ row, score });
+  }
+  out.sort((a, b) => b.score - a.score);
+  return out.slice(0, opts.limit ?? 6);
+}
+
+/** One row clearly fits: a strong score and nothing close behind it. */
+export function clearWinner<T>(ranked: Ranked<T>[], strong = 0.88): T | null {
+  const [first, second] = ranked;
+  if (!first || first.score < strong) return null;
+  if (second && second.score > first.score - 0.08) return null;
+  return first.row;
+}
+
+// ── Numbers, money and discounts ─────────────────────────────────────────────
+
+const WORD_NUMBERS: Record<string, number> = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  eleven: 11, twelve: 12, fifteen: 15, twenty: 20, thirty: 30, forty: 40, fifty: 50, hundred: 100, dozen: 12,
+};
+
+/** A plain number from "1,250", "2.5", "₹ 450", "ten". Null when there is none. */
+export function readNumber(text: string): number | null {
+  const t = text.toLowerCase().replace(/[₹,]/g, '').replace(/\b(rs|inr)\.?/g, ' ').trim();
+  const m = t.match(/-?\d+(?:\.\d+)?/);
+  if (m) {
+    let n = Number(m[0]);
+    // "1.5 lakh", "2 k" as people say amounts.
+    const after = t.slice((m.index ?? 0) + m[0].length).trim();
+    if (/^(lakh|lakhs|lac|l)\b/.test(after)) n *= 100_000;
+    else if (/^(crore|crores|cr)\b/.test(after)) n *= 10_000_000;
+    else if (/^(k|thousand)\b/.test(after)) n *= 1000;
+    return Number.isFinite(n) ? n : null;
+  }
+  for (const [w, n] of Object.entries(WORD_NUMBERS)) if (new RegExp(`\\b${w}\\b`).test(t)) return n;
+  return null;
+}
+
+/** Rupees as paise, from "450", "₹1,250.50", "1.2 lakh". Null when there is no amount. */
+export function readRupeesPaise(text: string): number | null {
+  const n = readNumber(text);
+  if (n === null || n < 0) return null;
+  return Math.round(n * 100);
+}
+
+export type Discount =
+  | { kind: 'none' }
+  | { kind: 'pct'; pct: number }
+  | { kind: 'amount'; paise: number };
+
+const NO_WORDS = /^(no|nope|nil|none|zero|0|no discount|without discount|nothing|na|n\/a|skip|not needed|no need)\.?$/i;
+
+/**
+ * A discount from "10%", "10 percent", "₹500", "rs 500 off", "500 rupees",
+ * "no discount". A bare number up to 100 is a percentage ("5"); above it, an
+ * amount ("500"). Null when it says neither.
+ */
+export function readDiscount(text: string): Discount | null {
+  const t = text.trim().toLowerCase();
+  if (!t) return null;
+  if (NO_WORDS.test(t) || /\bno discount\b/.test(t)) return { kind: 'none' };
+  const pct = t.match(/(\d+(?:\.\d+)?)\s*(%|percent|per cent|pc\b)/);
+  if (pct) {
+    const v = Number(pct[1]);
+    return v <= 0 ? { kind: 'none' } : v <= 100 ? { kind: 'pct', pct: v } : null;
+  }
+  const money = /₹|\brs\.?\b|\binr\b|rupee|\bflat\b/.test(t);
+  const n = readNumber(t);
+  if (n === null) return null;
+  if (n <= 0) return { kind: 'none' };
+  if (money || n > 100) return { kind: 'amount', paise: Math.round(n * 100) };
+  return { kind: 'pct', pct: n };
+}
+
+/**
+ * A discount as the percentage a line stores (four places, as the column
+ * holds), for a line worth `grossPaise` before it. An amount larger than the
+ * line is refused: null.
+ */
+export function discountPct(d: Discount, grossPaise: number): number | null {
+  if (d.kind === 'none') return 0;
+  if (d.kind === 'pct') return Math.round(d.pct * 10_000) / 10_000;
+  if (grossPaise <= 0 || d.paise > grossPaise) return null;
+  return Math.round((d.paise / grossPaise) * 100 * 10_000) / 10_000;
+}
+
+/** A quantity: "10", "10 nos", "x 10", "qty 12", "2.5 kg", "a dozen", "2 dozen", "1 lakh". Null when there is none or it is not above zero. */
+export function readQuantity(text: string): number | null {
+  const t = text.toLowerCase();
+  if (/\bdozen\b/.test(t) && !/\d/.test(t)) return 12;
+  const n = readNumber(t);
+  if (n === null || n <= 0) return null;
+  // "2 dozen" is 24: the number counts dozens.
+  return /\d\s*(dozen|doz)\b/.test(t) ? n * 12 : n;
+}
+
+/**
+ * A bare number at the discount question between 50 and 100 ("75"): as likely
+ * ₹75 as 75%, so it is asked rather than guessed. Null for anything else.
+ */
+export function ambiguousDiscount(text: string): number | null {
+  const t = text.trim();
+  if (!/^\d+(\.\d+)?$/.test(t)) return null;
+  const n = Number(t);
+  return n > 50 && n <= 100 ? n : null;
+}
+
+const UNIT_WORDS = 'nos|no|pcs|pc|pieces|piece|units|unit|qty|kg|kgs|kilo|kilos|g|gm|gms|grams|ltr|ltrs|litre|litres|l|mtr|mtrs|metre|metres|m|box|boxes|set|sets|pairs|pair|pack|packs|bags|bag|rolls|roll|hours|hrs|hour|days|day|months|month|sqft|sq ft|tonnes|tons|ton|mt|dozen|doz';
+
+const NUM = '\\d[\\d,]*(?:\\.\\d+)?';
+const MONEY = '(?:₹|rs\\.?|inr)';
+/** What a product line may end with, each read off its end in turn. */
+const TAIL: { slot: 'discount' | 'qty' | 'rate'; re: RegExp; read: (m: RegExpMatchArray) => unknown }[] = [
+  // "no discount"
+  { slot: 'discount', re: /(?:^|\s)(?:with\s+)?no\s+discount$/i, read: () => ({ kind: 'none' }) },
+  // "₹200 off", "10% off", "5 percent discount", "rs 50 less"
+  { slot: 'discount', re: new RegExp(`(?:^|\\s)(?:with\\s+)?(${MONEY}\\s*${NUM}|${NUM}\\s*(?:%|percent|per cent|rs|rupees))\\s*(?:off|discount|disc\\.?|less)$`, 'i'), read: (m) => readDiscount(m[1]) },
+  // "less 10%", "discount ₹500", "disc 5"
+  { slot: 'discount', re: new RegExp(`(?:^|\\s)(?:less|discount|disc\\.?)\\s*[:=]?\\s*(${MONEY}?\\s*${NUM}\\s*(?:%|percent)?)$`, 'i'), read: (m) => readDiscount(m[1]) },
+  // "5%" at the end: a discount (a % inside the name, "100% cotton", stays in it)
+  { slot: 'discount', re: /(?:^|\s)(\d+(?:\.\d+)?)\s*(?:%|percent|per cent)$/i, read: (m) => readDiscount(`${m[1]}%`) },
+  // "@ ₹450", "at 450 each", "rate 450", "₹450 per piece", "₹450"
+  { slot: 'rate', re: new RegExp(`(?:^|\\s)(?:(?:@|at|rate|price)\\s*[:=]?\\s*${MONEY}?|${MONEY})\\s*(${NUM})\\s*(?:\\/-)?(?:\\s*(?:each|per\\s+\\w+|\\/\\s*\\w+))?$`, 'i'), read: (m) => readRupeesPaise(m[1]) },
+  // "qty 4", "quantity: 4"
+  { slot: 'qty', re: /(?:^|\s)(?:qty|quantity)\s*[:=]?\s*(\d+(?:\.\d+)?)$/i, read: (m) => Number(m[1]) },
+  // "x 3", "× 3"
+  { slot: 'qty', re: /(?:^|\s)[x×*]\s*(\d+(?:\.\d+)?)$/i, read: (m) => Number(m[1]) },
+  // "10 nos", "2 hours", "2 dozen"
+  { slot: 'qty', re: new RegExp(`(?:^|\\s)(\\d+(?:\\.\\d+)?)\\s*(${UNIT_WORDS})\\.?$`, 'i'), read: (m) => Number(m[1]) * (/^(dozen|doz)$/i.test(m[2]) ? 12 : 1) },
+];
+
+/**
+ * A product line said in one go — "brake pad set 10 nos 5%", "10 x fitting
+ * labour", "oil filter qty 4 ₹50 off", "brake pad 10 nos @ ₹450" — taken
+ * apart into what it is, how many, the discount and a rate. They are read off
+ * the end of the line (or a quantity off its start), so numbers inside a
+ * name stay in it: "M8 bolt", "5W30 oil", "Cement 50 kg bag", "100% cotton
+ * shirt". A ₹ amount is a discount only with "off", "less" or "discount";
+ * on its own it is the rate.
+ */
+export function splitProductLine(text: string): { name: string; qty: number | null; discount: Discount | null; ratePaise: number | null } {
+  let rest = text.trim();
+  const got: { discount: Discount | null; qty: number | null; rate: number | null } = { discount: null, qty: null, rate: null };
+  const clean = () => { rest = rest.replace(/(?:[\s,;:+-]|\band\b|\bwith\b)+$/i, '').trim(); };
+  clean();
+  for (let round = 0; round < 6; round++) {
+    let took = false;
+    for (const t of TAIL) {
+      const key = t.slot === 'rate' ? 'rate' : t.slot;
+      if (got[key] !== null) continue;
+      const m = rest.match(t.re);
+      if (!m || m.index === undefined || m.index === 0 && m[0].trim() === rest) continue;
+      const v = t.read(m);
+      if (v === null || v === undefined || (typeof v === 'number' && !(v > 0) && t.slot === 'qty')) continue;
+      (got as Record<string, unknown>)[key] = v;
+      rest = rest.slice(0, m.index);
+      clean();
+      took = true;
+      break;
+    }
+    if (!took) break;
+  }
+  // A quantity said first: "10 x fitting labour", "10 nos brake pad", "qty 4 oil filter".
+  if (got.qty === null) {
+    const lead = rest.match(new RegExp(`^(?:(?:qty|quantity)\\s*[:=]?\\s*)?(\\d+(?:\\.\\d+)?)\\s*(?:[x×*]|(${UNIT_WORDS})\\.?(?:\\s+of)?)\\s+(?=\\S)`, 'i'))
+      ?? rest.match(/^(?:qty|quantity)\s*[:=]?\s*(\d+(?:\.\d+)?)\s+(?=\S)/i);
+    if (lead && Number(lead[1]) > 0) {
+      got.qty = Number(lead[1]) * (lead[2] && /^(dozen|doz)$/i.test(lead[2]) ? 12 : 1);
+      rest = rest.slice(lead[0].length);
+    }
+  }
+  const name = rest.replace(/\s+/g, ' ').replace(/^[\s,:;-]+|[\s,:;-]+$/g, '').trim();
+  return { name, qty: got.qty, discount: got.discount, ratePaise: got.rate };
+}
+
+// ── Yes, no and the like ─────────────────────────────────────────────────────
+
+export function readYesNo(text: string): boolean | null {
+  // Whole answers only, with "please" or "thanks" allowed after: "No 4, MG Road" is an address, not a no.
+  const t = text.trim().toLowerCase().replace(/[.!]+$/, '').replace(/[,\s]+(please|pls|plz|thanks|thank you|thx|sir|madam|ji)$/g, '').trim();
+  if (/^(y|yes|yeah|yep|yup|ya|ok|okay|k|sure|correct|right|fine|done|confirm|confirmed|go|go ahead|proceed|perfect|great|all good|looks (good|right|fine|ok|okay|correct)|(that'?s|thats|it'?s|its) (fine|right|correct|ok|okay|good)|use (this|it|that)( one| address)?|this one|same|haan|ha|aam|sari|seri)$/.test(t)) return true;
+  if (/^(n|no|nope|nah|not now|wrong|no thanks|no thank you|not this( one)?|that'?s all|thats all|nothing|nothing else|no more|done adding|illa|nahi|change it|a different one|different)$/.test(t)) return false;
+  return null;
+}
+
+/** Text that reads as a postal address rather than a reply: a number in it and some length, or a few words with commas. */
+export function looksLikeAddress(text: string): boolean {
+  const t = text.trim();
+  if (readYesNo(t) !== null) return false;
+  const words = t.split(/[\s,]+/).filter(Boolean).length;
+  return (/\d/.test(t) && t.length >= 8 && words >= 2) || (/,/.test(t) && words >= 3);
+}
+
+/** "start over", "restart", "new proforma": begin again. */
+export const isRestart = (text: string) => /^(start\s*(over|again)|restart|reset|new proforma|begin again)\.?$/i.test(text.trim());
+
+// ── Identifiers ──────────────────────────────────────────────────────────────
+
+const GSTIN_ANYWHERE = /\b(\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b/;
+
+/** A GSTIN somewhere in the text, whatever its case, with what else was said. */
+export function findGstin(text: string): { gstin: string; rest: string; valid: boolean } | null {
+  const upper = text.toUpperCase();
+  const m = upper.replace(/\s+/g, ' ').match(GSTIN_ANYWHERE) ?? upper.replace(/\s+/g, '').match(GSTIN_ANYWHERE);
+  if (!m) return null;
+  const gstin = m[1];
+  const at = upper.indexOf(gstin);
+  const rest = at >= 0 ? `${text.slice(0, at)} ${text.slice(at + gstin.length)}` : text.replace(new RegExp(gstin, 'i'), ' ');
+  return { gstin, rest: rest.replace(/\b(gstin|gst\s*(no|number|#)?|gst)\b[:.]?/gi, ' ').replace(/\s+/g, ' ').replace(/^[\s,:;-]+|[\s,:;-]+$/g, '').trim(), valid: isValidGstin(gstin) };
+}
+
+/** Something typed that is plainly meant as a GSTIN (15 letters and digits, or "gst …"), right or wrong. */
+export const looksLikeGstin = (text: string) => /^\s*(gstin|gst)?\s*[:#-]?\s*\d{2}[a-z0-9]{13}\s*$/i.test(text);
+
+/** "Not registered", "unregistered", "no GST": a party without a GSTIN. */
+export const saysUnregistered = (text: string) =>
+  /^(no|none|nil|na|n\/a|not registered|unregistered|no gst|no gstin|not available|they don'?t have( one)?|don'?t have|dont know|don't know|skip|consumer|individual)\.?$/i.test(text.trim());
+
+const EMAIL = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
+export function findEmail(text: string): string | null {
+  return text.match(EMAIL)?.[0].toLowerCase() ?? null;
+}
+
+/**
+ * A phone number from what was typed: a ten-digit Indian mobile (with or
+ * without +91 or a leading 0), or an international number with its country
+ * code. Null when it is not one.
+ */
+export function findPhone(text: string): string | null {
+  const d = text.replace(/[^\d+]/g, '');
+  const digits = d.replace(/\+/g, '');
+  if (/^(?:91|0)?[6-9]\d{9}$/.test(digits)) return `+91 ${digits.slice(-10, -5)} ${digits.slice(-5)}`;
+  if (d.startsWith('+') && digits.length >= 8 && digits.length <= 15) return `+${digits}`;
+  return null;
+}
+
+/** A WhatsApp number: digits only, with India's 91 for a ten-digit mobile (as components/sales/send-invoice.tsx). */
+export function whatsappDigits(phone: string | null | undefined): string {
+  const d = (phone ?? '').replace(/\D/g, '');
+  return d.length === 10 ? `91${d}` : d.replace(/^0+/, '');
+}
+
+// ── States ───────────────────────────────────────────────────────────────────
+
+/** Names people use that differ from the GST list's. */
+const STATE_ALIASES: Record<string, string> = {
+  tn: '33', 'tamilnadu': '33', 'madras': '33', chennai: '33', coimbatore: '33', madurai: '33',
+  ka: '29', bangalore: '29', bengaluru: '29', mysore: '29', karnatka: '29',
+  kl: '32', kochi: '32', cochin: '32', trivandrum: '32',
+  ap: '37', ts: '36', hyderabad: '36', telengana: '36',
+  mh: '27', mumbai: '27', bombay: '27', pune: '27', nagpur: '27',
+  dl: '07', 'new delhi': '07', gj: '24', ahmedabad: '24', surat: '24',
+  up: '09', noida: '09', lucknow: '09', wb: '19', kolkata: '19', calcutta: '19',
+  pondicherry: '34', pondy: '34', orissa: '21', 'j&k': '01', jk: '01', goa: '30', rj: '08', jaipur: '08',
+  gurgaon: '06', gurugram: '06', chandigarh: '04', mp: '23', indore: '23', bhopal: '23',
+};
+
+/** The GST state code a piece of text names: "Tamil Nadu", "Karnataka", "Bengaluru 560001". */
+export function findStateCode(text: string): string | null {
+  const t = ` ${text.toLowerCase().replace(/[^a-z& ]+/g, ' ').replace(/\s+/g, ' ')} `;
+  // Longest names first, so "Andhra Pradesh" is not read as a "Pradesh" somewhere else.
+  const names = Object.entries(GST_STATES)
+    .filter(([code]) => /^\d\d$/.test(code) && code !== '96' && code !== '97' && code !== '99')
+    .map(([code, name]) => [code, name.toLowerCase().replace(/[^a-z& ]+/g, ' ').replace(/\s+/g, ' ').trim()] as const)
+    .sort((a, b) => b[1].length - a[1].length);
+  for (const [code, name] of names) if (t.includes(` ${name} `)) return code;
+  for (const [alias, code] of Object.entries(STATE_ALIASES).sort((a, b) => b[0].length - a[0].length)) {
+    if (t.includes(` ${alias} `)) return code;
+  }
+  // A typo in a state's own name: "karnatak", "maharastra".
+  const words = t.trim();
+  let best: { code: string; s: number } | null = null;
+  for (const [code, name] of names) {
+    const s = similarity(words, name);
+    if (s >= 0.8 && (!best || s > best.s)) best = { code, s };
+  }
+  return best?.code ?? null;
+}
+
+/** "Make a proforma for Ravi Motors" → "Ravi Motors": the company named in an opening request, if any. */
+export function companyFromRequest(text: string): string | null {
+  const m = text.match(/\b(?:proforma|pro\s*forma|performa|pi)\b(?:\s+invoice)?\s+(?:for|to)\s+(.+)$/i)
+    ?? text.match(/\b(?:quote|quotation|invoice)\s+(?:for|to)\s+(.+)$/i);
+  const name = m?.[1]?.replace(/[.?!]+$/, '').trim();
+  return name && name.length >= 2 ? name : null;
+}
+
+/** Whether a question to the assistant is really asking for a proforma to be made. */
+export function asksForProforma(text: string): boolean {
+  const t = text.toLowerCase().trim();
+  if (!/\b(proforma|pro\s*-?\s*forma|performa)\b/.test(t)) return false;
+  if (/\b(how many|list|show|pending|which|total|report|status|outstanding|unpaid|last)\b/.test(t)) return false;
+  // Asked for in so many words: "make a proforma …", "can you create a proforma for …".
+  if (/\b(make|create|raise|generate|prepare|send|draft|issue)\b/.test(t)) return true;
+  // A question about proformas ("do we need a proforma for export?") is a question.
+  if (/\?$/.test(t) || /^(do|does|did|should|is|are|what|why|when|how|who|where|can|could|will|would)\b/.test(t)) return false;
+  return /\b(new|want|need|for)\b/.test(t);
+}

@@ -10,7 +10,7 @@ import { PREFS_FOR_KIND } from '@/components/settings/pref-modules';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useMemo, useState } from 'react';
-import { Download, FileText, MoreHorizontal, Plus, RefreshCw, Upload } from 'lucide-react';
+import { Download, FileText, MoreHorizontal, Plus, RefreshCw, Sparkles, Upload } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent,
@@ -27,6 +27,7 @@ import { downloadCsv } from '@/components/shared/report-shell';
 import { salesDocuments, type SalesDocListResponse, type SalesDocRow } from '@/lib/api/client';
 import { useApi } from '@/lib/api/use-api';
 import { usePermission } from '@/lib/store/hooks';
+import { useCredits } from '@/components/ai/credits-provider';
 import { importHref, importModule } from '@/lib/imports/modules';
 import { toRupees } from '@/lib/money';
 import { SALES_DOC, VIEWS, zohoDay, zohoStatus, type SalesDocKindZ } from './sales-docs';
@@ -99,7 +100,10 @@ export function SalesDocList({ kind }: { kind: SalesDocKindZ }) {
   const router = useRouter();
   const canCreate = usePermission('sales', 'create');
   const canExport = usePermission('sales', 'export');
-  const state = useApi<SalesDocListResponse>(() => salesDocuments.list(kind, { limit: 500 }), [kind]);
+  const { openProforma, proforma } = useCredits();
+  // A proforma made from the assistant is a new sales order: the list fetches again to show it.
+  const proformaMade = kind === 'sales-order' && proforma?.done ? proforma.nonce : 0;
+  const state = useApi<SalesDocListResponse>(() => salesDocuments.list(kind, { limit: 500 }), [kind, proformaMade]);
   const [view, setView] = useState('all');
   const [sort, setSort] = useState<{ key: string; dir: 'asc' | 'desc' }>({ key: 'date', dir: 'desc' });
   const columns = useMemo(() => {
@@ -133,6 +137,12 @@ export function SalesDocList({ kind }: { kind: SalesDocKindZ }) {
             {canCreate && (
               <Button size="sm" asChild className="gap-1.5">
                 <Link href={`${info.base}/new`} data-slot="doc-new"><Plus className="size-4" /> New</Link>
+              </Button>
+            )}
+            {/* The proforma assistant (components/ai/proforma-bot.tsx): a proforma by answering nine questions. */}
+            {canCreate && kind === 'sales-order' && (
+              <Button size="sm" variant="outline" className="gap-1.5" onClick={() => openProforma()} data-slot="doc-proforma-ai">
+                <Sparkles className="size-4" /> Proforma with AI
               </Button>
             )}
             <DropdownMenu>

@@ -35,6 +35,9 @@ import { AssistantMessage, StreamingMessage, UserMessage } from './messages';
 import { ReportDialog } from './report-card';
 import { MAX_QUESTION_CHARS, useAiChat } from './use-ai-chat';
 import { useCredits } from './credits-provider';
+import { ProformaBot } from './proforma-bot';
+import { usePermission } from '@/lib/store/hooks';
+import { asksForProforma } from '@/lib/ai/proforma-parse';
 
 const KIND_ICON: Record<AiSuggestion['kind'], LucideIcon> = {
   balance: Landmark,
@@ -67,6 +70,10 @@ export function Workspace({
   onWallet: (availableMc: number) => void;
 }) {
   const credits = useCredits();
+  const canProforma = usePermission('sales', 'create');
+  /** The proforma assistant in place of the conversation, with what was typed to start it. */
+  const [proforma, setProforma] = useState<{ seed: string | null; nonce: number } | null>(null);
+  const startProforma = (seed: string | null = null) => setProforma((p) => ({ seed, nonce: (p?.nonce ?? 0) + 1 }));
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [loadingList, setLoadingList] = useState(true);
   const [input, setInput] = useState('');
@@ -165,6 +172,12 @@ export function Workspace({
   const ask = (raw: string) => {
     const question = raw.trim();
     if (!question || streaming) return;
+    // A proforma to make, not a question about the books: the proforma assistant, free.
+    if (canProforma && asksForProforma(question)) {
+      setInput('');
+      startProforma(question);
+      return;
+    }
     if (question.length > MAX_QUESTION_CHARS) {
       toast.error(`Questions can be up to ${MAX_QUESTION_CHARS.toLocaleString('en-IN')} characters.`);
       return;
@@ -239,6 +252,10 @@ export function Workspace({
       <aside className="hidden min-h-0 rounded-[3px] border bg-card lg:block">{historyList}</aside>
 
       <section className="flex min-h-0 flex-col rounded-[3px] border bg-card" data-slot="ai-chat">
+        {proforma ? (
+          <ProformaBot key={proforma.nonce} variant="full" seed={proforma.seed} onClose={() => setProforma(null)} onAsk={() => setProforma(null)} />
+        ) : (
+        <>
         <header className="flex items-center gap-2 border-b px-4 py-2.5">
           <button
             type="button"
@@ -264,7 +281,7 @@ export function Workspace({
               <Loader2 className="size-4 animate-spin" /> Opening the conversation…
             </p>
           ) : messages.length === 0 && !streaming ? (
-            <Welcome status={status} onAsk={ask} disabled={outOfCredits} />
+            <Welcome status={status} onAsk={ask} disabled={outOfCredits} onProforma={canProforma ? () => startProforma() : undefined} />
           ) : (
             <div className="mx-auto max-w-3xl space-y-6">
               {messages.map((m) =>
@@ -366,6 +383,8 @@ export function Workspace({
             </form>
           )}
         </footer>
+        </>
+        )}
       </section>
 
       <Sheet open={historyOpen} onOpenChange={setHistoryOpen}>
@@ -396,7 +415,7 @@ export function Workspace({
 
 // ── An empty conversation ────────────────────────────────────────────────────
 
-function Welcome({ status, onAsk, disabled }: { status: AiStatus; onAsk: (q: string) => void; disabled: boolean }) {
+function Welcome({ status, onAsk, disabled, onProforma }: { status: AiStatus; onAsk: (q: string) => void; disabled: boolean; onProforma?: () => void }) {
   const high = status.flags.filter((f) => f.severity !== 'low').slice(0, 4);
   return (
     <div className="mx-auto max-w-3xl space-y-7" data-slot="ai-welcome">
@@ -412,6 +431,23 @@ function Welcome({ status, onAsk, disabled }: { status: AiStatus; onAsk: (q: str
           </p>
         )}
       </div>
+
+      {onProforma && (
+        <button
+          type="button"
+          onClick={onProforma}
+          className="flex w-full items-start gap-3 rounded-md border border-primary/30 bg-primary/5 p-3 text-left transition-colors hover:border-primary/60 hover:bg-primary/10"
+          data-slot="ai-proforma"
+        >
+          <FileText className="mt-0.5 size-4 shrink-0 text-primary" />
+          <span>
+            <span className="block text-sm font-semibold">Make a proforma invoice</span>
+            <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
+              Nine quick questions: the company, its GSTIN (the address fills in), goods or service, the product and its stock, quantity, discount, then email or WhatsApp. No credits used.
+            </span>
+          </span>
+        </button>
+      )}
 
       {status.suggestions.length > 0 && (
         <div className="grid gap-2.5 sm:grid-cols-2" data-slot="ai-suggestions">
