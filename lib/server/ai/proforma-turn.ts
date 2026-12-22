@@ -17,6 +17,13 @@ import 'server-only';
 // company (proforma-demo.ts). Nothing is saved until the last answer, and the
 // totals shown before it are the totals the saved proforma will carry: the
 // preview is the real save, made and undone.
+//
+// When the customer is ready to buy, the same conversation turns a proforma
+// into the tax invoice — right after making it, or later from the list of
+// open proformas, or asked for in so many words ("convert PI/26-27/0003 to
+// invoice"): which proforma, the invoice as it will be, email or WhatsApp.
+// The invoice is raised the way the sales order's Ready for delivery button
+// raises it, so it is the invoice the screens would have made.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { randomBytes } from 'node:crypto';
@@ -25,13 +32,13 @@ import { GST_RATES, stateName } from '../../tax/gst';
 import { checkHsnCode, type HsnDigits } from '../../tax/hsn';
 import { toUqc } from '../../tax/uqc';
 import {
-  ambiguousDiscount, asksForProforma, clearWinner, companyFromRequest, discountPct, findEmail, findGstin, findPhone, findStateCode,
-  isRestart, looksLikeAddress, looksLikeGstin, rankByName, readDiscount, readQuantity, readRupeesPaise, readYesNo, saysUnregistered,
+  ambiguousDiscount, asksForInvoice, asksForProforma, asksToMakeProforma, clearWinner, companyFromRequest, discountPct, findEmail, findGstin, findPhone,
+  findStateCode, isDocNumber, isRestart, looksLikeAddress, proformaQuery, looksLikeGstin, rankByName, readDiscount, readQuantity, readRupeesPaise, readYesNo, sameDocNumber, saysUnregistered,
   scoreName, splitProductLine, type Discount,
 } from '../../ai/proforma-parse';
 import {
-  BotLineSchema, BotStateSchema, type BotAnswer, type BotCustomer, type BotDraft, type BotInputKind, type BotLink, type BotMessage,
-  type BotOption, type BotPreview, type BotState, type BotTurn,
+  BotLineSchema, BotStateSchema, isFinalStep, isInvoiceStep, type BotAnswer, type BotCustomer, type BotDraft, type BotInputKind, type BotLine,
+  type BotLink, type BotMessage, type BotOption, type BotPreview, type BotProforma, type BotState, type BotTurn,
 } from '../../ai/proforma-bot';
 
 // ── What the assistant reads and writes through ──────────────────────────────
@@ -100,6 +107,17 @@ export interface PortSent {
   links: BotLink[];
 }
 
+/** The tax invoice made from a proforma, with the challan that goes with its goods. */
+export interface PortInvoiced {
+  invoiceId: string;
+  invoiceNumber: string;
+  totalPaise: number;
+  /** Saved for an admin's approval (an approval rule caught it): not posted, not sent. */
+  heldForApproval: boolean;
+  challanId: string | null;
+  challanNumber: string | null;
+}
+
 export interface ProformaPort {
   demo: boolean;
   today: string;
@@ -127,6 +145,19 @@ export interface ProformaPort {
   /** Save it: the customer and products if new, the sales order and its proforma invoice. */
   create(state: BotState): Promise<PortCreated>;
   send(state: BotState, created: PortCreated): Promise<PortSent>;
+
+  // ── A proforma turned into the tax invoice ──
+  /** May raise the invoice: the right to edit sales, which the order's Ready for delivery button needs. */
+  canInvoice: boolean;
+  /** Proformas still to invoice (and that this person may see), newest first. */
+  openProformas(): Promise<BotProforma[]>;
+  /** One of them; on the demo with its lines, which the invoice is worked out from. */
+  proforma(salesOrderId: string): Promise<(BotProforma & { lines?: BotLine[] }) | null>;
+  /** The invoice exactly as it would be made, without making it. Throws an ApiError a person can act on. */
+  invoicePreview(state: BotState): Promise<BotPreview>;
+  /** Make it: the order marked Ready for delivery, its invoice and the challan for its goods. */
+  makeInvoice(state: BotState): Promise<PortInvoiced>;
+  sendInvoice(state: BotState, made: PortInvoiced): Promise<PortSent>;
 }
 
 // ── Small helpers ────────────────────────────────────────────────────────────
@@ -150,9 +181,14 @@ const fit = (v: string | null | undefined, max: number) => (v ? v.replace(/\s+/g
 export function freshState(): BotState {
   return {
     v: 1, key: randomBytes(12).toString('base64url'), step: 'company', customer: null, lines: [], draft: null,
-    typed: null, editing: null, sendBy: null, email: null, phone: null, result: null,
+    typed: null, editing: null, sendBy: null, email: null, phone: null, result: null, source: null, invoice: null,
   };
 }
+
+const dmy = (iso: string) => iso.slice(0, 10).split('-').reverse().join('/');
+
+/** Said when someone who may make proformas may not raise the invoice. */
+const NO_INVOICE_RIGHT = "Turning a proforma into the tax invoice needs the right to edit sales, the same right the sales order's Ready for delivery button needs. Ask your admin for it; you can still make proformas.";
 
 function newCustomer(name: string): BotCustomer {
   return {
@@ -184,32 +220,64 @@ export async function proformaTurn(port: ProformaPort, prior: BotState | null, a
   const text = answer?.text?.trim() ?? '';
   let st: BotState;
 
-  const restart = !prior || answer?.choice === 'restart' || (!!text && isRestart(text))
-    || (prior.step === 'done' && !!text && (asksForProforma(text) || !!companyFromRequest(text)));
-  if (restart) {
+  const wantsInvoice = text ? asksForInvoice(text) : null;
+  const inInvoicing = !!prior && isInvoiceStep(prior.step);
+  // "Convert it to the tax invoice", "make the invoice from it now", typed once
+  // a proforma is made: that proforma, as the button under it does.
+  const invoiceIt = prior?.step === 'done' && !!prior.result && !!text && (wantsInvoice
+    ? !wantsInvoice.query
+    : /\binvoic/i.test(text) && /\b(it|this|that|same)\b/i.test(text) && /\b(convert|turn|change|make|raise|create|generate|move|do)\b/i.test(text));
+  // "Convert PI/26-27/0003 to invoice", typed to start, at the first question,
+  // after one is finished, or naming another proforma part way through one; or
+  // the button that turns to invoicing; or "invoice for Kumar Steels" once an
+  // invoice is made.
+  const startInvoice = !invoiceIt && (answer?.choice === 'mode:invoice'
+    || (!!wantsInvoice && (!prior || isFinalStep(prior.step) || prior.step === 'company' || prior.step === 'company-pick' || (inInvoicing && !!wantsInvoice.query)))
+    || (prior?.step === 'inv-done' && !!text && !isRestart(text) && !asksForProforma(text) && !!companyFromRequest(text)));
+  // A new proforma: asked for once one is finished ("a proforma for Kumar Steels"),
+  // or in so many words part way through an invoice ("make a proforma for …").
+  // Part way through an invoice, "the proforma for Kumar Steels" names the one to invoice.
+  const restart = !invoiceIt && !startInvoice && (!prior || answer?.choice === 'restart' || (!!text && isRestart(text))
+    || (!!text && !wantsInvoice && (
+      (prior.step === 'done' && (asksForProforma(text) || !!companyFromRequest(text)))
+      || (prior.step === 'inv-done' && asksForProforma(text))
+      || (inInvoicing && asksToMakeProforma(text)))));
+  if (startInvoice) {
     st = freshState();
-    say.push({ text: greeting(port, !!prior) });
+    if (!port.canInvoice) {
+      say.push({ text: NO_INVOICE_RIGHT, tone: 'warn' }, { text: greeting(port, !!prior) });
+    } else {
+      st.step = 'inv-pick';
+      say.push({ text: invoiceGreeting(port) });
+      const query = wantsInvoice ? wantsInvoice.query : text ? proformaQuery(text) : '';
+      if (query) say.push(...(await handle(port, st, { text: query })));
+    }
+  } else if (restart) {
+    st = freshState();
+    say.push({ text: greeting(port, !!prior), options: port.canInvoice ? [{ id: 'mode:invoice', label: 'Or turn a proforma into the tax invoice' }] : undefined });
     // "Make a proforma for Ravi Motors": question 1 is answered already.
     const seed = text && !isRestart(text) ? companyFromRequest(text) ?? (asksForProforma(text) ? null : text) : null;
     if (seed) say.push(...(await handle(port, st, { text: seed })));
   } else {
-    st = structuredClone(prior);
+    // Neither a start nor a restart: there is a conversation to carry on.
+    const was = prior!;
+    st = structuredClone(was);
     try {
-      say.push(...(await handle(port, st, answer ?? {})));
+      say.push(...(await handle(port, st, invoiceIt ? { choice: 'inv:this' } : answer ?? {})));
     } catch (err) {
       // Refused by a rule a person can act on (a GSTIN on a vendor, a code the
       // business's HSN setting does not take): say so, and ask the same again.
       const problem = personProblem(err);
       if (!problem) throw err;
-      st = structuredClone(prior);
+      st = structuredClone(was);
       say.push({ text: problem, tone: 'warn' });
     }
   }
 
   // The state goes back to the browser and returns with the next answer: it
   // must still be one the schema takes, or every later turn would be refused.
-  if (prior && !BotStateSchema.safeParse(st).success) {
-    st = structuredClone(prior);
+  if (!BotStateSchema.safeParse(st).success) {
+    st = prior ? structuredClone(prior) : freshState();
     say.push({ text: "I couldn't use that answer. Try it another way, or tap Start over.", tone: 'warn' });
   }
   const asked = await ask(port, st);
@@ -224,6 +292,11 @@ function greeting(port: ProformaPort, again: boolean) {
   return port.demo
     ? `${lead} This is the online demo, so I use the sample company's customers and items, and nothing is saved or sent.`
     : lead;
+}
+
+function invoiceGreeting(port: ProformaPort) {
+  const lead = "I'll turn a proforma into the tax invoice with you: pick the proforma, check the invoice, then send it. Nothing is made until you say so.";
+  return port.demo ? `${lead} This is the online demo, so nothing is saved or sent.` : lead;
 }
 
 // ── Reading an answer ────────────────────────────────────────────────────────
@@ -268,13 +341,23 @@ async function handle(port: ProformaPort, st: BotState, a: BotAnswer): Promise<B
     case 'change':
       return answerChange(st, choice, text);
     case 'send':
+    case 'inv-send':
       return answerSend(port, st, choice, text);
     case 'email':
+    case 'inv-email':
       return answerEmail(port, st, text);
     case 'phone':
+    case 'inv-phone':
       return answerPhone(port, st, text);
     case 'done':
+      if (choice === 'inv:this') return invoiceThisOne(port, st);
       return [{ text: `${st.result?.proformaNumber ?? 'The proforma'} is made. Tap **Make another proforma** to start a new one.` }];
+    case 'inv-pick':
+      return answerInvoicePick(port, st, choice, text);
+    case 'inv-review':
+      return answerInvoiceReview(port, st, choice, text);
+    case 'inv-done':
+      return [{ text: `${st.invoice?.invoiceNumber ?? 'The invoice'} is made. Tap **Invoice another proforma**, or **Make a new proforma**.` }];
   }
 }
 
@@ -822,10 +905,10 @@ async function answerSend(port: ProformaPort, st: BotState, choice: string, text
     else if (/\bboth\b|e-?mail.*whats|whats.*e-?mail/.test(t)) how = 'both';
     else if (/whats\s?app|\bwa\b|\bwhatsup\b/.test(t)) how = 'whatsapp';
     else if (/e-?mail|\bmail\b/.test(t)) how = 'email';
-    else if (/^(no|none|don'?t send|do not send|just create|create( only)?|later|not now|skip)\b/.test(t)) how = 'none';
+    else if (/^(no|none|don'?t send|do not send|just create|create( only)?|just make|make it( only)?$|later|not now|skip)\b/.test(t)) how = 'none';
   }
   if (!how || !['email', 'whatsapp', 'both', 'none'].includes(how)) {
-    return text ? [{ text: 'Tap Email, WhatsApp, both, or create it without sending.', tone: 'warn' }] : [];
+    return text ? [{ text: `Tap Email, WhatsApp, both, or ${isInvoiceStep(st.step) ? 'make' : 'create'} it without sending.`, tone: 'warn' }] : [];
   }
   st.sendBy = how;
   return nextContactOrCreate(port, st);
@@ -833,15 +916,16 @@ async function answerSend(port: ProformaPort, st: BotState, choice: string, text
 
 async function nextContactOrCreate(port: ProformaPort, st: BotState): Promise<BotMessage[]> {
   const c = st.customer!;
+  const invoicing = isInvoiceStep(st.step);
   if ((st.sendBy === 'email' || st.sendBy === 'both') && !(st.email ??= c.email)) {
-    st.step = 'email';
+    st.step = invoicing ? 'inv-email' : 'email';
     return [];
   }
   if ((st.sendBy === 'whatsapp' || st.sendBy === 'both') && !(st.phone ??= c.phone)) {
-    st.step = 'phone';
+    st.step = invoicing ? 'inv-phone' : 'phone';
     return [];
   }
-  return create(port, st);
+  return invoicing ? makeInvoice(port, st) : create(port, st);
 }
 
 async function answerEmail(port: ProformaPort, st: BotState, text: string): Promise<BotMessage[]> {
@@ -902,6 +986,171 @@ async function create(port: ProformaPort, st: BotState): Promise<BotMessage[]> {
     card: {
       type: 'done', proformaNumber: made.proformaNumber, salesOrderNumber: made.salesOrderNumber, customerName: st.customer!.name,
       totalPaise: made.totalPaise, sent: sent.done, demo: port.demo,
+    },
+    links,
+  }];
+  for (const p of sent.problems) out.push({ text: p, tone: 'warn' });
+  return out;
+}
+
+// ── A proforma turned into the tax invoice ───────────────────────────────────
+
+/** Back to choosing a proforma, nothing of the last one kept. */
+function backToPick(st: BotState) {
+  st.source = null;
+  st.invoice = null;
+  st.sendBy = null;
+  st.typed = null;
+  st.step = 'inv-pick';
+}
+
+/** The proforma this conversation has just made, invoiced now. */
+async function invoiceThisOne(port: ProformaPort, st: BotState): Promise<BotMessage[]> {
+  if (!port.canInvoice) return [{ text: NO_INVOICE_RIGHT, tone: 'warn' }];
+  const r = st.result;
+  if (!r) return [];
+  if (port.demo) {
+    // Nothing was saved on the demo: the invoice is worked out from this conversation's proforma.
+    st.source = { salesOrderId: r.salesOrderId, salesOrderNumber: r.salesOrderNumber, proformaNumber: r.proformaNumber, customerName: st.customer!.name, totalPaise: r.totalPaise };
+    st.invoice = null;
+    st.sendBy = null;
+    st.step = 'inv-review';
+    return [];
+  }
+  return chooseProforma(port, st, r.salesOrderId);
+}
+
+async function chooseProforma(port: ProformaPort, st: BotState, salesOrderId: string): Promise<BotMessage[]> {
+  const p = await port.proforma(salesOrderId);
+  if (!p) {
+    backToPick(st);
+    return [{ text: 'That proforma is not open any more: it may be invoiced or cancelled already. Pick another.', tone: 'warn' }];
+  }
+  const before = st.customer?.id ?? null;
+  // The customer as the book has them now: their email and number for sending.
+  st.customer = (await port.customer(p.customerId)) ?? { ...newCustomer(p.customerName), id: p.customerId, source: 'book' };
+  // Another customer's email and number are not this one's.
+  if (before !== p.customerId) {
+    st.email = null;
+    st.phone = null;
+  }
+  if (p.lines) st.lines = p.lines;
+  st.source = { salesOrderId: p.salesOrderId, salesOrderNumber: p.salesOrderNumber, proformaNumber: p.proformaNumber, customerName: p.customerName, totalPaise: p.totalPaise };
+  st.invoice = null;
+  st.sendBy = null;
+  st.typed = null;
+  st.step = 'inv-review';
+  return [];
+}
+
+/** The open proformas a typed answer names: by PI or SO number, else by the customer's name. */
+function findProformas(typed: string, list: BotProforma[]): BotProforma[] {
+  const t = typed.trim();
+  const byNumber = list.filter((p) => sameDocNumber(t, p.proformaNumber) || sameDocNumber(t, p.salesOrderNumber));
+  // A number names one or none; "PI Industries" is a name.
+  if (byNumber.length || isDocNumber(t)) return byNumber;
+  const ranked = rankByName(t, list, (p) => [p.customerName], { limit: 50 });
+  if (!ranked.length) return [];
+  // Every proforma of the best-matching customer, not only the first.
+  const best = ranked[0].score;
+  return ranked.filter((r) => r.score >= best - 0.08).map((r) => r.row);
+}
+
+async function answerInvoicePick(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
+  if (choice === 'pi:all') {
+    st.typed = null;
+    return [];
+  }
+  if (choice.startsWith('pi:')) return chooseProforma(port, st, choice.slice(3));
+  if (!text) return [];
+  const list = await port.openProformas();
+  // "Invoice for Kumar Steels", "PI for Kumar Steels", "convert PI/26-27/0004 to invoice": what names it.
+  const found = findProformas(proformaQuery(text), list);
+  if (found.length === 1) return chooseProforma(port, st, found[0].salesOrderId);
+  if (!found.length) {
+    st.typed = null;
+    return [{
+      text: list.length
+        ? `No open proforma matches "${said(text)}". Tap one below, or type its PI number or the company's name.`
+        : `There is no open proforma to invoice.`,
+      tone: 'warn',
+    }];
+  }
+  st.typed = said(text);
+  return [];
+}
+
+async function answerInvoiceReview(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
+  if (choice === 'inv:other') {
+    backToPick(st);
+    return [];
+  }
+  const yn = choice === 'inv:ok' ? true : text ? readYesNo(text) : null;
+  if (yn === true) st.step = 'inv-send';
+  else if (yn === false) backToPick(st);
+  else if (text) {
+    // Another proforma named instead ("PI for Kumar Steels", "PI 4"): that one.
+    const found = findProformas(proformaQuery(text), await port.openProformas());
+    if (found.length && !found.some((p) => p.salesOrderId === st.source?.salesOrderId)) {
+      backToPick(st);
+      return answerInvoicePick(port, st, '', text);
+    }
+    return [{ text: `Tap ${bold('Make the tax invoice')} to go on, or ${bold('A different proforma')}.`, tone: 'warn' }];
+  }
+  return [];
+}
+
+async function makeInvoice(port: ProformaPort, st: BotState): Promise<BotMessage[]> {
+  const src = st.source!;
+  let made: PortInvoiced;
+  try {
+    made = await port.makeInvoice(st);
+  } catch (err) {
+    const problem = personProblem(err);
+    if (!problem) throw err;
+    st.step = 'inv-review';
+    return [{ text: `I couldn't make the invoice: ${problem}`, tone: 'error' }];
+  }
+  st.invoice = {
+    invoiceId: made.invoiceId, invoiceNumber: made.invoiceNumber, totalPaise: made.totalPaise, heldForApproval: made.heldForApproval,
+    challanId: made.challanId, challanNumber: made.challanNumber,
+  };
+  st.step = 'inv-done';
+
+  let sent: PortSent = { done: [], problems: [], links: [] };
+  const wantsSent = !!st.sendBy && st.sendBy !== 'none';
+  if (made.heldForApproval) {
+    // Not an invoice yet until an admin approves it: nothing goes to the customer.
+    if (wantsSent) sent.problems.push(`${made.invoiceNumber} waits for an admin's approval, so it was not sent. Send it from the invoice once it is approved.`);
+  } else if (wantsSent) {
+    // The invoice is made by now: a send that fails is told, never mistaken for the invoice failing.
+    try {
+      sent = await port.sendInvoice(st, made);
+    } catch (err) {
+      sent.problems.push(`${made.invoiceNumber} is made, but sending it failed (${personProblem(err) ?? 'the server could not send it'}). Open it below and send it from the invoice.`);
+    }
+  }
+
+  const links: BotLink[] = [
+    ...sent.links,
+    ...(port.demo ? [] : [
+      { label: 'Open the invoice', href: `/sales/invoices/${made.invoiceId}/print`, primary: !sent.links.some((l) => l.primary) },
+      { label: `Invoice ${made.invoiceNumber}`, href: `/sales/invoices/${made.invoiceId}` },
+      ...(made.challanId ? [{ label: `Delivery challan ${made.challanNumber}`, href: `/sales/challans/${made.challanId}` }] : []),
+    ]),
+  ];
+  const what = made.heldForApproval
+    ? `${bold(made.invoiceNumber)} is made from ${src.proformaNumber} and waits for an admin's approval before it posts to your books.`
+    : `${bold(made.invoiceNumber)} is made from ${src.proformaNumber} and posted to your books.`;
+  const out: BotMessage[] = [{
+    text: port.demo
+      ? `This is the online demo, so nothing was saved or sent. On your own company, the tax invoice below is made now and posted to your books, and sales order ${src.salesOrderNumber} is marked Ready for delivery.`
+      : `Done. ${what} Sales order ${src.salesOrderNumber} is now Ready for delivery${made.challanNumber ? `, and delivery challan ${made.challanNumber} goes with the goods` : ''}.`,
+    tone: 'ok',
+    card: {
+      type: 'invoiced', invoiceNumber: made.invoiceNumber, proformaNumber: src.proformaNumber, salesOrderNumber: src.salesOrderNumber,
+      challanNumber: made.challanNumber, customerName: st.customer?.name ?? src.customerName, totalPaise: made.totalPaise,
+      heldForApproval: made.heldForApproval, sent: sent.done, demo: port.demo,
     },
     links,
   }];
@@ -1115,9 +1364,104 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
       };
     case 'done':
       return {
-        messages: [{ text: 'Anything else?', options: [{ id: 'restart', label: 'Make another proforma', primary: true }] }],
+        messages: [{
+          text: 'Anything else?',
+          options: [
+            { id: 'restart', label: 'Make another proforma', primary: true },
+            ...(port.canInvoice ? [{ id: 'inv:this', label: 'Make the tax invoice from it now', hint: 'When the customer is ready to buy' }] : []),
+          ],
+        }],
         input: { kind: 'text', placeholder: 'Or "proforma for <company>"' },
       };
+    case 'inv-pick':
+      return askInvoicePick(port, st);
+    case 'inv-review':
+      return askInvoiceReview(port, st);
+    case 'inv-send':
+      return askSend(port, st);
+    case 'inv-email':
+      return {
+        messages: [{ text: `What is ${bold(name)}'s email address?` }],
+        input: { kind: 'email', placeholder: 'accounts@company.com' },
+      };
+    case 'inv-phone':
+      return {
+        messages: [{ text: `What is ${bold(name)}'s WhatsApp number?` }],
+        input: { kind: 'phone', placeholder: '98400 12345' },
+      };
+    case 'inv-done':
+      return {
+        messages: [{
+          text: 'Anything else?',
+          options: [
+            { id: 'mode:invoice', label: 'Invoice another proforma', primary: true },
+            { id: 'restart', label: 'Make a new proforma' },
+          ],
+        }],
+        input: { kind: 'text', placeholder: 'Or "proforma for <company>"' },
+      };
+  }
+}
+
+async function askInvoicePick(port: ProformaPort, st: BotState): Promise<Asked> {
+  const list = await port.openProformas();
+  if (!list.length) {
+    return {
+      messages: [{
+        text: port.demo
+          ? 'The sample company has no open proforma yet. Make one first: when it is made, tap **Make the tax invoice from it now**.'
+          : 'There is no open proforma to invoice: every proforma is invoiced already, or none has been made yet. Make one first.',
+        options: [{ id: 'restart', label: 'Make a proforma', primary: true }],
+      }],
+      input: { kind: 'text', placeholder: 'Or "proforma for <company>"' },
+    };
+  }
+  const shown = st.typed ? findProformas(st.typed, list) : list;
+  const options: BotOption[] = shown.slice(0, 8).map((p) => ({
+    id: `pi:${p.salesOrderId}`,
+    label: `${p.proformaNumber} · ${p.customerName}`,
+    hint: `${inr(p.totalPaise)} · ${dmy(p.proformaDate)} · ${p.salesOrderNumber}${p.partlyInvoiced ? ' · part invoiced already' : ''}`,
+  }));
+  if (st.typed) options.push({ id: 'pi:all', label: `All open proformas (${list.length})` });
+  const more = !st.typed && list.length > 8 ? ` The ${list.length - 8} older ones: type the PI number or the company's name.` : '';
+  const moreTyped = st.typed && shown.length > 8 ? ` The latest 8 of ${shown.length} are below: type the PI number for another.` : '';
+  return {
+    messages: [{
+      text: st.typed
+        ? `These open proformas match "${st.typed}". Which one?${moreTyped}`
+        : q(1, 'Which proforma', `Which proforma should become the tax invoice? Tap it, or type its PI number or the company's name.${more}`),
+      options,
+    }],
+    input: { kind: 'text', placeholder: 'PI number or company name' },
+  };
+}
+
+async function askInvoiceReview(port: ProformaPort, st: BotState): Promise<Asked> {
+  const src = st.source!;
+  const order: BotLink[] = port.demo ? [] : [{ label: `Change it on sales order ${src.salesOrderNumber}`, href: `/sales/sales-orders/${src.salesOrderId}` }];
+  try {
+    const preview = await port.invoicePreview(st);
+    return {
+      messages: [{
+        text: q(2, 'The tax invoice', `Here is the tax invoice from ${bold(src.proformaNumber)}, at the proforma's prices and discounts. Make it?`),
+        card: { type: 'preview', preview },
+        options: [{ id: 'inv:ok', label: 'Make the tax invoice', primary: true }, { id: 'inv:other', label: 'A different proforma' }],
+        links: order,
+      }],
+      input: { kind: 'text', placeholder: 'Or type yes' },
+    };
+  } catch (err) {
+    const problem = personProblem(err);
+    if (!problem) throw err;
+    return {
+      messages: [{
+        text: `${src.proformaNumber} can't be invoiced as it is: ${problem}`,
+        tone: 'error',
+        options: [{ id: 'inv:other', label: 'A different proforma', primary: true }],
+        links: order,
+      }],
+      input: { kind: 'none', placeholder: '' },
+    };
   }
 }
 
@@ -1154,18 +1498,23 @@ function askSend(port: ProformaPort, st: BotState): Asked {
   const c = st.customer!;
   const email = st.email ?? c.email;
   const phone = st.phone ?? c.phone;
+  const invoicing = isInvoiceStep(st.step);
+  const verb = invoicing ? 'Make' : 'Create';
   const options: BotOption[] = [
-    { id: 'send:whatsapp', label: 'Create and send on WhatsApp', hint: phone ?? 'I will ask for the number', primary: true },
-    { id: 'send:email', label: 'Create and email it', hint: email ?? 'I will ask for the address' },
-    { id: 'send:both', label: 'Create and send both ways' },
-    { id: 'send:none', label: "Create it, don't send yet" },
+    { id: 'send:whatsapp', label: `${verb} it and send on WhatsApp`, hint: phone ?? 'I will ask for the number', primary: true },
+    { id: 'send:email', label: `${verb} it and email it`, hint: email ?? 'I will ask for the address' },
+    { id: 'send:both', label: `${verb} it and send both ways` },
+    { id: 'send:none', label: `${verb} it, don't send yet` },
   ];
   const notes = [
     port.mailReady || port.demo ? null : 'Email is not set up on this server yet, so for email I will open your own mail app with everything filled in.',
   ].filter(Boolean);
+  const body = invoicing
+    ? `How should the tax invoice go to ${bold(c.name)}? Making it posts it to your books and marks the order Ready for delivery.`
+    : `How should it go to ${bold(c.name)}? Creating it saves the proforma.`;
   return {
     messages: [{
-      text: q(9, 'Send', `How should it go to ${bold(c.name)}? Creating it saves the proforma.${notes.length ? `  \n${notes.join(' ')}` : ''}`),
+      text: q(invoicing ? 3 : 9, 'Send', `${body}${notes.length ? `  \n${notes.join(' ')}` : ''}`),
       options,
     }],
     input: { kind: 'text', placeholder: 'Or type an email or WhatsApp number' },

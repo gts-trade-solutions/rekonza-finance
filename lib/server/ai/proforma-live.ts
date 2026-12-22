@@ -15,13 +15,20 @@ import 'server-only';
 // the totals shown before "Create" are the totals the saved proforma carries
 // to the paisa — HSN-dated rates, the business's registration on the day,
 // reverse charge and all.
+//
+// A proforma turned into the tax invoice goes through setOrderStage('ready'),
+// what the sales order's Ready for delivery button does: the invoice of what
+// is left on the order, at its prices and discounts, and the delivery challan
+// for its goods. Its preview is that, made and rolled back, the same way. It
+// takes the right to edit sales, as that button does, and someone who sees
+// only their own records sees and invoices only their own proformas.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { sql } from 'kysely';
 import { db, transaction, type Executor, type Trx } from '../db';
 import { createHash } from 'node:crypto';
 import type { z } from 'zod';
-import { badRequest, conflict, notFound } from '../http';
+import { badRequest, conflict, forbidden, notFound } from '../http';
 import { hasPermission } from '../../rbac';
 import type { RoleName } from '../../types';
 import { toPaiseFromSql } from '../money-sql';
@@ -33,20 +40,22 @@ import { CreateInput as ContactCreateInput, checkGstin, duplicates, toRow } from
 import { ItemInput } from '../services/item-input';
 import { checkNewItem, insertItem } from '../services/item-checks';
 import { createSalesOrder } from '../services/sales-documents';
-import { raiseProforma } from '../services/order-stages';
+import { markInvoiceSent } from '../services/sales';
+import { raiseProforma, setOrderStage } from '../services/order-stages';
 import { getPolicies } from '../services/org-settings';
 import { indiaToday } from '../services/held-journals';
 import { searchHsnCodes } from '../services/hsn-search';
 import { stockPosition } from '../reports/stock';
-import { createDocumentLink } from '../services/sharing';
+import { createDocumentLink, createShareLink } from '../services/sharing';
 import { discountsFor, pricesFor } from '../services/price-lists';
-import { emailDocument } from '../mail/documents';
+import { emailDocument, emailInvoice } from '../mail/documents';
 import { mailReady, siteUrl } from '../mail/mailer';
+import { ownedBy } from '../own-records';
 import { lookupGstin } from '../integrations/gst/returns-service';
 import { companyLookups } from '../integrations/lookup-allowance';
 import { findEmail, whatsappDigits } from '../../ai/proforma-parse';
-import type { BotCustomer, BotPreview, BotState } from '../../ai/proforma-bot';
-import type { CustomerPrices, PortCreated, PortCustomer, PortItem, PortLookup, PortSent, ProformaPort } from './proforma-turn';
+import type { BotCustomer, BotPreview, BotProforma, BotState } from '../../ai/proforma-bot';
+import type { CustomerPrices, PortCreated, PortCustomer, PortInvoiced, PortItem, PortLookup, PortSent, ProformaPort } from './proforma-turn';
 
 export interface LiveContext {
   orgId: number;
@@ -68,7 +77,7 @@ export interface LiveOptions {
   /** Runs a save that is undone: the preview. */
   runDry?: <T>(fn: (trx: Trx) => Promise<T>) => Promise<T>;
   lookup?: (gstin: string) => Promise<PortLookup>;
-  mail?: { ready: boolean; send: typeof emailDocument };
+  mail?: { ready: boolean; send: typeof emailDocument; sendInvoice?: typeof emailInvoice };
 }
 
 const UNDO = Symbol('proforma preview');
@@ -97,6 +106,30 @@ async function dryRun<T>(fn: (trx: Trx) => Promise<T>): Promise<T> {
 type Made = { at: number; fp: string; created: Promise<PortCreated> };
 const made = (globalThis as { __rekonzaProformaMade2?: Map<string, Made> }).__rekonzaProformaMade2 ??= new Map();
 const KEEP_MS = 30 * 60_000;
+/** The same for the tax invoice made from a proforma: one per conversation and proforma. */
+const invoiced = (globalThis as { __rekonzaProformaInvoiced?: Map<string, { at: number; made: Promise<PortInvoiced> }> }).__rekonzaProformaInvoiced ??= new Map();
+/**
+ * What was sent, by conversation, document and way of sending: the same request
+ * again (an answer lost on the way back, a tap twice) shows what was sent and
+ * sends nothing more — no second email, share link or audit row.
+ */
+const sentOnce = (globalThis as { __rekonzaProformaSent?: Map<string, { at: number; sent: Promise<PortSent> }> }).__rekonzaProformaSent ??= new Map();
+function sendOnce(key: string, send: () => Promise<PortSent>): Promise<PortSent> {
+  const seen = sentOnce.get(key);
+  if (seen && Date.now() - seen.at < KEEP_MS) return seen.sent;
+  for (const [k, v] of sentOnce) if (Date.now() - v.at > KEEP_MS) sentOnce.delete(k);
+  const sending = send();
+  sentOnce.set(key, { at: Date.now(), sent: sending });
+  // A send that throws is not kept: asked again, it is tried again.
+  sending.catch(() => sentOnce.delete(key));
+  return sending;
+}
+
+/** The order's header row as it stands, for the edit log's old → new, as the screen's stage change logs it. */
+async function orderRow(ex: Executor, orgId: number, id: number) {
+  const r = await ex.selectFrom('sales_orders').selectAll().where('id', '=', id).where('org_id', '=', orgId).executeTakeFirst();
+  return r ? Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v instanceof Date ? v.toISOString() : v])) : null;
+}
 
 /** What a proforma holds: its customer and lines, as a short hash. */
 function fingerprint(st: BotState) {
@@ -304,8 +337,95 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
   }
 
   const canShare = hasPermission(ctx.role, 'sales', 'export');
-  const mail = opts.mail ?? { ready: mailReady(), send: emailDocument };
+  const canInvoice = hasPermission(ctx.role, 'sales', 'edit');
+  const mail = opts.mail ?? { ready: mailReady(), send: emailDocument, sendInvoice: emailInvoice };
+  const sendInvoiceMail = mail.sendInvoice ?? emailInvoice;
   const base = siteUrl(ctx.req);
+
+  // ── Proformas still to invoice ──
+  const proformasQ = (q: Executor = ex) => ownedBy(
+    q.selectFrom('sales_orders as s').innerJoin('contacts as c', 'c.id', 's.customer_id')
+      .select(['s.id', 's.number', 's.proforma_number', 's.proforma_date', 's.customer_id', 'c.display_name', 's.total', 's.invoiced_amount', 's.status'])
+      .where('s.org_id', '=', orgId).where('s.proforma_number', 'is not', null)
+      .where('s.status', 'in', ['open', 'partially_invoiced']).where('s.stage', '<>', 'ready'),
+    // Someone who sees only their own records sees only the proformas they made (own-records.ts).
+    's.created_by_user_id',
+  );
+  const toProforma = (r: { id: number; number: string; proforma_number: string | null; proforma_date: unknown; customer_id: number; display_name: string; total: unknown; invoiced_amount: unknown; status: string }): BotProforma => ({
+    salesOrderId: String(r.id), salesOrderNumber: r.number, proformaNumber: r.proforma_number ?? r.number,
+    proformaDate: String(r.proforma_date ?? today).slice(0, 10), customerId: String(r.customer_id), customerName: r.display_name,
+    totalPaise: toPaiseFromSql(r.total as string), partlyInvoiced: r.status === 'partially_invoiced' || toPaiseFromSql(r.invoiced_amount as string) > 0,
+  });
+  /** The proforma a conversation names, if it is still open and this person's to invoice. */
+  async function openProforma(q: Executor, st: BotState) {
+    if (!canInvoice) throw forbidden("Turning a proforma into the tax invoice needs the right to edit sales, as the sales order's Ready for delivery button does.");
+    const id = Number(st.source?.salesOrderId);
+    if (!Number.isInteger(id) || id <= 0) throw badRequest('Pick the proforma to invoice first.');
+    const r = await proformasQ(q).where('s.id', '=', id).executeTakeFirst();
+    if (!r) throw conflict(`${st.source?.proformaNumber ?? 'That proforma'} is not open any more: it may be invoiced or cancelled already. Pick another.`);
+    return r;
+  }
+
+  /** The invoice the order's Ready for delivery raises, read back: the same card as the proforma's. */
+  async function readInvoice(trx: Trx, invoiceId: number, st: BotState, ready: { challan: { number: string } | null; closedChallans: { number: string }[]; openChallans: number }, partly: boolean): Promise<BotPreview> {
+    const head = await trx.selectFrom('invoices')
+      .select(['branch_id', 'subtotal', 'cgst', 'sgst', 'igst', 'cess', 'tcs', 'total', 'round_off', 'shipping_charge', 'adjustment', 'adjustment_label', 'place_of_supply', 'supply_type', 'invoice_date', 'due_date', 'status'])
+      .where('id', '=', invoiceId).executeTakeFirstOrThrow();
+    const lines = await trx.selectFrom('invoice_lines')
+      .select(['description', 'hsn_sac', 'qty', 'uqc', 'rate', 'discount_pct', 'gst_rate_pct', 'taxable', 'cgst', 'sgst', 'igst', 'cess', 'line_total', 'item_id'])
+      .where('invoice_id', '=', invoiceId).orderBy('line_no').execute();
+    // Stock at the invoice's branch after it (it is in this transaction), as the books' own check reads it:
+    // goods it takes below zero are said, once an item, as the books allow it with a warning.
+    const short: string[] = [];
+    if (lines.some((l) => l.item_id)) {
+      const after = new Map((await stockPosition(trx, orgId, today, { branchId: Number(head.branch_id), includeArchived: true })).lines.map((l) => [String(l.itemId), l.qty]));
+      const told = new Set<string>();
+      for (const l of lines) {
+        const id = l.item_id ? String(l.item_id) : null;
+        const left = id ? after.get(id) : undefined;
+        if (!id || told.has(id) || left === undefined || left >= 0) continue;
+        told.add(id);
+        short.push(`${l.description ?? 'An item'} goes below zero in stock with this invoice (${left.toLocaleString('en-IN')} ${l.uqc ?? ''} after it).`.replace(' )', ')'));
+      }
+    }
+    const p = (v: unknown) => toPaiseFromSql(v as string);
+    const c = st.customer;
+    const supply = head.supply_type;
+    const extras = [
+      { label: 'Shipping', paise: p(head.shipping_charge) },
+      { label: head.adjustment_label || 'Adjustment', paise: p(head.adjustment) },
+      { label: 'TCS', paise: p(head.tcs) },
+    ].filter((e) => e.paise !== 0);
+    return {
+      title: 'Tax invoice',
+      customerName: c?.legalName || c?.name || st.source?.customerName || '',
+      gstin: c?.gstin ?? null,
+      address: c ? [c.address, [c.city, c.pincode].filter(Boolean).join(' ')].filter(Boolean).join(', ') || null : null,
+      placeOfSupply: `${head.place_of_supply} - ${stateName(head.place_of_supply)}`,
+      taxLabel: supply === 'intra' ? `CGST + ${stateTaxLabel(head.place_of_supply)}` : supply === 'inter' || supply === 'export_with_tax' ? 'IGST' : 'No GST',
+      lines: lines.map((l) => {
+        const gross = Math.round(p(l.rate) * Number(l.qty));
+        return {
+          name: l.description ?? '', hsnSac: l.hsn_sac, qty: Number(l.qty), uqc: l.uqc ?? '', ratePaise: p(l.rate),
+          discountPct: Number(l.discount_pct), discountPaise: gross - p(l.taxable), taxablePaise: p(l.taxable),
+          gstRatePct: Number(l.gst_rate_pct), taxPaise: p(l.cgst) + p(l.sgst) + p(l.igst) + p(l.cess), totalPaise: p(l.line_total), isNew: false,
+        };
+      }),
+      subtotalPaise: p(head.subtotal), cgstPaise: p(head.cgst), sgstPaise: p(head.sgst), igstPaise: p(head.igst), cessPaise: p(head.cess),
+      extras, roundOffPaise: p(head.round_off), totalPaise: p(head.total),
+      date: String(head.invoice_date).slice(0, 10), dueDate: String(head.due_date).slice(0, 10),
+      adds: [],
+      notes: [
+        ...(partly ? ['Part of this order was invoiced before: this invoice takes what is left.'] : []),
+        ...(ready.challan ? [`The goods go on a new delivery challan (${ready.challan.number}), made with the invoice.`] : []),
+        ...(ready.closedChallans.length ? [`Goods already sent on ${ready.closedChallans.map((x) => x.number).join(', ')} are on this invoice.`] : []),
+        ...(ready.openChallans ? ['Goods out on approval stay to be invoiced from their own challan.'] : []),
+        ...short,
+        ...(head.status === 'draft' ? ["Your approval rules catch this invoice: it will wait for an admin's approval before it posts."] : []),
+        'The sales order is marked Ready for delivery.',
+      ],
+    };
+  }
 
   return {
     demo: false,
@@ -451,51 +571,172 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
     },
 
     async send(st, created) {
-      const out: PortSent = { done: [], problems: [], links: [] };
-      const name = st.customer!.name;
-      const soId = Number(created.salesOrderId);
-      const wantEmail = st.sendBy === 'email' || st.sendBy === 'both';
-      const wantWa = st.sendBy === 'whatsapp' || st.sendBy === 'both';
+      return sendOnce(`${orgId}:${ctx.userId}:${st.key}:proforma:${created.salesOrderId}:${st.sendBy}:${st.email ?? ''}:${st.phone ?? ''}`, async () => {
+        const out: PortSent = { done: [], problems: [], links: [] };
+        const name = st.customer!.name;
+        const soId = Number(created.salesOrderId);
+        const wantEmail = st.sendBy === 'email' || st.sendBy === 'both';
+        const wantWa = st.sendBy === 'whatsapp' || st.sendBy === 'both';
 
-      // One link to the proforma, for WhatsApp and for the mail app.
-      let url: string | null = null;
-      const link = async () => {
-        if (url || !canShare) return url;
-        const l = await run(async (trx) => {
-          const shared = await createDocumentLink(trx, orgId, ctx.userId, { kind: 'sales-order', id: soId, days: 30, proforma: true });
-          await audit({ trx, action: 'export', targetType: 'sales-order', targetId: soId, targetLabel: created.proformaNumber, detail: `Share link to the proforma invoice made, open until ${shared.expiresAt.slice(0, 10)} (proforma assistant)` });
-          return shared;
-        });
-        url = `${base}${l.path}`;
-        return url;
-      };
-      const message = (u: string | null) =>
-        `Dear ${name}, please find proforma invoice ${created.proformaNumber} for ${formatINR(created.totalPaise)}${u ? `: ${u}` : '.'}\n— ${org?.name ?? ''}`.trim();
+        // One link to the proforma, for WhatsApp and for the mail app.
+        let url: string | null = null;
+        const link = async () => {
+          if (url || !canShare) return url;
+          const l = await run(async (trx) => {
+            const shared = await createDocumentLink(trx, orgId, ctx.userId, { kind: 'sales-order', id: soId, days: 30, proforma: true });
+            await audit({ trx, action: 'export', targetType: 'sales-order', targetId: soId, targetLabel: created.proformaNumber, detail: `Share link to the proforma invoice made, open until ${shared.expiresAt.slice(0, 10)} (proforma assistant)` });
+            return shared;
+          });
+          url = `${base}${l.path}`;
+          return url;
+        };
+        const message = (u: string | null) =>
+          `Dear ${name}, please find proforma invoice ${created.proformaNumber} for ${formatINR(created.totalPaise)}${u ? `: ${u}` : '.'}\n— ${org?.name ?? ''}`.trim();
 
-      if (wantEmail && st.email) {
-        if (mail.ready) {
-          try {
-            const r = await mail.send(orgId, ctx.userId, 'sales-order', soId, { to: [st.email], baseUrl: base, proforma: true });
-            await run((trx) => audit({ trx, action: 'send', targetType: 'sales-order', targetId: soId, detail: `proforma invoice emailed to ${r.to.join(', ')} (proforma assistant)` }));
-            out.done.push(`Emailed to ${r.to.join(', ')}`);
-          } catch (err) {
-            out.problems.push(`The email did not go: ${(err as Error).message}`);
+        if (wantEmail && st.email) {
+          if (mail.ready) {
+            try {
+              const r = await mail.send(orgId, ctx.userId, 'sales-order', soId, { to: [st.email], baseUrl: base, proforma: true });
+              await run((trx) => audit({ trx, action: 'send', targetType: 'sales-order', targetId: soId, detail: `proforma invoice emailed to ${r.to.join(', ')} (proforma assistant)` }));
+              out.done.push(`Emailed to ${r.to.join(', ')}`);
+            } catch (err) {
+              out.problems.push(`The email did not go: ${(err as Error).message}`);
+            }
+          }
+          if (!out.done.some((d) => d.startsWith('Emailed'))) {
+            const u = await link();
+            const subject = `Proforma invoice ${created.proformaNumber} from ${org?.name ?? ''}`.trim();
+            out.links.push({ label: 'Email it from my mail app', href: `mailto:${encodeURIComponent(st.email)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(message(u))}`, external: true, primary: !wantWa });
+            if (!mail.ready) out.problems.push('Email is not set up on this server yet, so it could not go from here. Tap "Email it from my mail app": the message and link are filled in.');
           }
         }
-        if (!out.done.some((d) => d.startsWith('Emailed'))) {
+        if (wantWa && st.phone) {
           const u = await link();
-          const subject = `Proforma invoice ${created.proformaNumber} from ${org?.name ?? ''}`.trim();
-          out.links.push({ label: 'Email it from my mail app', href: `mailto:${encodeURIComponent(st.email)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(message(u))}`, external: true, primary: !wantWa });
-          if (!mail.ready) out.problems.push('Email is not set up on this server yet (Settings → Email), so it could not go from here. Tap "Email it from my mail app": the message and link are filled in.');
+          out.links.unshift({ label: 'Send on WhatsApp', href: `https://wa.me/${whatsappDigits(st.phone)}?text=${encodeURIComponent(message(u))}`, external: true, primary: true });
+          out.done.push(`WhatsApp is ready for ${st.phone}: tap Send on WhatsApp, then Send in WhatsApp`);
+          if (!canShare) out.problems.push('Your role cannot share links, so the WhatsApp message gives the amount but no link to the proforma. Ask an admin for export rights in Sales.');
         }
+        return out;
+      });
+    },
+
+    // ── A proforma turned into the tax invoice ──
+
+    canInvoice,
+
+    async openProformas() {
+      if (!canInvoice) return [];
+      // Every open one (a picker shows the latest; a typed number or name finds any of them).
+      const rows = await proformasQ().orderBy('s.proforma_date', 'desc').orderBy('s.id', 'desc').limit(5000).execute();
+      return rows.map(toProforma);
+    },
+
+    async proforma(salesOrderId) {
+      const id = Number(salesOrderId);
+      if (!canInvoice || !Number.isInteger(id) || id <= 0) return null;
+      const r = await proformasQ().where('s.id', '=', id).executeTakeFirst();
+      return r ? toProforma(r) : null;
+    },
+
+    async invoicePreview(st) {
+      return runDry(async (trx) => {
+        const so = await openProforma(trx, st);
+        const done = await setOrderStage(trx, orgId, ctx.userId, so.id, 'ready', today);
+        if (!done.ready?.invoice) throw conflict(`Nothing is left to invoice on ${so.proforma_number}: what is on it is invoiced or cancelled already, or out on approval to be invoiced from its challan.`);
+        return readInvoice(trx, done.ready.invoice.id, st, done.ready, so.status === 'partially_invoiced' || toPaiseFromSql(so.invoiced_amount as string) > 0);
+      });
+    },
+
+    async makeInvoice(st) {
+      // A double tap, or the request sent again, makes one invoice.
+      const key = `${orgId}:${ctx.userId}:${st.key}:${st.source?.salesOrderId}`;
+      const seen = invoiced.get(key);
+      if (seen && Date.now() - seen.at < KEEP_MS) return seen.made;
+      for (const [k, v] of invoiced) if (Date.now() - v.at > KEEP_MS) invoiced.delete(k);
+      const making = run(async (trx) => {
+        const so = await openProforma(trx, st);
+        const before = await orderRow(trx, orgId, so.id);
+        const done = await setOrderStage(trx, orgId, ctx.userId, so.id, 'ready', today);
+        const inv = done.ready?.invoice;
+        if (!inv) throw conflict(`Nothing is left to invoice on ${so.proforma_number}: what is on it is invoiced or cancelled already, or out on approval to be invoiced from its challan.`);
+        const challan = done.ready?.challan ?? null;
+        // The trail the Ready for delivery button leaves, and the invoice's own.
+        await audit({
+          trx, action: 'update', targetType: 'sales_order', targetId: so.id, targetLabel: so.number,
+          payload: { before, after: await orderRow(trx, orgId, so.id) },
+          detail: `Sales order #${so.id}: Ready for delivery, invoice ${inv.number}${challan ? `, challan ${challan.number}` : ''} (proforma assistant)`,
+        });
+        await audit({
+          trx, action: 'create', targetType: 'invoice', targetId: inv.id, targetLabel: inv.number,
+          detail: `Invoice ${inv.number} for ${(inv.totalPaise / 100).toFixed(2)} from proforma ${so.proforma_number} (proforma assistant)${inv.heldForApproval ? ', held for approval' : ''}`,
+        });
+        return {
+          invoiceId: String(inv.id), invoiceNumber: inv.number, totalPaise: inv.totalPaise, heldForApproval: inv.heldForApproval,
+          challanId: challan ? String(challan.id) : null, challanNumber: challan?.number ?? null,
+        } satisfies PortInvoiced;
+      });
+      invoiced.set(key, { at: Date.now(), made: making });
+      try {
+        return await making;
+      } catch (err) {
+        invoiced.delete(key);
+        throw err;
       }
-      if (wantWa && st.phone) {
-        const u = await link();
-        out.links.unshift({ label: 'Send on WhatsApp', href: `https://wa.me/${whatsappDigits(st.phone)}?text=${encodeURIComponent(message(u))}`, external: true, primary: true });
-        out.done.push(`WhatsApp is ready for ${st.phone}: tap Send on WhatsApp, then Send in WhatsApp`);
-        if (!canShare) out.problems.push('Your role cannot share links, so the WhatsApp message gives the amount but no link to the proforma. Ask an admin for export rights in Sales.');
-      }
-      return out;
+    },
+
+    async sendInvoice(st, inv) {
+      return sendOnce(`${orgId}:${ctx.userId}:${st.key}:invoice:${inv.invoiceId}:${st.sendBy}:${st.email ?? ''}:${st.phone ?? ''}`, async () => {
+        const out: PortSent = { done: [], problems: [], links: [] };
+        const name = st.customer?.name ?? st.source?.customerName ?? '';
+        const id = Number(inv.invoiceId);
+        const wantEmail = st.sendBy === 'email' || st.sendBy === 'both';
+        const wantWa = st.sendBy === 'whatsapp' || st.sendBy === 'both';
+        const head = await ex.selectFrom('invoices').select(['due_date']).where('id', '=', id).where('org_id', '=', orgId).executeTakeFirst();
+        const due = head?.due_date ? String(head.due_date).slice(0, 10).split('-').reverse().join('/') : null;
+
+        // The invoice's own view-and-pay link, for WhatsApp and the mail app. Handing
+        // it out sends the invoice, as the invoice's own Share does (invoice-send-share.tsx).
+        let url: string | null = null;
+        const link = async () => {
+          if (url || !canShare) return url;
+          const l = await run(async (trx) => {
+            const now = await trx.selectFrom('invoices').select('status').where('id', '=', id).where('org_id', '=', orgId).executeTakeFirst();
+            if (now?.status === 'approved') await markInvoiceSent(trx, orgId, ctx.userId, id);
+            const shared = await createShareLink(trx, orgId, ctx.userId, { invoiceId: id, days: 90 });
+            await audit({ trx, action: 'export', targetType: 'invoice', targetId: id, targetLabel: inv.invoiceNumber, detail: `Share link to the invoice made, open until ${shared.expiresAt.slice(0, 10)} (proforma assistant)` });
+            return shared;
+          });
+          url = `${base}${l.path}`;
+          return url;
+        };
+        const message = (u: string | null) =>
+          `Dear ${name}, please find tax invoice ${inv.invoiceNumber} for ${formatINR(inv.totalPaise)}${due ? `, due by ${due}` : ''}${u ? `. View, download or pay it here: ${u}` : '.'}\n— ${org?.name ?? ''}`.trim();
+
+        if (wantEmail && st.email) {
+          if (mail.ready) {
+            try {
+              const r = await sendInvoiceMail(orgId, ctx.userId, id, { to: [st.email], baseUrl: base });
+              await run((trx) => audit({ trx, action: 'send', targetType: 'invoice', targetId: id, targetLabel: inv.invoiceNumber, detail: `invoice emailed to ${r.to.join(', ')} (proforma assistant)` }));
+              out.done.push(`Emailed to ${r.to.join(', ')}`);
+            } catch (err) {
+              out.problems.push(`The email did not go: ${(err as Error).message}`);
+            }
+          }
+          if (!out.done.some((d) => d.startsWith('Emailed'))) {
+            const u = await link();
+            const subject = `Invoice ${inv.invoiceNumber} from ${org?.name ?? ''}`.trim();
+            out.links.push({ label: 'Email it from my mail app', href: `mailto:${encodeURIComponent(st.email)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(message(u))}`, external: true, primary: !wantWa });
+            if (!mail.ready) out.problems.push('Email is not set up on this server yet, so it could not go from here. Tap "Email it from my mail app": the message and link are filled in.');
+          }
+        }
+        if (wantWa && st.phone) {
+          const u = await link();
+          out.links.unshift({ label: 'Send on WhatsApp', href: `https://wa.me/${whatsappDigits(st.phone)}?text=${encodeURIComponent(message(u))}`, external: true, primary: true });
+          out.done.push(`WhatsApp is ready for ${st.phone}: tap Send on WhatsApp, then Send in WhatsApp`);
+          if (!canShare) out.problems.push('Your role cannot share links, so the WhatsApp message gives the amount but no link to the invoice. Ask an admin for export rights in Sales.');
+        }
+        return out;
+      });
     },
   };
 }

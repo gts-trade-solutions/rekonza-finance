@@ -27,7 +27,8 @@ import { downloadCsv } from '@/components/shared/report-shell';
 import { salesDocuments, type SalesDocListResponse, type SalesDocRow } from '@/lib/api/client';
 import { useApi } from '@/lib/api/use-api';
 import { usePermission } from '@/lib/store/hooks';
-import { useCredits } from '@/components/ai/credits-provider';
+import { useAssistantMade, useCredits } from '@/components/ai/credits-provider';
+import { INVOICE_SEED } from '@/lib/ai/proforma-bot';
 import { importHref, importModule } from '@/lib/imports/modules';
 import { toRupees } from '@/lib/money';
 import { SALES_DOC, VIEWS, zohoDay, zohoStatus, type SalesDocKindZ } from './sales-docs';
@@ -100,9 +101,12 @@ export function SalesDocList({ kind }: { kind: SalesDocKindZ }) {
   const router = useRouter();
   const canCreate = usePermission('sales', 'create');
   const canExport = usePermission('sales', 'export');
-  const { openProforma, proforma } = useCredits();
-  // A proforma made from the assistant is a new sales order: the list fetches again to show it.
-  const proformaMade = kind === 'sales-order' && proforma?.done ? proforma.nonce : 0;
+  const canEdit = usePermission('sales', 'edit');
+  const { openProforma } = useCredits();
+  // A proforma made from the assistant is a new sales order, and its invoice moves the order on and
+  // makes a challan: the list fetches again after each.
+  const made = useAssistantMade();
+  const proformaMade = kind === 'sales-order' || kind === 'challan' ? made : '';
   const state = useApi<SalesDocListResponse>(() => salesDocuments.list(kind, { limit: 500 }), [kind, proformaMade]);
   const [view, setView] = useState('all');
   const [sort, setSort] = useState<{ key: string; dir: 'asc' | 'desc' }>({ key: 'date', dir: 'desc' });
@@ -143,6 +147,12 @@ export function SalesDocList({ kind }: { kind: SalesDocKindZ }) {
             {canCreate && kind === 'sales-order' && (
               <Button size="sm" variant="outline" className="gap-1.5" onClick={() => openProforma()} data-slot="doc-proforma-ai">
                 <Sparkles className="size-4" /> Proforma with AI
+              </Button>
+            )}
+            {/* The same assistant turns a proforma into the tax invoice, as the order's Ready for delivery does. */}
+            {canCreate && canEdit && kind === 'sales-order' && (
+              <Button size="sm" variant="outline" className="gap-1.5" onClick={() => openProforma(INVOICE_SEED)} data-slot="doc-proforma-invoice-ai">
+                <Sparkles className="size-4" /> Invoice a proforma with AI
               </Button>
             )}
             <DropdownMenu>

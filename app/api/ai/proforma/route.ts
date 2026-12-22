@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { route, body, toResponse, badRequest } from '@/lib/server/http';
 import { auditMeta } from '@/lib/server/audit';
 import { snapshotMode } from '@/lib/demo-snapshot';
-import { BotAnswerSchema, BotStateSchema } from '@/lib/ai/proforma-bot';
+import { BotAnswerSchema, BotStateSchema, isFinalStep } from '@/lib/ai/proforma-bot';
 import { proformaTurn } from '@/lib/server/ai/proforma-turn';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -12,9 +12,11 @@ import { proformaTurn } from '@/lib/server/ai/proforma-turn';
 // holds the conversation and sends it back each time.
 //
 // Making a proforma is making a sales order, so it takes the right to create
-// in Sales, the same as the sales order form. It answers by itself — buttons
-// and plain typed answers — so it spends no AI credits, and it works whether
-// or not the AI assistant is switched on.
+// in Sales, the same as the sales order form; turning one into the tax
+// invoice takes the right to edit sales as well, as the order's Ready for
+// delivery button does (checked in proforma-live.ts). It answers by itself —
+// buttons and plain typed answers — so it spends no AI credits, and it works
+// whether or not the AI assistant is switched on.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const dynamic = 'force-dynamic';
@@ -28,7 +30,7 @@ const Input = z.object({
 const live = route(
   async ({ orgId, user, role, branchId, req }) => {
     const input = await body(req, Input);
-    if (input.state?.step === 'done' && !input.answer) throw badRequest('This proforma is made already.');
+    if (isFinalStep(input.state?.step) && !input.answer) throw badRequest('This is made already.');
     const { livePort } = await import('@/lib/server/ai/proforma-live');
     const meta = auditMeta(req);
     const port = await livePort({ orgId, userId: user.userId, userName: user.name, role, branchId, req, ip: meta.ip, userAgent: meta.userAgent });

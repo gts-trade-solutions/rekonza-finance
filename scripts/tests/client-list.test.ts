@@ -12,6 +12,7 @@ import { createSalesOrder } from '../../lib/server/services/sales-documents';
 import { challanFromSalesOrder, invoiceFromChallan, invoiceFromSalesOrder } from '../../lib/server/services/order-flow';
 import { dueDateFor } from '../../lib/options';
 import { voidInvoice } from '../../lib/server/services/sales';
+import { cancelSalesOrderItems } from '../../lib/server/services/sales-extras';
 import { raiseProforma, setOrderStage } from '../../lib/server/services/order-stages';
 import { postManualJournal } from '../../lib/server/services/journals';
 import { bankStatementAsOn } from '../../lib/server/reports/bank-statement';
@@ -116,6 +117,37 @@ test('an order goes proforma → work in process → ready, and ready raises the
     await assert.rejects(raiseProforma(trx, b.orgId, (await createSalesOrder(trx, b.orgId, null, {
       branchId: b.branchId, customerId: b.customerId, date: '2026-06-01', lines: [{ itemId: b.goods, qty: 1, ratePaise: 1000_00, gstRatePct: 18 }],
     })).id, '2026-06-02').then(() => raiseProforma(trx, b.orgId, so.id, '2026-06-13')), /already invoiced/);
+  });
+});
+
+test('ready for delivery leaves out what was cancelled: the invoice and its challan carry only what is left', async () => {
+  await rolledBack(async (trx) => {
+    const b = await book(trx);
+    const so = await createSalesOrder(trx, b.orgId, null, {
+      branchId: b.branchId, customerId: b.customerId, date: '2026-06-01',
+      lines: [{ itemId: b.goods, qty: 4, ratePaise: 1000_00, gstRatePct: 18 }, { itemId: b.service, qty: 2, ratePaise: 500_00, gstRatePct: 18 }],
+    });
+    const [goodsLine] = await trx.selectFrom('sales_order_lines').select('id').where('sales_order_id', '=', so.id).orderBy('line_no').execute();
+    await cancelSalesOrderItems(trx, b.orgId, so.id, [{ lineId: goodsLine.id, qty: 1 }]);
+    const ready = (await setOrderStage(trx, b.orgId, null, so.id, 'ready', '2026-06-10')).ready!;
+    const invLines = await trx.selectFrom('invoice_lines').select(['item_id', 'qty']).where('invoice_id', '=', ready.invoice!.id).orderBy('line_no').execute();
+    assert.deepEqual(invLines.map((l) => [l.item_id, Number(l.qty)]), [[b.goods, 3], [b.service, 2]], 'the cancelled one is not invoiced');
+    const dcLines = await trx.selectFrom('challan_lines').select(['item_id', 'qty']).where('challan_id', '=', ready.challan!.id).execute();
+    assert.deepEqual(dcLines.map((l) => [l.item_id, Number(l.qty)]), [[b.goods, 3]], 'nor sent');
+    const after = await trx.selectFrom('sales_orders').select(['status', 'stage']).where('id', '=', so.id).executeTakeFirstOrThrow();
+    assert.deepEqual([after.status, after.stage], ['invoiced', 'ready']);
+
+    // All of a line cancelled, the rest invoiced already: nothing is left, and Ready says so with no invoice.
+    const so2 = await createSalesOrder(trx, b.orgId, null, {
+      branchId: b.branchId, customerId: b.customerId, date: '2026-06-01',
+      lines: [{ itemId: b.goods, qty: 2, ratePaise: 1000_00, gstRatePct: 18 }, { itemId: b.service, qty: 1, ratePaise: 500_00, gstRatePct: 18 }],
+    });
+    const [g2, s2] = await trx.selectFrom('sales_order_lines').select('id').where('sales_order_id', '=', so2.id).orderBy('line_no').execute();
+    await invoiceFromSalesOrder(trx, b.orgId, null, so2.id, { date: '2026-06-02', dueDate: '2026-06-17', lines: [{ lineId: s2.id, qty: 1 }] });
+    await cancelSalesOrderItems(trx, b.orgId, so2.id, [{ lineId: g2.id, qty: 2 }]);
+    const none = (await setOrderStage(trx, b.orgId, null, so2.id, 'ready', '2026-06-10')).ready!;
+    assert.equal(none.invoice, null, 'nothing left to invoice');
+    assert.equal(none.challan, null);
   });
 });
 

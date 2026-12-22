@@ -25,14 +25,17 @@ export interface CreditsContextValue {
   topUp: () => void;
   assistantOpen: boolean;
   setAssistantOpen: (open: boolean) => void;
-  /** The proforma assistant in the corner panel, with what was typed to start it; null for asking about the books. */
-  proforma: { seed: string | null; nonce: number; done?: boolean } | null;
+  /**
+   * The proforma assistant in the corner panel, with what was typed to start it; null for asking about the books.
+   * done: the conversation is at its end (a proforma or invoice made); made counts what it has made, for lists to fetch again.
+   */
+  proforma: { seed: string | null; nonce: number; done?: boolean; made?: number } | null;
   /** Open the corner panel on the proforma assistant: the one under way, or a new one when a request is given. */
   openProforma: (seed?: string | null) => void;
   /** Back to asking about the books. */
   closeProforma: () => void;
-  /** The proforma under way is made: the next open starts a new one. */
-  finishProforma: () => void;
+  /** The conversation reached its end (true: the next open starts a new one), or went on from it (false). */
+  finishProforma: (final: boolean) => void;
 }
 
 const noop = () => {};
@@ -55,7 +58,7 @@ export function CreditsProvider({ children }: { children: React.ReactNode }) {
   const [wallet, setWallet] = useState<AiWallet | null>(null);
   const [topUpOpen, setTopUpOpen] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
-  const [proforma, setProforma] = useState<{ seed: string | null; nonce: number; done?: boolean } | null>(null);
+  const [proforma, setProforma] = useState<{ seed: string | null; nonce: number; done?: boolean; made?: number } | null>(null);
 
   const refresh = useCallback(async () => {
     if (!canUseAi) {
@@ -92,7 +95,13 @@ export function CreditsProvider({ children }: { children: React.ReactNode }) {
     setAssistantOpen(true);
   }, []);
   const closeProforma = useCallback(() => setProforma(null), []);
-  const finishProforma = useCallback(() => setProforma((p) => (p && !p.done ? { ...p, done: true } : p)), []);
+  const finishProforma = useCallback((final: boolean) => setProforma((p) => {
+    if (!p) return p;
+    // Each proforma or invoice made counts, so a list behind fetches again after each.
+    if (final) return { ...p, done: true, made: (p.made ?? 0) + 1 };
+    // Gone on from the end (its invoice, or another one): closing the panel keeps the conversation.
+    return p.done ? { ...p, done: false } : p;
+  }), []);
 
   const value = useMemo<CreditsContextValue>(
     () => ({ wallet, refresh, setAvailable, topUp, assistantOpen, setAssistantOpen, proforma, openProforma, closeProforma, finishProforma }),
@@ -115,3 +124,9 @@ export function CreditsProvider({ children }: { children: React.ReactNode }) {
 }
 
 export const useCredits = (): CreditsContextValue => useContext(CreditsContext);
+
+/** Changes each time the proforma assistant makes something: a list's cue to fetch again. */
+export function useAssistantMade(): string {
+  const { proforma } = useCredits();
+  return proforma?.made ? `${proforma.nonce}:${proforma.made}` : '';
+}

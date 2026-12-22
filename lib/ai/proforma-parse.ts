@@ -385,11 +385,133 @@ export function companyFromRequest(text: string): string | null {
   return name && name.length >= 2 ? name : null;
 }
 
+/**
+ * Whether a number as typed names this document: "PI/26-27/0003", "pi 3" and
+ * "PI-0003" all name PI/26-27/0003; "PI/25-26/0003" does not.
+ */
+export function sameDocNumber(typed: string, number: string): boolean {
+  const norm = (s: string) => s.toUpperCase().replace(/\s+/g, '');
+  const a = norm(typed);
+  const b = norm(number);
+  if (a === b) return true;
+  const parts = (s: string) => {
+    const m = s.match(/^([A-Z]+)\D*?(?:(\d{2})-?(\d{2})\D+)?0*(\d+)$/);
+    return m ? { prefix: m[1], fy: m[2] ? `${m[2]}${m[3]}` : null, n: Number(m[4]) } : null;
+  };
+  const x = parts(a);
+  const y = parts(b);
+  return !!x && !!y && x.prefix === y.prefix && x.n === y.n && (!x.fy || x.fy === y.fy);
+}
+
+/** A proforma or sales order number as people type it: PI/26-27/0003, so-26-27-0007, PI 0003, PI no. 3. */
+const DOC_NUMBER = /\b(PI|SO)\s*(?:no\.?|number|#)?\s*[/\-]?\s*((?:\d{2}\s*-\s*\d{2}\s*[/\-]\s*)?\d{1,6})\b/i;
+
+/** The number a text names, written so sameDocNumber reads it: "pi no. 3" → "PI/3". */
+export function docNumberIn(text: string): string | null {
+  const m = text.match(DOC_NUMBER);
+  return m ? `${m[1].toUpperCase()}/${m[2].replace(/\s+/g, '')}` : null;
+}
+
+/** Whether a text is a PI or SO number rather than a name: "PI 3" is, "PI Industries" is not. */
+export const isDocNumber = (text: string) => /^\s*(PI|SO)\s*(no\.?|number|#)?\s*[/\-]?\s*\d[\d/\s-]*$/i.test(text);
+
+/** "Proforma invoice", "proforma-invoice", "pro forma / invoice": the proforma, not an invoice. */
+const PROFORMA_WORDS = /\b(pro\s*-?\s*forma|performa)([\s\-/]+invoices?)?\b/gi;
+
+/** A question, whatever verbs are in it: "did we raise …", "how do I create …", "what is …". */
+const QUESTION_START = /^(do|does|did|should|shall|is|are|was|were|what|what's|why|when|how|who|whom|whose|where|which|has|have|had|am)\b/;
+const ABOUT_IT = /\b(how (do|to|can|should|does|did|much)|what is|tell me|explain|meaning of|difference between)\b/;
+
+/**
+ * A request to turn a proforma into the tax invoice — "convert PI/26-27/0003
+ * to invoice", "tax invoice for Ravi Motors", "make the invoice from the
+ * proforma" — with what names the proforma: its number, the company, or ''
+ * when nothing does. Null when it is something else: a proforma to make
+ * ("proforma invoice for Ravi"), or a question about invoices.
+ */
+export function asksForInvoice(text: string): { query: string } | null {
+  // "Proforma invoice" is the proforma, not an invoice.
+  const plain = text.replace(PROFORMA_WORDS, 'proforma').replace(/\s+/g, ' ').trim();
+  const t = plain.toLowerCase();
+  if (!/\binvoic(e|es|ing)\b/.test(t)) return null;
+  // A question is a question even with "raise" or "create" in it ("did we raise the tax invoice for Ravi?",
+  // "how do I create a sales invoice?"), and so is a report ("generate a GST invoice report").
+  if (QUESTION_START.test(t) || ABOUT_IT.test(t) || /\b(report|register|summary|statement|list|how many|count)\b/.test(t)) return null;
+  // Asked for in so many words, even ending in "?": "can you convert PI/26-27/0003 to an invoice?".
+  const asked = /\b(make|create|raise|generate|prepare|convert|turn|issue)\b/.test(t);
+  // Otherwise it is about invoices already made: "send the tax invoice to Ravi", "show pending invoices".
+  if (!asked && /\b(send|e-?mail|mail|share|whats\s?app|print|download|cancel|void|delete|edit|view|open|find|search|check|show|pending|which|total|status|outstanding|unpaid|paid|last|overdue|due)\b/.test(t)) return null;
+  if (!asked && (/\?$/.test(t) || /^(will|would|can|could)\b/.test(t))) return null;
+
+  const number = docNumberIn(plain);
+  const fromProforma = /\bproforma\b/.test(t) || !!number;
+  const act = asked || /\b(change|move|do|need|want)\b/.test(t);
+  const kindOfInvoice = /\b(tax|final|sales|gst)\s+invoice\b/.test(t);
+  const isRequest =
+    // "convert / turn the proforma into an invoice", "invoice from / for / against the proforma", "invoice PI/26-27/0003"
+    (fromProforma && (act || /\b(to|into|from|for|against|of)\b/.test(t) || /^invoice\b/.test(t)))
+    // "tax invoice for Ravi Motors", "make the final invoice"
+    || (kindOfInvoice && (act || /\b(for|to|from)\b/.test(t)))
+    // "make an invoice for Ravi Motors", "raise invoice to Kumar Steels"
+    || (act && /\binvoice\s+(for|to)\s+\S/.test(t));
+  if (!isRequest) return null;
+
+  if (number) return { query: number };
+  // What is left once the request's own words are taken out is the company: "tax invoice for Ravi Motors" → "Ravi Motors".
+  const rest = plain
+    .replace(/['’]s\b/gi, '')
+    .replace(/['’](?=\s|$)/g, '')
+    .replace(/\b(please|pls|kindly|can|could|you|make|create|raise|generate|prepare|convert|turn|change|move|issue|send|do|need|want|i|we|the|a|an|my|our|this|that|it|its|now|tax|final|sales|gst|invoice|invoices|invoicing|proforma|into|to|from|for|against|of|on)\b/gi, ' ')
+    .replace(/[.?!,:;]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return { query: rest.length >= 2 ? rest : '' };
+}
+
+/**
+ * What names the proforma in an answer to "Which proforma?": its number, else
+ * the company — "invoice for Kumar Steels", "PI for Kumar Steels", "Kumar
+ * Steels' proforma" and "Kumar Steels" all name Kumar Steels.
+ */
+export function proformaQuery(text: string): string {
+  const number = docNumberIn(text);
+  if (number) return number;
+  const asked = asksForInvoice(text)?.query;
+  if (asked) return asked;
+  const named = companyFromRequest(text.replace(PROFORMA_WORDS, 'proforma'));
+  if (named) return named;
+  const rest = text
+    .replace(PROFORMA_WORDS, ' ')
+    .replace(/['’]s\b/gi, '')
+    .replace(/['’](?=\s|$)/g, '')
+    // "PI" as a word for the proforma ("the PI of Kumar Steels", "Kumar Steels PI"), not in a name ("PI Industries").
+    .replace(/\bpi\b(?=\s+(?:of|for)\b)|\bpi\s*$/gi, ' ')
+    .replace(/\b(the|a|an|of|for|to|from|invoice|tax|open|please|pls)\b/gi, ' ')
+    .replace(/[.?!,:;]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return rest.length >= 2 ? rest : text.trim();
+}
+
+/**
+ * A new proforma asked for in so many words — "make a proforma for Kumar
+ * Steels", "new proforma" — as against naming one to invoice ("the proforma
+ * for Kumar Steels").
+ */
+export function asksToMakeProforma(text: string): boolean {
+  const t = text.replace(PROFORMA_WORDS, 'proforma').toLowerCase().trim();
+  if (!/\bproforma\b/.test(t) || /\binvoic(e|es|ing)\b/.test(t)) return false;
+  if (QUESTION_START.test(t) || ABOUT_IT.test(t)) return false;
+  return /\b(make|create|raise|generate|prepare|draft|new|another)\b/.test(t);
+}
+
 /** Whether a question to the assistant is really asking for a proforma to be made. */
 export function asksForProforma(text: string): boolean {
   const t = text.toLowerCase().trim();
   if (!/\b(proforma|pro\s*-?\s*forma|performa)\b/.test(t)) return false;
   if (/\b(how many|list|show|pending|which|total|report|status|outstanding|unpaid|last)\b/.test(t)) return false;
+  // A question is a question even with "raise" in it: "did we raise a proforma for Ravi?", "how do I make a proforma?".
+  if (QUESTION_START.test(t) || ABOUT_IT.test(t)) return false;
   // Asked for in so many words: "make a proforma …", "can you create a proforma for …".
   if (/\b(make|create|raise|generate|prepare|send|draft|issue)\b/.test(t)) return true;
   // A question about proformas ("do we need a proforma for export?") is a question.

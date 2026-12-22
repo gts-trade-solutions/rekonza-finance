@@ -11,7 +11,8 @@
 // step back an answer or start over. Nothing is saved until the last answer.
 //
 // It is used in the corner assistant, on the assistant's page and from the
-// sales order list, and it spends no AI credits.
+// sales order list, and it spends no AI credits. The same conversation turns
+// a proforma into the tax invoice: which proforma, the invoice, then send.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import Link from 'next/link';
@@ -24,7 +25,7 @@ import { api, ApiError } from '@/lib/api/client';
 import { formatINR } from '@/lib/money';
 import { cn } from '@/lib/utils';
 import {
-  QUESTION_COUNT, QUESTION_OF, type BotAnswer, type BotCard, type BotMessage, type BotTurn,
+  INVOICE_STEP_COUNT, INVOICE_STEP_OF, QUESTION_COUNT, QUESTION_OF, isFinalStep, isInvoiceStep, type BotAnswer, type BotCard, type BotMessage, type BotTurn,
 } from '@/lib/ai/proforma-bot';
 import { Markdown } from './markdown';
 
@@ -39,6 +40,7 @@ interface Step {
 }
 
 const qty = (n: number) => (Number.isInteger(n) ? n.toLocaleString('en-IN') : n.toLocaleString('en-IN', { maximumFractionDigits: 3 }));
+const dmy = (iso: string) => iso.slice(0, 10).split('-').reverse().join('/');
 
 export function ProformaBot({
   variant = 'compact',
@@ -54,8 +56,8 @@ export function ProformaBot({
   onClose?: () => void;
   /** Back to asking about the books, where that is on. */
   onAsk?: () => void;
-  /** The proforma is made: opening the assistant again starts a new one. */
-  onFinished?: () => void;
+  /** A proforma or invoice made (true: opening the assistant again starts a new one), or the conversation gone on from it (false). */
+  onFinished?: (final: boolean) => void;
 }) {
   const [entries, setEntries] = useState<Entry[]>([]);
   const [turn, setTurn] = useState<BotTurn | null>(null);
@@ -83,7 +85,11 @@ export function ProformaBot({
       setEntries((e) => [...e, ...said]);
       setTurnNo(no);
       setTurn(next);
-      if (next.state.step === 'done') finished.current?.();
+      // Into an end (a proforma or invoice made), or on from one: the panel and the lists behind are told.
+      const wasFinal = isFinalStep(state?.step);
+      const isFinal = isFinalStep(next.state.step);
+      if (isFinal && (!wasFinal || next.state.step !== state?.step)) finished.current?.(true);
+      else if (!isFinal && wasFinal) finished.current?.(false);
       return true;
     } catch (err) {
       const text = err instanceof ApiError ? err.message : 'The assistant could not be reached. Check the connection and try again.';
@@ -147,8 +153,14 @@ export function ProformaBot({
   };
 
   const step = turn?.state.step;
-  const question = step ? QUESTION_OF[step] : undefined;
-  const done = step === 'done';
+  const invoicing = isInvoiceStep(step);
+  const question = step ? (invoicing ? INVOICE_STEP_OF[step] : QUESTION_OF[step]) : undefined;
+  const done = isFinalStep(step);
+  const progress = done
+    ? (invoicing ? 'Tax invoice made' : 'Proforma made')
+    : question
+      ? (invoicing ? `Tax invoice from a proforma · step ${question} of ${INVOICE_STEP_COUNT}` : `Question ${question} of ${QUESTION_COUNT}`)
+      : 'Starting…';
 
   return (
     <div className={cn('flex min-h-0 flex-1 flex-col', variant === 'full' && 'bg-card')} data-slot="proforma-bot" data-step={busy ? 'busy' : step ?? 'starting'}>
@@ -159,7 +171,7 @@ export function ProformaBot({
         <div className="min-w-0 flex-1 leading-tight">
           <p className="truncate text-sm font-semibold">Proforma assistant</p>
           <p className="truncate text-[11px] text-muted-foreground" data-slot="proforma-progress">
-            {done ? 'Proforma made' : question ? `Question ${question} of ${QUESTION_COUNT}` : 'Starting…'}
+            {progress}
             {turn?.demo && ' · demo: nothing is saved'}
           </p>
         </div>
@@ -199,7 +211,9 @@ export function ProformaBot({
           )}
           {busy && (
             <p className="flex items-center gap-1.5 pl-9 text-xs text-muted-foreground" data-slot="proforma-busy">
-              <Loader2 className="size-3 animate-spin" /> {step === 'send' || step === 'email' || step === 'phone' ? 'Making the proforma…' : 'Working…'}
+              <Loader2 className="size-3 animate-spin" />{' '}
+              {step === 'send' || step === 'email' || step === 'phone' ? 'Making the proforma…'
+                : step === 'inv-send' || step === 'inv-email' || step === 'inv-phone' ? 'Making the invoice…' : 'Working…'}
             </p>
           )}
         </div>
@@ -368,9 +382,11 @@ function Card({ card }: { card: BotCard }) {
     case 'preview': {
       const p = card.preview;
       return (
-        <div className="overflow-hidden rounded-md border bg-background text-[13px]" data-slot="proforma-preview">
+        <div className="overflow-hidden rounded-md border bg-background text-[13px]" data-slot="proforma-preview" data-kind={p.title ? 'invoice' : 'proforma'}>
           <div className="border-b bg-muted/40 px-3 py-2">
-            <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Proforma invoice · {p.date.split('-').reverse().join('/')}</p>
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+              {p.title ?? 'Proforma invoice'} · {dmy(p.date)}{p.dueDate ? ` · due ${dmy(p.dueDate)}` : ''}
+            </p>
             <p className="font-semibold">{p.customerName}</p>
             <p className="text-xs text-muted-foreground">
               {p.gstin ? `GSTIN ${p.gstin} · ` : ''}Place of supply {p.placeOfSupply} · {p.taxLabel}
@@ -411,6 +427,7 @@ function Card({ card }: { card: BotCard }) {
             {p.sgstPaise > 0 && <Row label={p.taxLabel.includes('UTGST') ? 'UTGST' : 'SGST'} value={p.sgstPaise} />}
             {p.igstPaise > 0 && <Row label="IGST" value={p.igstPaise} />}
             {p.cessPaise > 0 && <Row label="Cess" value={p.cessPaise} />}
+            {p.extras?.map((e, i) => <Row key={`${i}:${e.label}`} label={e.label} value={e.paise} />)}
             {p.roundOffPaise !== 0 && <Row label="Rounding" value={p.roundOffPaise} />}
             <div className="flex justify-between border-t pt-1 text-sm font-semibold">
               <dt>Total</dt>
@@ -418,9 +435,30 @@ function Card({ card }: { card: BotCard }) {
             </div>
           </dl>
           {p.adds.length > 0 && <p className="border-t px-3 py-1.5 text-[11px] text-muted-foreground">Will also add {p.adds.join(' and ')}.</p>}
+          {p.notes && p.notes.length > 0 && (
+            <ul className="space-y-0.5 border-t px-3 py-1.5 text-[11px] text-muted-foreground" data-slot="proforma-notes">
+              {p.notes.map((n) => <li key={n}>{n}</li>)}
+            </ul>
+          )}
         </div>
       );
     }
+    case 'invoiced':
+      return (
+        <div className="rounded-md border border-success/40 bg-success/10 p-3 text-[13px]" data-slot="proforma-invoiced">
+          <p className="flex items-center gap-1.5 font-semibold">
+            <CheckCircle2 className="size-4 text-success" /> {card.demo ? 'Would be ' : ''}Tax invoice {card.invoiceNumber}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            {card.customerName} · {formatINR(card.totalPaise)} · from {card.proformaNumber} · sales order {card.salesOrderNumber}
+            {card.challanNumber ? ` · challan ${card.challanNumber}` : ''}
+          </p>
+          {card.heldForApproval && <p className="mt-1 text-xs">Waiting for an admin&apos;s approval before it posts.</p>}
+          {card.sent.map((s) => (
+            <p key={s} className="mt-1 text-xs">{s}</p>
+          ))}
+        </div>
+      );
     case 'done':
       return (
         <div className="rounded-md border border-success/40 bg-success/10 p-3 text-[13px]" data-slot="proforma-done">

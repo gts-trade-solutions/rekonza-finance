@@ -64,6 +64,31 @@ async function main() {
     .map((h) => ({ code: h.code, kind: h.kind as 'hsn' | 'sac', description: h.description, ratePct: Number(h.gst_rate_pct), uqc: h.uqc ?? null }));
   const last = async (col: 'number' | 'proforma_number') =>
     (await db.selectFrom('sales_orders').select(col).where('org_id', '=', org.id).where(col, 'is not', null).orderBy('id', 'desc').executeTakeFirst())?.[col] ?? null;
+  // The invoice and challan a proforma turned into the invoice would be numbered after.
+  const lastInvoice = (await db.selectFrom('invoices').select('number').where('org_id', '=', org.id).where('branch_id', '=', branch.id)
+    .where('doc_kind', '=', 'invoice').orderBy('id', 'desc').executeTakeFirst())?.number ?? null;
+  const lastChallan = (await db.selectFrom('delivery_challans').select('number').where('org_id', '=', org.id).where('branch_id', '=', branch.id)
+    .orderBy('id', 'desc').executeTakeFirst())?.number ?? null;
+
+  // Its proformas still to invoice, with what is left on each line, for the demo's invoice.
+  const itemKind = new Map(items.map((i) => [i.id, i.kind]));
+  const proformas: NonNullable<ProformaDemoRecording['proformas']> = [];
+  for (const p of await port.openProformas()) {
+    const rows = await db.selectFrom('sales_order_lines').select(['item_id', 'description', 'hsn_sac', 'qty', 'qty_invoiced', 'qty_cancelled', 'uqc', 'rate', 'discount_pct', 'gst_rate_pct'])
+      .where('sales_order_id', '=', Number(p.salesOrderId)).orderBy('line_no').execute();
+    const lines = rows
+      .map((r) => ({ r, left: Number(r.qty) - Number(r.qty_invoiced) - Number(r.qty_cancelled) }))
+      .filter(({ left }) => left > 1e-9)
+      .map(({ r, left }) => ({
+        kind: (r.item_id && itemKind.get(String(r.item_id))) || (/^99/.test(r.hsn_sac ?? '') ? 'service' : 'goods'),
+        // Kept within what a conversation's state takes (BotLineSchema), or every later turn would be refused.
+        itemId: r.item_id ? String(r.item_id) : null, name: (r.description ?? 'Item').slice(0, 200), hsnSac: r.hsn_sac, uqc: (r.uqc ?? 'NOS').slice(0, 10),
+        ratePaise: Math.round(Number(r.rate) * 100), gstRatePct: Number(r.gst_rate_pct), qty: left, discountPct: Number(r.discount_pct),
+        discountLabel: Number(r.discount_pct) ? `${Number(r.discount_pct)}%` : null, inStock: null,
+      } as const));
+    // A state carries at most 50 lines: a longer proforma is left out of the demo's list.
+    if (lines.length && lines.length <= 50) proformas.push({ ...p, lines: lines.map((l) => ({ ...l })) });
+  }
 
   // Two sample GST records, plainly made up, so a visitor sees the address fill
   // in from a GSTIN without the demo spending a paid lookup.
@@ -90,12 +115,13 @@ async function main() {
     branchStateCode: port.branchStateCode,
     hsnDigits: port.hsnDigits,
     customers, recent, items, popular, hsnCodes, terms,
-    lastNumbers: { so: await last('number'), pi: await last('proforma_number') },
+    lastNumbers: { so: await last('number'), pi: await last('proforma_number'), inv: lastInvoice, dc: lastChallan },
+    proformas,
     samples,
   };
   const json = JSON.stringify(recording);
   writeFileSync(OUT, json);
-  console.log(`Recorded ${customers.length} customers, ${items.length} products, ${hsnCodes.length} HSN codes for ${org.name}; samples ${a}, ${b}: ${(json.length / 1024).toFixed(0)} KB → ${OUT}`);
+  console.log(`Recorded ${customers.length} customers, ${items.length} products, ${hsnCodes.length} HSN codes, ${proformas.length} open proformas for ${org.name}; last invoice ${lastInvoice}, challan ${lastChallan}; samples ${a}, ${b}: ${(json.length / 1024).toFixed(0)} KB → ${OUT}`);
   await db.destroy();
 }
 

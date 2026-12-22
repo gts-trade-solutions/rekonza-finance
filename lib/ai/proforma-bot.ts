@@ -15,6 +15,12 @@
 // last answer: then the customer (if new), any new product, the sales order
 // and its proforma invoice are made in one transaction.
 //
+// When the customer is ready to buy, the same assistant turns a proforma into
+// the tax invoice (the steps starting "inv-"): which proforma, the invoice as
+// it will be, then email or WhatsApp. It marks the order Ready for delivery,
+// which raises the invoice — and the delivery challan for the goods — as the
+// sales order's own Ready button does (services/order-stages.ts).
+//
 // No server imports: the screen and the tests use it too.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -24,8 +30,18 @@ export const BOT_STEPS = [
   'company', 'company-pick', 'gstin', 'address', 'address-text', 'state',
   'kind', 'product', 'product-pick', 'new-hsn', 'new-gst', 'new-unit', 'new-rate',
   'qty', 'discount', 'more', 'review', 'change', 'send', 'email', 'phone', 'done',
+  // A proforma turned into the tax invoice.
+  'inv-pick', 'inv-review', 'inv-send', 'inv-email', 'inv-phone', 'inv-done',
 ] as const;
 export type BotStep = (typeof BOT_STEPS)[number];
+
+/** What the "invoice a proforma" buttons start the assistant with: it reads as a request to invoice one. */
+export const INVOICE_SEED = 'Make the tax invoice from a proforma';
+
+/** The steps of turning a proforma into the tax invoice. */
+export const isInvoiceStep = (step: BotStep | null | undefined) => !!step && step.startsWith('inv-');
+/** Where a conversation has finished: a proforma made, or an invoice. */
+export const isFinalStep = (step: BotStep | null | undefined) => step === 'done' || step === 'inv-done';
 
 const TREATMENTS = ['registered', 'registered_composition', 'unregistered', 'consumer', 'overseas', 'sez', 'sez_developer', 'deemed_export', 'uin', 'tax_deductor'] as const;
 
@@ -97,6 +113,25 @@ export const BotStateSchema = z.object({
     proformaNumber: z.string(),
     totalPaise: z.number().int(),
   }).nullable(),
+  /** The proforma being turned into the tax invoice. */
+  source: z.object({
+    salesOrderId: z.string().max(20),
+    // As long as the columns they come from (sales_orders.number is 50).
+    salesOrderNumber: z.string().max(50),
+    proformaNumber: z.string().max(50),
+    customerName: z.string().max(200),
+    totalPaise: z.number().int(),
+  }).nullable().default(null),
+  /** The tax invoice made from it. */
+  invoice: z.object({
+    invoiceId: z.string().max(20),
+    invoiceNumber: z.string().max(50),
+    totalPaise: z.number().int(),
+    /** Saved for an admin's approval (an approval rule caught it) instead of posted. */
+    heldForApproval: z.boolean(),
+    challanId: z.string().max(20).nullable(),
+    challanNumber: z.string().max(50).nullable(),
+  }).nullable().default(null),
 });
 export type BotState = z.infer<typeof BotStateSchema>;
 
@@ -144,11 +179,31 @@ export interface BotPreview {
   sgstPaise: number;
   igstPaise: number;
   cessPaise: number;
+  /** Shipping, an adjustment, TCS: what the order carries besides its lines and tax. */
+  extras?: { label: string; paise: number }[];
   roundOffPaise: number;
   totalPaise: number;
   date: string;
   /** What will be added with it: a new customer, new products. */
   adds: string[];
+  /** The tax invoice from a proforma: its heading and what goes with it. */
+  title?: string;
+  dueDate?: string | null;
+  /** What else making it does: the challan for the goods, the order marked ready. */
+  notes?: string[];
+}
+
+/** An open proforma, as the list to turn into an invoice shows it. */
+export interface BotProforma {
+  salesOrderId: string;
+  salesOrderNumber: string;
+  proformaNumber: string;
+  proformaDate: string;
+  customerId: string;
+  customerName: string;
+  totalPaise: number;
+  /** Part of it invoiced already: the invoice takes what is left. */
+  partlyInvoiced: boolean;
 }
 
 export interface BotLink {
@@ -169,6 +224,18 @@ export type BotCard =
       salesOrderNumber: string;
       customerName: string;
       totalPaise: number;
+      sent: string[];
+      demo: boolean;
+    }
+  | {
+      type: 'invoiced';
+      invoiceNumber: string;
+      proformaNumber: string;
+      salesOrderNumber: string;
+      challanNumber: string | null;
+      customerName: string;
+      totalPaise: number;
+      heldForApproval: boolean;
       sent: string[];
       demo: boolean;
     };
@@ -199,3 +266,9 @@ export const QUESTION_OF: Partial<Record<BotStep, number>> = {
   qty: 7, discount: 8, more: 8, review: 9, change: 9, send: 9, email: 9, phone: 9, done: 9,
 };
 export const QUESTION_COUNT = 9;
+
+/** Turning a proforma into the tax invoice: which one, check it, send it. */
+export const INVOICE_STEP_OF: Partial<Record<BotStep, number>> = {
+  'inv-pick': 1, 'inv-review': 2, 'inv-send': 3, 'inv-email': 3, 'inv-phone': 3, 'inv-done': 3,
+};
+export const INVOICE_STEP_COUNT = 3;

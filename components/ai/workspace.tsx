@@ -37,7 +37,8 @@ import { MAX_QUESTION_CHARS, useAiChat } from './use-ai-chat';
 import { useCredits } from './credits-provider';
 import { ProformaBot } from './proforma-bot';
 import { usePermission } from '@/lib/store/hooks';
-import { asksForProforma } from '@/lib/ai/proforma-parse';
+import { asksForInvoice, asksForProforma } from '@/lib/ai/proforma-parse';
+import { INVOICE_SEED } from '@/lib/ai/proforma-bot';
 
 const KIND_ICON: Record<AiSuggestion['kind'], LucideIcon> = {
   balance: Landmark,
@@ -71,6 +72,8 @@ export function Workspace({
 }) {
   const credits = useCredits();
   const canProforma = usePermission('sales', 'create');
+  // Turning a proforma into the tax invoice takes the right to edit sales too, as the order's Ready button does.
+  const canInvoice = usePermission('sales', 'edit');
   /** The proforma assistant in place of the conversation, with what was typed to start it. */
   const [proforma, setProforma] = useState<{ seed: string | null; nonce: number } | null>(null);
   const startProforma = (seed: string | null = null) => setProforma((p) => ({ seed, nonce: (p?.nonce ?? 0) + 1 }));
@@ -172,8 +175,8 @@ export function Workspace({
   const ask = (raw: string) => {
     const question = raw.trim();
     if (!question || streaming) return;
-    // A proforma to make, not a question about the books: the proforma assistant, free.
-    if (canProforma && asksForProforma(question)) {
+    // A proforma to make, or one to turn into the tax invoice, not a question about the books: the proforma assistant, free.
+    if (canProforma && ((canInvoice && asksForInvoice(question)) || asksForProforma(question))) {
       setInput('');
       startProforma(question);
       return;
@@ -281,7 +284,7 @@ export function Workspace({
               <Loader2 className="size-4 animate-spin" /> Opening the conversation…
             </p>
           ) : messages.length === 0 && !streaming ? (
-            <Welcome status={status} onAsk={ask} disabled={outOfCredits} onProforma={canProforma ? () => startProforma() : undefined} />
+            <Welcome status={status} onAsk={ask} disabled={outOfCredits} onProforma={canProforma ? () => startProforma() : undefined} onInvoice={canProforma && canInvoice ? () => startProforma(INVOICE_SEED) : undefined} />
           ) : (
             <div className="mx-auto max-w-3xl space-y-6">
               {messages.map((m) =>
@@ -415,7 +418,7 @@ export function Workspace({
 
 // ── An empty conversation ────────────────────────────────────────────────────
 
-function Welcome({ status, onAsk, disabled, onProforma }: { status: AiStatus; onAsk: (q: string) => void; disabled: boolean; onProforma?: () => void }) {
+function Welcome({ status, onAsk, disabled, onProforma, onInvoice }: { status: AiStatus; onAsk: (q: string) => void; disabled: boolean; onProforma?: () => void; onInvoice?: () => void }) {
   const high = status.flags.filter((f) => f.severity !== 'low').slice(0, 4);
   return (
     <div className="mx-auto max-w-3xl space-y-7" data-slot="ai-welcome">
@@ -444,6 +447,23 @@ function Welcome({ status, onAsk, disabled, onProforma }: { status: AiStatus; on
             <span className="block text-sm font-semibold">Make a proforma invoice</span>
             <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
               Nine quick questions: the company, its GSTIN (the address fills in), goods or service, the product and its stock, quantity, discount, then email or WhatsApp. No credits used.
+            </span>
+          </span>
+        </button>
+      )}
+
+      {onInvoice && (
+        <button
+          type="button"
+          onClick={onInvoice}
+          className="flex w-full items-start gap-3 rounded-md border p-3 text-left transition-colors hover:border-primary/60 hover:bg-primary/10"
+          data-slot="ai-proforma-invoice"
+        >
+          <FileText className="mt-0.5 size-4 shrink-0 text-primary" />
+          <span>
+            <span className="block text-sm font-semibold">Turn a proforma into the tax invoice</span>
+            <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
+              When the customer is ready to buy: pick the proforma, check the invoice at its prices and discounts, then email or WhatsApp it. No credits used.
             </span>
           </span>
         </button>

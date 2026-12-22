@@ -12,11 +12,13 @@ import { sql } from 'kysely';
 import { db, type Trx } from '../../lib/server/db';
 import { installChartOfAccounts, accountIds, CODE } from '../../lib/server/ledger/chart-of-accounts';
 import {
-  ambiguousDiscount, asksForProforma, clearWinner, companyFromRequest, discountPct, findGstin, findPhone, findStateCode,
-  looksLikeAddress, rankByName, readDiscount, readQuantity, readYesNo, scoreName, splitProductLine,
+  ambiguousDiscount, asksForInvoice, asksForProforma, asksToMakeProforma, isDocNumber, proformaQuery, clearWinner, companyFromRequest, discountPct, findGstin, findPhone, findStateCode,
+  looksLikeAddress, rankByName, readDiscount, readQuantity, readYesNo, sameDocNumber, scoreName, splitProductLine,
 } from '../../lib/ai/proforma-parse';
-import { BotStateSchema, type BotAnswer, type BotCustomer, type BotState, type BotTurn } from '../../lib/ai/proforma-bot';
-import { proformaTurn, type PortCreated, type PortItem, type ProformaPort } from '../../lib/server/ai/proforma-turn';
+import { BotStateSchema, INVOICE_SEED, type BotAnswer, type BotCustomer, type BotProforma, type BotState, type BotTurn } from '../../lib/ai/proforma-bot';
+import { proformaTurn, type PortCreated, type PortInvoiced, type PortItem, type ProformaPort } from '../../lib/server/ai/proforma-turn';
+import { withOwnerScope } from '../../lib/server/own-records';
+import { ApiError } from '../../lib/server/http';
 import { livePort } from '../../lib/server/ai/proforma-live';
 import { demoPort, type ProformaDemoRecording } from '../../lib/server/ai/proforma-demo';
 import { documentLinkTarget } from '../../lib/server/services/sharing';
@@ -118,6 +120,58 @@ test('a GSTIN, a phone, a state and a request are found in what is typed', () =>
   assert.ok(!asksForProforma('how many proforma invoices are pending?'), 'a question about proformas is a question');
   assert.ok(!asksForProforma('Do we need a proforma for export?'));
   assert.ok(!asksForProforma('what is a proforma invoice?'));
+  assert.ok(!asksForProforma('Did we raise a proforma for Ravi Motors?'), 'a question with "raise" in it');
+  assert.ok(!asksForProforma('how do I make a proforma?'));
+  assert.ok(asksToMakeProforma('make a proforma for Kumar Steels'));
+  assert.ok(asksToMakeProforma('new proforma'));
+  assert.ok(!asksToMakeProforma('the proforma for Kumar Steels'), 'naming one, not making one');
+  assert.ok(!asksToMakeProforma('make the invoice from the proforma'));
+});
+
+test('a request to turn a proforma into the invoice is told from a proforma to make and from a question', () => {
+  assert.deepEqual(asksForInvoice('convert PI/26-27/0003 to invoice'), { query: 'PI/26-27/0003' });
+  assert.deepEqual(asksForInvoice('can you convert PI 3 to an invoice?'), { query: 'PI/3' }, 'asked as a question, still a request');
+  assert.deepEqual(asksForInvoice('raise the tax invoice for PI no. 12'), { query: 'PI/12' });
+  assert.deepEqual(asksForInvoice('convert proforma to invoice'), { query: '' });
+  assert.deepEqual(asksForInvoice('tax invoice for Ravi Motors'), { query: 'Ravi Motors' });
+  assert.deepEqual(asksForInvoice("turn Ravi Motors' proforma into a tax invoice"), { query: 'Ravi Motors' });
+  assert.deepEqual(asksForInvoice('invoice the proforma for Kumar Steels please'), { query: 'Kumar Steels' });
+  assert.deepEqual(asksForInvoice(INVOICE_SEED), { query: '' }, 'what the buttons start it with');
+  assert.equal(asksForInvoice('create proforma invoice for Ravi Motors'), null, 'a proforma invoice is the proforma');
+  assert.equal(asksForInvoice('make a proforma for Ravi'), null);
+  assert.equal(asksForInvoice('how many invoices are pending?'), null, 'a question about invoices');
+  assert.equal(asksForInvoice('what is a tax invoice?'), null);
+  assert.equal(asksForInvoice('show invoices for Ravi Motors'), null);
+  // Questions and other asks with "invoice" and a verb in them stay questions (the cold review's list).
+  for (const q of [
+    'Did we raise a tax invoice for Ravi Motors?',
+    'How do I create a sales invoice for an export order?',
+    'When do we need to raise the final invoice to Apex?',
+    'Generate a GST invoice report for November',
+    'send the tax invoice to Ravi Motors',
+    'email the sales invoice to Ravi Motors',
+    'could you tell me how to raise a tax invoice?',
+  ]) assert.equal(asksForInvoice(q), null, q);
+  // A proforma invoice is the proforma, however it is joined.
+  for (const q of ['Make proforma-invoice for Ravi Motors', 'make pro forma/invoice for Ravi Motors', 'make a performa invoice for Ravi']) {
+    assert.equal(asksForInvoice(q), null, q);
+  }
+  // What names the proforma at "Which proforma?".
+  assert.equal(proformaQuery('invoice for Kumar Steels'), 'Kumar Steels');
+  assert.equal(proformaQuery('PI for Kumar Steels'), 'Kumar Steels');
+  assert.equal(proformaQuery("Kumar Steels' proforma"), 'Kumar Steels');
+  assert.equal(proformaQuery('the proforma of Kumar Steels'), 'Kumar Steels');
+  assert.equal(proformaQuery('convert PI/26-27/0004 to invoice'), 'PI/26-27/0004');
+  assert.equal(proformaQuery('PI No. 4'), 'PI/4');
+  assert.equal(proformaQuery('PI Industries'), 'PI Industries', 'a name that starts with PI is a name');
+  assert.ok(isDocNumber('pi 3') && isDocNumber('PI/26-27/0003') && isDocNumber('so-26-27-7') && isDocNumber('PI no. 3'));
+  assert.ok(!isDocNumber('PI Industries') && !isDocNumber('So Fresh Foods'));
+  assert.ok(sameDocNumber('pi 3', 'PI/26-27/0003'));
+  assert.ok(sameDocNumber('PI-0003', 'PI/26-27/0003'));
+  assert.ok(sameDocNumber('pi/26-27/3', 'PI/26-27/0003'));
+  assert.ok(!sameDocNumber('PI/25-26/0003', 'PI/26-27/0003'), 'another year');
+  assert.ok(!sameDocNumber('SO 3', 'PI/26-27/0003'));
+  assert.ok(!sameDocNumber('PI 4', 'PI/26-27/0003'));
 });
 
 // ── The conversation, on a stand-in book ─────────────────────────────────────
@@ -136,9 +190,17 @@ const ITEMS: PortItem[] = [
   { id: '3', kind: 'service', name: 'Fitting labour', sku: null, hsnSac: '998714', uqc: 'OTH', ratePaise: 500_00, gstRatePct: 18 },
 ];
 
+const PROFORMAS: BotProforma[] = [
+  { salesOrderId: '7', salesOrderNumber: 'SO/26-27/0007', proformaNumber: 'PI/26-27/0003', proformaDate: '2026-12-20', customerId: '11', customerName: 'Ravi Motors', totalPaise: 4720_00, partlyInvoiced: false },
+  { salesOrderId: '8', salesOrderNumber: 'SO/26-27/0008', proformaNumber: 'PI/26-27/0004', proformaDate: '2026-12-21', customerId: '11', customerName: 'Ravi Motors', totalPaise: 1180_00, partlyInvoiced: true },
+  { salesOrderId: '9', salesOrderNumber: 'SO/26-27/0009', proformaNumber: 'PI/26-27/0005', proformaDate: '2026-12-21', customerId: '12', customerName: 'Kumar Steels', totalPaise: 2360_00, partlyInvoiced: false },
+];
+
 function fakePort(over: Partial<ProformaPort> = {}) {
   const created: BotState[] = [];
   const sent: BotState[] = [];
+  const invoices: BotState[] = [];
+  const invoiceSends: BotState[] = [];
   const port: ProformaPort = {
     demo: false, today: '2026-12-22', orgName: 'Test Co', branchStateCode: '33', hsnDigits: 4, mailReady: true,
     async customers() { return [{ id: '11', name: 'Ravi Motors', legalName: RAVI.legalName, tradeName: null, gstin: RAVI.gstin, city: 'Chennai', stateCode: '33' }]; },
@@ -173,9 +235,23 @@ function fakePort(over: Partial<ProformaPort> = {}) {
       sent.push(structuredClone(st));
       return { done: ['WhatsApp is ready'], problems: [], links: [{ label: 'Send on WhatsApp', href: 'https://wa.me/919840012345', external: true, primary: true }] };
     },
+    canInvoice: true,
+    async openProformas() { return structuredClone(PROFORMAS); },
+    async proforma(id) { return structuredClone(PROFORMAS.find((p) => p.salesOrderId === id) ?? null); },
+    async invoicePreview(st) {
+      return { ...(await this.preview(st)), title: 'Tax invoice', dueDate: '2027-01-21', totalPaise: st.source!.totalPaise, notes: ['The sales order is marked Ready for delivery.'] };
+    },
+    async makeInvoice(st) {
+      invoices.push(structuredClone(st));
+      return { invoiceId: '31', invoiceNumber: 'INV/26-27/0031', totalPaise: st.source!.totalPaise, heldForApproval: false, challanId: '5', challanNumber: 'DC/26-27/0005' } satisfies PortInvoiced;
+    },
+    async sendInvoice(st) {
+      invoiceSends.push(structuredClone(st));
+      return { done: ['WhatsApp is ready'], problems: [], links: [{ label: 'Send on WhatsApp', href: 'https://wa.me/919840012345', external: true, primary: true }] };
+    },
     ...over,
   };
-  return { port, created, sent };
+  return { port, created, sent, invoices, invoiceSends };
 }
 
 /** Answers in turn, each checked against the step it was given at; the last turn. */
@@ -493,6 +569,251 @@ test('the online demo walks the same questions on the recording, and saves and s
   // 4 × ₹1,000 less 10% = ₹3,600 + 18% within Tamil Nadu = ₹4,248.
   assert.equal(end.state.result?.totalPaise, 4248_00);
   assert.ok(end.messages.some((m) => /Nothing is sent from the online demo/.test(m.text)));
+
+  // Then its tax invoice, worked out from the same lines: nothing saved, named as the next in the series.
+  let t = await proformaTurn(port, end.state, { choice: 'inv:this' });
+  assert.equal(t.state.step, 'inv-review', t.messages.map((m) => m.text).join(' | '));
+  const card = t.messages.find((m) => m.card?.type === 'preview')?.card;
+  assert.ok(card?.type === 'preview');
+  assert.equal(card.preview.title, 'Tax invoice');
+  assert.equal(card.preview.totalPaise, 4248_00, 'the invoice equals the proforma');
+  assert.ok(card.preview.notes?.some((n) => /delivery challan/.test(n)), 'goods go on a challan');
+  t = await proformaTurn(port, t.state, { choice: 'inv:ok' });
+  t = await proformaTurn(port, t.state, { choice: 'send:email' });
+  assert.equal(t.state.step, 'inv-done');
+  assert.deepEqual([t.state.invoice?.invoiceNumber, t.state.invoice?.challanNumber], ['INV/26-27/0001', 'DC/26-27/0001']);
+  assert.ok(t.messages.some((m) => /the invoice goes by email to accounts@ravi\.example/.test(m.text)));
+  const done = t.messages.find((m) => m.card?.type === 'invoiced');
+  assert.equal(done?.links?.length, 0, 'no links into a book that does not exist');
+
+  // The sample company recorded with no open proforma: said so, with a way to make one.
+  const list = await proformaTurn(port, null, { text: INVOICE_SEED });
+  assert.equal(list.state.step, 'inv-pick');
+  assert.ok(list.messages.some((m) => /no open proforma yet/.test(m.text) && m.options?.some((o) => o.id === 'restart')));
+});
+
+// ── A proforma turned into the tax invoice ───────────────────────────────────
+
+test('the proforma just made is turned into the tax invoice in the same conversation', async () => {
+  const { port, invoices, invoiceSends } = fakePort();
+  const made = await talk(port, [
+    ['company', { choice: 'cust:11' }],
+    ['kind', { choice: 'kind:goods' }],
+    ['product', { choice: 'item:1' }],
+    ['qty', { text: '4' }],
+    ['discount', { choice: 'disc:none' }],
+    ['more', { choice: 'more:no' }],
+    ['review', { choice: 'review:ok' }],
+    ['send', { choice: 'send:none' }],
+  ]);
+  assert.equal(made.state.step, 'done');
+  assert.ok(made.messages.some((m) => m.options?.some((o) => o.id === 'inv:this')), 'offered once the proforma is made');
+
+  // The same conversation carries on: the state as the browser sends it back.
+  let t = await proformaTurn(port, BotStateSchema.parse(JSON.parse(JSON.stringify(made.state))), { choice: 'inv:this' });
+  assert.equal(t.state.step, 'inv-review', t.messages.map((m) => m.text).join(' | '));
+  assert.equal(t.state.source?.proformaNumber, 'PI/26-27/0003');
+  const card = t.messages.find((m) => m.card?.type === 'preview')?.card;
+  assert.ok(card?.type === 'preview' && card.preview.title === 'Tax invoice', 'the invoice is shown before it is made');
+  assert.ok(t.messages.some((m) => m.options?.some((o) => o.id === 'inv:ok')));
+  t = await proformaTurn(port, t.state, { choice: 'inv:ok' });
+  assert.equal(t.state.step, 'inv-send');
+  assert.ok(t.messages.some((m) => m.options?.some((o) => o.id === 'send:none' && /^Make it/.test(o.label))));
+  t = await proformaTurn(port, t.state, { choice: 'send:none' });
+  assert.equal(t.state.step, 'inv-done', t.messages.map((m) => m.text).join(' | '));
+  assert.equal(invoices.length, 1, 'made once');
+  assert.equal(invoiceSends.length, 0, 'not sent: asked not to');
+  assert.equal(t.state.invoice?.invoiceNumber, 'INV/26-27/0031');
+  const done = t.messages.find((m) => m.card?.type === 'invoiced');
+  assert.ok(done?.card?.type === 'invoiced' && done.card.challanNumber === 'DC/26-27/0005');
+  assert.ok(done?.links?.some((l) => l.href === '/sales/invoices/31/print'), 'the invoice to open');
+  assert.ok(done?.links?.some((l) => l.href === '/sales/challans/5'), 'the challan with the goods');
+  assert.match(done!.text, /Ready for delivery/);
+  assert.ok(t.messages.some((m) => m.options?.some((o) => o.id === 'mode:invoice')), 'another one next');
+});
+
+test('a typed request picks the proforma by number or company, and the list narrows as it is typed', async () => {
+  const { port } = fakePort();
+  // Its number: straight to the invoice.
+  let t = await proformaTurn(port, null, { text: 'convert PI/26-27/0004 to invoice' });
+  assert.equal(t.state.step, 'inv-review', t.messages.map((m) => m.text).join(' | '));
+  assert.equal(t.state.source?.salesOrderId, '8');
+  assert.equal(t.state.customer?.id, '11', 'the customer as the book has them, for sending');
+
+  // A company with two open proformas: both offered, not the other company's.
+  t = await proformaTurn(port, null, { text: 'tax invoice for Ravi Motors' });
+  assert.equal(t.state.step, 'inv-pick');
+  const ids = t.messages.flatMap((m) => m.options ?? []).map((o) => o.id);
+  assert.ok(ids.includes('pi:7') && ids.includes('pi:8') && !ids.includes('pi:9'), ids.join(','));
+  assert.ok(ids.includes('pi:all'));
+  const part = t.messages.flatMap((m) => m.options ?? []).find((o) => o.id === 'pi:8');
+  assert.match(part!.hint!, /part invoiced already/);
+
+  // A number typed loosely there.
+  t = await proformaTurn(port, t.state, { text: 'pi 5' });
+  assert.equal(t.state.step, 'inv-review');
+  assert.equal(t.state.source?.customerName, 'Kumar Steels');
+
+  // From the greeting's button; a name that matches nothing is said so.
+  const first = await proformaTurn(port, null, null);
+  assert.ok(first.messages.some((m) => m.options?.some((o) => o.id === 'mode:invoice')), 'the greeting offers invoicing');
+  t = await proformaTurn(port, first.state, { choice: 'mode:invoice' });
+  assert.equal(t.state.step, 'inv-pick');
+  assert.equal(t.messages.flatMap((m) => m.options ?? []).filter((o) => o.id.startsWith('pi:')).length, 3, 'all open proformas');
+  t = await proformaTurn(port, t.state, { text: 'Sharma Traders' });
+  assert.equal(t.state.step, 'inv-pick');
+  assert.ok(t.messages.some((m) => m.tone === 'warn' && /No open proforma matches "Sharma Traders"/.test(m.text)));
+
+  // A different proforma from the review; "no" there too.
+  t = await proformaTurn(port, null, { text: 'convert PI/26-27/0003 to invoice' });
+  t = await proformaTurn(port, t.state, { choice: 'inv:other' });
+  assert.equal(t.state.step, 'inv-pick');
+  assert.equal(t.state.source, null);
+  t = await proformaTurn(port, null, { text: INVOICE_SEED });
+  assert.equal(t.state.step, 'inv-pick', 'the buttons start here');
+  // A proforma asked for at the list starts one instead.
+  t = await proformaTurn(port, t.state, { text: 'make a proforma for Ravi Motors' });
+  assert.equal(t.state.step, 'kind');
+  assert.equal(t.state.customer?.id, '11');
+});
+
+test('what is typed part way through invoicing is read for what it means (the cold review\'s cases)', async () => {
+  const { port } = fakePort();
+  const pick = () => proformaTurn(port, null, { text: INVOICE_SEED });
+  const said = (t: { messages: { text: string }[] }) => t.messages.map((m) => m.text).join(' | ');
+
+  // At "Which proforma?": a company named with a few words around it is a search, not a new proforma.
+  for (const typed of ['invoice for Kumar Steels', 'PI for Kumar Steels', "Kumar Steels' proforma", 'the proforma for Kumar Steels']) {
+    const t = await proformaTurn(port, (await pick()).state, { text: typed });
+    assert.equal(t.state.step, 'inv-review', `${typed}: ${said(t)}`);
+    assert.equal(t.state.source?.salesOrderId, '9', typed);
+  }
+  // A whole request typed there: its number.
+  let t = await proformaTurn(port, (await pick()).state, { text: 'convert PI/26-27/0004 to invoice' });
+  assert.equal(t.state.source?.salesOrderId, '8', said(t));
+  t = await proformaTurn(port, (await pick()).state, { text: 'PI no. 5' });
+  assert.equal(t.state.source?.salesOrderId, '9', said(t));
+
+  // At the invoice to check: another proforma named is that one.
+  const atReview = (await proformaTurn(port, null, { text: 'convert PI/26-27/0003 to invoice' })).state;
+  t = await proformaTurn(port, atReview, { text: 'PI 5' });
+  assert.equal(t.state.step, 'inv-review', said(t));
+  assert.equal(t.state.source?.salesOrderId, '9');
+  t = await proformaTurn(port, atReview, { text: 'convert PI/26-27/0005 to invoice' });
+  assert.equal(t.state.source?.salesOrderId, '9', said(t));
+  t = await proformaTurn(port, atReview, { text: 'hmm' });
+  assert.equal(t.state.source?.salesOrderId, '7', 'not a proforma: asked again, nothing changed');
+  assert.ok(t.messages.some((m) => m.tone === 'warn'));
+
+  // Once an invoice is made: "invoice for …" is the next one, "proforma for …" a new proforma.
+  let done = await proformaTurn(port, atReview, { text: 'yes' });
+  done = await proformaTurn(port, done.state, { choice: 'send:none' });
+  assert.equal(done.state.step, 'inv-done');
+  t = await proformaTurn(port, done.state, { text: 'invoice for Kumar Steels' });
+  assert.equal(t.state.step, 'inv-review', said(t));
+  assert.equal(t.state.source?.salesOrderId, '9');
+  // (Kumar Steels is not among the stand-in's customers, so the new proforma asks its GSTIN next.)
+  t = await proformaTurn(port, done.state, { text: 'proforma for Kumar Steels' });
+  assert.equal(t.state.step, 'gstin', said(t));
+  assert.equal(t.state.customer?.name, 'Kumar Steels');
+
+  // A new proforma asked for in so many words, part way through: one is started.
+  t = await proformaTurn(port, atReview, { text: 'make a new proforma for Kumar Steels' });
+  assert.equal(t.state.step, 'gstin', said(t));
+  assert.equal(t.state.source, null, 'the invoice under way is left');
+
+  // "Proforma-invoice" is the proforma however it is joined: a new one, not the open one invoiced.
+  t = await proformaTurn(port, null, { text: 'Make proforma-invoice for Ravi Motors' });
+  assert.equal(t.state.step, 'kind', said(t));
+  assert.equal(t.state.customer?.id, '11');
+});
+
+test('"convert it to invoice" once a proforma is made turns that one, not the list', async () => {
+  const { port } = fakePort();
+  const made = await talk(port, [
+    ['company', { choice: 'cust:11' }],
+    ['kind', { choice: 'kind:goods' }],
+    ['product', { choice: 'item:1' }],
+    ['qty', { text: '4' }],
+    ['discount', { choice: 'disc:none' }],
+    ['more', { choice: 'more:no' }],
+    ['review', { choice: 'review:ok' }],
+    ['send', { choice: 'send:none' }],
+  ]);
+  for (const typed of ['convert it to invoice', 'make the tax invoice from it now', 'turn this into the tax invoice']) {
+    const t = await proformaTurn(port, made.state, { text: typed });
+    assert.equal(t.state.step, 'inv-review', `${typed}: ${t.messages.map((m) => m.text).join(' | ')}`);
+    assert.equal(t.state.source?.proformaNumber, made.state.result?.proformaNumber, typed);
+  }
+  // Another one named: that one, from the list.
+  const t = await proformaTurn(port, made.state, { text: 'convert PI 5 to invoice' });
+  assert.equal(t.state.source?.salesOrderId, '9');
+});
+
+test('sending the invoice: the number asked for; held for approval is not sent; a refusal is said; no right is told', async () => {
+  {
+    // Kumar Steels has no number on file: asked for, then WhatsApp.
+    const { port, invoiceSends } = fakePort();
+    let t = await proformaTurn(port, null, { text: 'invoice PI/26-27/0005' });
+    t = await proformaTurn(port, t.state, { text: 'yes' });
+    assert.equal(t.state.step, 'inv-send');
+    t = await proformaTurn(port, t.state, { choice: 'send:whatsapp' });
+    assert.equal(t.state.step, 'inv-phone');
+    t = await proformaTurn(port, t.state, { text: '98400 12345' });
+    assert.equal(t.state.step, 'inv-done');
+    assert.equal(invoiceSends.length, 1);
+    assert.equal(invoiceSends[0].phone, '+91 98400 12345');
+    assert.ok(t.messages.find((m) => m.card?.type === 'invoiced')?.links?.[0]?.href.startsWith('https://wa.me/'), 'WhatsApp first');
+  }
+  {
+    // An approval rule holds it: made, not sent.
+    const { port, invoiceSends } = fakePort({
+      async makeInvoice(st) {
+        return { invoiceId: '32', invoiceNumber: 'INV/26-27/0032', totalPaise: st.source!.totalPaise, heldForApproval: true, challanId: null, challanNumber: null };
+      },
+    });
+    let t = await proformaTurn(port, null, { text: 'convert PI/26-27/0003 to invoice' });
+    t = await proformaTurn(port, t.state, { choice: 'inv:ok' });
+    t = await proformaTurn(port, t.state, { choice: 'send:email' });
+    assert.equal(t.state.step, 'inv-done', 'Ravi Motors has an email on file: nothing asked');
+    assert.equal(invoiceSends.length, 0);
+    assert.ok(t.messages.some((m) => m.tone === 'warn' && /waits for an admin's approval, so it was not sent/.test(m.text)));
+    assert.equal(t.state.invoice?.heldForApproval, true);
+  }
+  {
+    // The books refuse the invoice (negative stock, say): the reason, and only another proforma offered.
+    const { port, invoices } = fakePort({
+      async invoicePreview() { throw new ApiError(409, 'Brake pad set would go below zero in stock.', 'conflict'); },
+      async makeInvoice() { throw new ApiError(409, 'Brake pad set would go below zero in stock.', 'conflict'); },
+    });
+    let t = await proformaTurn(port, null, { text: 'convert PI/26-27/0003 to invoice' });
+    assert.equal(t.state.step, 'inv-review');
+    const said = t.messages.find((m) => m.tone === 'error');
+    assert.match(said!.text, /PI\/26-27\/0003 can't be invoiced as it is: Brake pad set would go below zero/);
+    assert.deepEqual(said!.options?.map((o) => o.id), ['inv:other']);
+    t = await proformaTurn(port, t.state, { text: 'yes' });
+    t = await proformaTurn(port, t.state, { choice: 'send:none' });
+    assert.equal(t.state.step, 'inv-review', 'back to the review with the reason');
+    assert.ok(t.messages.some((m) => m.tone === 'error' && /I couldn't make the invoice: Brake pad set/.test(m.text)));
+    assert.equal(invoices.length, 0);
+  }
+  {
+    // A send that fails after the invoice is made still says it is made.
+    const { port } = fakePort({ async sendInvoice() { throw new ApiError(400, 'Ravi Motors has no email address.', 'bad_request'); } });
+    let t = await proformaTurn(port, null, { text: 'convert PI/26-27/0003 to invoice' });
+    t = await proformaTurn(port, t.state, { choice: 'inv:ok' });
+    t = await proformaTurn(port, t.state, { choice: 'send:email' });
+    assert.equal(t.state.step, 'inv-done');
+    assert.ok(t.messages.some((m) => m.tone === 'warn' && /INV\/26-27\/0031 is made, but sending it failed \(Ravi Motors has no email address\.\)/.test(m.text)));
+  }
+  {
+    // Someone who may make proformas but not edit sales: told, and left to make a proforma.
+    const { port } = fakePort({ canInvoice: false });
+    const t = await proformaTurn(port, null, { text: 'convert PI/26-27/0003 to invoice' });
+    assert.equal(t.state.step, 'company');
+    assert.ok(t.messages.some((m) => m.tone === 'warn' && /needs the right to edit sales/.test(m.text)));
+    assert.ok(!t.messages.some((m) => m.options?.some((o) => o.id === 'mode:invoice')), 'not offered');
+  }
 });
 
 // ── On the real book ─────────────────────────────────────────────────────────
@@ -526,7 +847,7 @@ async function book(trx: Trx) {
 }
 
 /** The live port on a test's own transaction: the preview made and undone inside it, GST records and mail stood in for. */
-async function testPort(trx: Trx, b: Awaited<ReturnType<typeof book>>, mails: unknown[], role: 'admin' | 'sales' = 'admin') {
+async function testPort(trx: Trx, b: Awaited<ReturnType<typeof book>>, mails: unknown[], role: 'admin' | 'sales' | 'staff' = 'admin') {
   return livePort(
     { orgId: b.orgId, userId: b.userId, userName: 'Asha', role, branchId: b.branchId },
     {
@@ -546,7 +867,11 @@ async function testPort(trx: Trx, b: Awaited<ReturnType<typeof book>>, mails: un
         address: { line: '9 Industrial Estate', city: 'Bengaluru', district: null, stateCode: gstin.slice(0, 2), pincode: '560058' },
         source: 'lookup-service',
       }),
-      mail: { ready: true, send: (async (...args: unknown[]) => { mails.push(args); return { to: ['buyer@kaveri.example'] }; }) as never },
+      mail: {
+        ready: true,
+        send: (async (...args: unknown[]) => { mails.push(args); return { to: ['buyer@kaveri.example'] }; }) as never,
+        sendInvoice: (async (...args: unknown[]) => { mails.push(['invoice', ...args]); return { to: [(args[3] as { to: string[] }).to[0]] }; }) as never,
+      },
     },
   );
 }
@@ -697,6 +1022,144 @@ test('on the real book: a GSTIN on a vendor is refused with the reason, and an e
     const so = await trx.selectFrom('sales_orders').select(['customer_id', 'supply_type', 'total']).where('id', '=', Number(end.state.result!.salesOrderId)).executeTakeFirstOrThrow();
     // 2 × ₹900 less 5% = ₹1,710, + 18% = ₹2,017.80, rounded to ₹2,018.
     assert.deepEqual([so.customer_id, so.supply_type, Number(so.total)], [ravi, 'intra', 2018]);
+  });
+});
+
+test('on the real book: the proforma becomes the tax invoice it previewed, the order is ready with its challan, made once, seen only by who may', async () => {
+  await rolledBack(async (trx) => {
+    const b = await book(trx);
+    const mails: unknown[] = [];
+    const ravi = Number((await trx.insertInto('contacts').values({ org_id: b.orgId, kind: 'customer', display_name: 'Ravi Motors', gst_treatment: 'unregistered', state_code: '33', email: 'accounts@ravi.example' } as never).executeTakeFirstOrThrow()).insertId);
+    const port = await testPort(trx, b, mails);
+    const made = await talk(port, [
+      ['company', { text: 'ravi motors' }],
+      ['kind', { text: 'brake pad set 2 nos' }],
+      ['discount', { choice: 'disc:none' }],
+      ['more', { choice: 'more:no' }],
+      ['review', { choice: 'review:ok' }],
+      ['send', { choice: 'send:none' }],
+    ]);
+    assert.equal(made.state.step, 'done', made.messages.map((m) => m.text).join(' | '));
+    const soId = Number(made.state.result!.salesOrderId);
+    const pi = made.state.result!.proformaNumber;
+    assert.deepEqual((await port.openProformas()).map((p) => p.proformaNumber), [pi], 'listed to invoice');
+    const invoicesNow = async () => Number((await trx.selectFrom('invoices').select(sql<number>`COUNT(*)`.as('n')).where('org_id', '=', b.orgId).executeTakeFirstOrThrow()).n);
+
+    // The preview: the invoice the order's Ready raises, made and undone.
+    let t = await proformaTurn(port, made.state, { choice: 'inv:this' });
+    assert.equal(t.state.step, 'inv-review', t.messages.map((m) => m.text).join(' | '));
+    const card = t.messages.find((m) => m.card?.type === 'preview')?.card;
+    assert.ok(card?.type === 'preview');
+    const p = card.preview;
+    // 2 × ₹1,000 + 18% within Tamil Nadu = ₹2,360, as on the proforma.
+    assert.equal(p.totalPaise, 2_360_00);
+    assert.equal(p.totalPaise, made.state.result!.totalPaise, 'the invoice is the proforma, priced the same');
+    assert.equal(p.title, 'Tax invoice');
+    assert.ok(p.dueDate, 'the due date from the customer\'s terms');
+    assert.ok(p.notes?.some((n) => /delivery challan \(DC/.test(n)), p.notes?.join(' | '));
+    assert.equal(await invoicesNow(), 0, 'the preview made nothing');
+    const so0 = await trx.selectFrom('sales_orders').select(['stage', 'status']).where('id', '=', soId).executeTakeFirstOrThrow();
+    assert.deepEqual([so0.stage, so0.status], ['proforma', 'open'], 'and moved nothing');
+
+    t = await proformaTurn(port, t.state, { choice: 'inv:ok' });
+    t = await proformaTurn(port, t.state, { choice: 'send:both' });
+    assert.equal(t.state.step, 'inv-phone', 'email on file; the WhatsApp number asked');
+    const atPhone = t.state;
+    t = await proformaTurn(port, atPhone, { text: '9840012345' });
+    assert.equal(t.state.step, 'inv-done', t.messages.map((m) => m.text).join(' | '));
+    const inv = t.state.invoice!;
+
+    const row = await trx.selectFrom('invoices').selectAll().where('id', '=', Number(inv.invoiceId)).executeTakeFirstOrThrow();
+    assert.equal(Math.round(Number(row.total) * 100), p.totalPaise, 'made = previewed');
+    assert.equal(row.customer_id, ravi);
+    assert.equal(row.source_doc_type, 'sales_order');
+    assert.equal(row.source_doc_id, soId);
+    assert.equal(row.status, 'sent', 'sent once its link went out');
+    assert.ok(row.journal_entry_id, 'posted to the books');
+    const so = await trx.selectFrom('sales_orders').select(['stage', 'status']).where('id', '=', soId).executeTakeFirstOrThrow();
+    assert.deepEqual([so.stage, so.status], ['ready', 'invoiced']);
+    const dc = await trx.selectFrom('delivery_challans').select(['id', 'number', 'invoice_id', 'status']).where('org_id', '=', b.orgId).executeTakeFirstOrThrow();
+    assert.deepEqual([String(dc.id), dc.number, dc.invoice_id, dc.status], [inv.challanId, inv.challanNumber, row.id, 'invoiced']);
+    assert.deepEqual((await port.openProformas()).map((x) => x.proformaNumber), [], 'no longer open');
+
+    // Sent both ways: the email through the app's invoice email, WhatsApp with the invoice's own link.
+    assert.equal(mails.length, 1);
+    assert.equal((mails[0] as unknown[])[0], 'invoice');
+    const done = t.messages.find((m) => m.card?.type === 'invoiced')!;
+    const wa = done.links!.find((l) => l.href.startsWith('https://wa.me/919840012345?text='));
+    assert.ok(wa);
+    assert.match(decodeURIComponent(wa.href.split('?text=')[1]), new RegExp(`tax invoice ${inv.invoiceNumber.replace(/\//g, '\\/')} for ₹2,360\\.00, due by \\d{2}/\\d{2}/\\d{4}\\. View, download or pay it here: \\S+/share/`));
+    assert.ok(done.links!.some((l) => l.href === `/sales/invoices/${inv.invoiceId}/print`));
+    const link = await trx.selectFrom('share_links').select(['doc_type', 'doc_id']).where('org_id', '=', b.orgId).where('doc_type', '=', 'invoice').executeTakeFirstOrThrow();
+    assert.equal(link.doc_id, row.id);
+    const audits = await trx.selectFrom('audit_log').select(['action', 'target_type', 'detail']).where('org_id', '=', b.orgId).execute();
+    for (const [action, type] of [['update', 'sales_order'], ['create', 'invoice'], ['export', 'invoice'], ['send', 'invoice']]) {
+      assert.ok(audits.some((a) => a.action === action && a.target_type === type && /proforma assistant/.test(a.detail ?? '')), `audited: ${action} ${type}`);
+    }
+
+    // The order's edit log has its old → new, as the screen's Ready button leaves it.
+    const trail = await trx.selectFrom('audit_log').select(['payload']).where('org_id', '=', b.orgId)
+      .where('action', '=', 'update').where('target_type', '=', 'sales_order').where('detail', 'like', '%Ready for delivery%').executeTakeFirstOrThrow();
+    const change = (typeof trail.payload === 'string' ? JSON.parse(trail.payload) : trail.payload) as { before: { stage: string }; after: { stage: string; status: string } };
+    assert.deepEqual([change.before.stage, change.after.stage, change.after.status], ['proforma', 'ready', 'invoiced']);
+
+    // The last answer sent again (a double tap, or an answer lost on the way back) does not make a second invoice…
+    const again = await proformaTurn(port, atPhone, { text: '9840012345' });
+    assert.equal(again.state.invoice?.invoiceNumber, inv.invoiceNumber);
+    assert.equal(await invoicesNow(), 1);
+    // …nor send it again: no second email, share link or audit row, and the same WhatsApp message to tap.
+    assert.equal(mails.length, 1, 'emailed once');
+    assert.equal((await trx.selectFrom('share_links').select('id').where('org_id', '=', b.orgId).where('doc_type', '=', 'invoice').execute()).length, 1, 'one link');
+    assert.equal((await trx.selectFrom('audit_log').select('id').where('org_id', '=', b.orgId).where('action', '=', 'send').where('target_type', '=', 'invoice').execute()).length, 1, 'one send in the trail');
+    assert.ok(again.messages.find((m) => m.card?.type === 'invoiced')?.links?.some((l) => l.href === wa.href), 'the same WhatsApp message');
+    // Typed for again in a new conversation: not open any more.
+    const late = await proformaTurn(port, null, { text: `convert ${pi} to invoice` });
+    assert.equal(late.state.step, 'inv-pick');
+    assert.ok(late.messages.some((m) => /There is no open proforma to invoice/.test(m.text)));
+
+    // Another proforma: someone who sees only their own records does not see it; one who may not edit sales cannot invoice it.
+    const second = await talk(await testPort(trx, b, []), [
+      ['company', { text: 'ravi motors' }],
+      ['kind', { text: 'brake pad set 1 nos' }],
+      ['discount', { choice: 'disc:none' }],
+      ['more', { choice: 'more:no' }],
+      ['review', { choice: 'review:ok' }],
+      ['send', { choice: 'send:none' }],
+    ]);
+    const other = Number((await trx.insertInto('users').values({ org_id: b.orgId, name: 'Other', email: `pf-other-${b.orgId}@example.test`, role: 'sales', is_active: 1 } as never).executeTakeFirstOrThrow()).insertId);
+    assert.deepEqual(await withOwnerScope(other, () => port.openProformas()), [], 'not their proforma');
+    assert.equal((await withOwnerScope(b.userId, () => port.openProformas())).length, 1, 'their own');
+    // Nor by its id put in the state by hand: not previewed, not made, and the conversation says it is not open to them.
+    const theirs = { ...second.state, source: { salesOrderId: second.state.result!.salesOrderId, salesOrderNumber: '', proformaNumber: 'PI', customerName: '', totalPaise: 0 } };
+    assert.equal(await withOwnerScope(other, () => port.proforma(second.state.result!.salesOrderId)), null);
+    await assert.rejects(withOwnerScope(other, () => port.invoicePreview(theirs)), /not open any more/);
+    await assert.rejects(withOwnerScope(other, () => port.makeInvoice({ ...theirs, key: `${theirs.key}-other` })), /not open any more/);
+    const notTheirs = await withOwnerScope(other, () => proformaTurn(port, second.state, { choice: 'inv:this' }));
+    assert.equal(notTheirs.state.step, 'inv-pick');
+    assert.ok(notTheirs.messages.some((m) => /not open any more/.test(m.text)));
+    assert.equal(await invoicesNow(), 1, 'nothing made for them');
+    const staff = await testPort(trx, b, [], 'staff');
+    assert.equal(staff.canInvoice, false);
+    assert.deepEqual(await staff.openProformas(), []);
+    await assert.rejects(staff.makeInvoice({ ...second.state, source: { salesOrderId: second.state.result!.salesOrderId, salesOrderNumber: '', proformaNumber: '', customerName: '', totalPaise: 0 } }), /needs the right to edit sales/);
+    const refused = await proformaTurn(staff, second.state, { choice: 'inv:this' });
+    assert.ok(refused.messages.some((m) => m.tone === 'warn' && /needs the right to edit sales/.test(m.text)));
+    assert.equal(await invoicesNow(), 1);
+
+    // More than is left in stock (6 at the start, 2 invoiced): the books allow it with a warning, and the preview says so.
+    assert.ok(!p.notes?.some((n) => /below zero/.test(n)), 'the first one stayed within stock');
+    const big = await talk(await testPort(trx, b, []), [
+      ['company', { text: 'ravi motors' }],
+      ['kind', { text: 'brake pad set 9 nos' }],
+      ['discount', { choice: 'disc:none' }],
+      ['more', { choice: 'more:no' }],
+      ['review', { choice: 'review:ok' }],
+      ['send', { choice: 'send:none' }],
+    ]);
+    const bigTurn = await proformaTurn(await testPort(trx, b, []), big.state, { choice: 'inv:this' });
+    const bigCard = bigTurn.messages.find((m) => m.card?.type === 'preview')?.card;
+    assert.ok(bigCard?.type === 'preview' && bigCard.preview.notes?.some((n) => /Brake pad set goes below zero in stock with this invoice \(-5 NOS after it\)/.test(n)), JSON.stringify(bigCard && bigCard.type === 'preview' ? bigCard.preview.notes : null));
+    assert.equal(await invoicesNow(), 1, 'still only previewed');
   });
 });
 

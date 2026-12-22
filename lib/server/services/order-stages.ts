@@ -92,7 +92,7 @@ export async function setOrderStage(
   if (so.stage === 'ready') throw conflict(`Sales order ${so.number} is already ready for delivery.`);
 
   const lines = await trx.selectFrom('sales_order_lines as l').leftJoin('items as i', 'i.id', 'l.item_id')
-    .select(['l.id', 'l.qty', 'l.qty_invoiced', 'l.qty_delivered', 'l.hsn_sac', 'i.kind'])
+    .select(['l.id', 'l.qty', 'l.qty_invoiced', 'l.qty_delivered', 'l.qty_cancelled', 'l.hsn_sac', 'i.kind'])
     .where('l.sales_order_id', '=', soId).orderBy('l.line_no').execute();
   const lineIds = lines.map((l) => l.id);
   const challaned = await onOpenChallans(trx, lineIds);
@@ -108,8 +108,9 @@ export async function setOrderStage(
   const sentQty = new Map<number, number>();
   for (const c of sent) sentQty.set(Number(c.so_line_id), (sentQty.get(Number(c.so_line_id)) ?? 0) + Number(c.qty) - Number(c.qty_invoiced));
 
+  // What was cancelled (Cancel Items) is never invoiced or sent, as the order's own invoice and challan leave it out.
   const left = lines.map((l) => {
-    const fresh = Number(l.qty) - Number(l.qty_invoiced) - (challaned.get(l.id) ?? 0);
+    const fresh = Number(l.qty) - Number(l.qty_invoiced) - Number(l.qty_cancelled) - (challaned.get(l.id) ?? 0);
     return { ...l, fresh, toInvoice: fresh + (sentQty.get(l.id) ?? 0) };
   });
   const openChallans = [...challaned.entries()].filter(([id, q]) => q - (sentQty.get(id) ?? 0) > 1e-9).length;
@@ -140,7 +141,7 @@ export async function setOrderStage(
     const isService = (l: (typeof left)[number]) => l.kind === 'service' || (!l.kind && /^99/.test(l.hsn_sac ?? ''));
     const goods = left
       .filter((l) => l.fresh > 1e-9 && !isService(l))
-      .map((l) => ({ lineId: l.id, qty: Math.min(l.fresh, Number(l.qty) - Number(l.qty_delivered)) }))
+      .map((l) => ({ lineId: l.id, qty: Math.min(l.fresh, Number(l.qty) - Number(l.qty_delivered) - Number(l.qty_cancelled)) }))
       .filter((p) => p.qty > 1e-9);
     if (goods.length) {
       const dc = await challanFromSalesOrder(trx, orgId, userId, soId, {

@@ -10,6 +10,10 @@ import 'server-only';
 // (lib/tax/gst.ts), and "Create" says what would have been made: nothing is
 // saved and nothing is sent, since the demo is open to anyone.
 //
+// A proforma turned into the tax invoice is worked out from its lines the same
+// way — the one just made in the conversation, or one the sample company had
+// open when it was recorded — and named as the next invoice and challan.
+//
 // A GSTIN typed on the demo never reaches a paid lookup (the demo is public):
 // it is answered from what the number itself says, or, for the two sample
 // GSTINs the recording carries, from their sample record, so a visitor can see
@@ -22,7 +26,7 @@ import type { HsnDigits } from '../../tax/hsn';
 import { searchHsnMaster } from '../../tax/hsn-master';
 import { gstinFacts } from '../integrations/party-lookup';
 import type { GstTreatment, Paise } from '../../types';
-import type { BotCustomer, BotPreview } from '../../ai/proforma-bot';
+import type { BotCustomer, BotLine, BotPreview, BotProforma } from '../../ai/proforma-bot';
 import { indiaToday } from '../services/held-journals';
 import type { CustomerPrices, PortHsn, PortItem, PortLookup, ProformaPort } from './proforma-turn';
 import recordingJson from './proforma-demo.json';
@@ -39,8 +43,10 @@ export interface ProformaDemoRecording {
   popular: { goods: string[]; service: string[] };
   /** The company's own HSN and SAC codes (Settings → HSN and SAC codes). */
   hsnCodes: (PortHsn & { kind: 'hsn' | 'sac' })[];
-  /** The last numbers used, so the demo's proforma reads as the next one. */
-  lastNumbers: { so: string | null; pi: string | null };
+  /** The last numbers used, so the demo's proforma (and its invoice and challan) read as the next ones. */
+  lastNumbers: { so: string | null; pi: string | null; inv?: string | null; dc?: string | null };
+  /** The sample company's proformas still to invoice, with their lines, for turning one into the invoice. */
+  proformas?: (BotProforma & { lines: BotLine[] })[];
   /** Sample GST records, for showing the address fill in from a GSTIN. */
   samples: Record<string, PortLookup>;
   /** The customers' price lists, by customer id (only those who have one). */
@@ -162,11 +168,56 @@ export function demoPort(recording: ProformaDemoRecording = rec): ProformaPort {
       };
     },
     async send(st) {
-      const where = [
-        st.sendBy === 'email' || st.sendBy === 'both' ? `by email to ${st.email}` : null,
-        st.sendBy === 'whatsapp' || st.sendBy === 'both' ? `on WhatsApp to ${st.phone}` : null,
-      ].filter(Boolean).join(' and ');
-      return { done: [], problems: [`Nothing is sent from the online demo. On your own company it goes ${where}, with a link to view and download it.`], links: [] };
+      return { done: [], problems: [`Nothing is sent from the online demo. On your own company it goes ${sentWhere(st)}, with a link to view and download it.`], links: [] };
+    },
+
+    // ── A proforma turned into the tax invoice: worked out from its lines, nothing saved ──
+    canInvoice: true,
+    async openProformas() {
+      return (recording.proformas ?? []).map((p) => ({
+        salesOrderId: p.salesOrderId, salesOrderNumber: p.salesOrderNumber, proformaNumber: p.proformaNumber, proformaDate: p.proformaDate,
+        customerId: p.customerId, customerName: p.customerName, totalPaise: p.totalPaise, partlyInvoiced: p.partlyInvoiced,
+      }));
+    },
+    async proforma(id) {
+      const p = recording.proformas?.find((x) => x.salesOrderId === id);
+      return p ? structuredClone(p) : null;
+    },
+    async invoicePreview(st) {
+      const goods = st.lines.some((l) => l.kind === 'goods');
+      return {
+        ...preview(st),
+        title: 'Tax invoice',
+        dueDate: null,
+        adds: [],
+        notes: [
+          ...(goods ? ['The goods go on a new delivery challan, made with the invoice.'] : []),
+          'The sales order is marked Ready for delivery.',
+        ],
+      };
+    },
+    async makeInvoice(st) {
+      const p = preview(st);
+      const goods = st.lines.some((l) => l.kind === 'goods');
+      const fy = recording.lastNumbers.so?.match(/\/(\d{2}-\d{2})\//)?.[1] ?? '26-27';
+      return {
+        invoiceId: 'demo',
+        invoiceNumber: nextNumber(recording.lastNumbers.inv ?? null, `INV/${fy}/0001`),
+        totalPaise: p.totalPaise,
+        heldForApproval: false,
+        challanId: goods ? 'demo' : null,
+        challanNumber: goods ? nextNumber(recording.lastNumbers.dc ?? null, `DC/${fy}/0001`) : null,
+      };
+    },
+    async sendInvoice(st) {
+      return { done: [], problems: [`Nothing is sent from the online demo. On your own company the invoice goes ${sentWhere(st)}, with a link to view, download and pay it.`], links: [] };
     },
   };
+}
+
+function sentWhere(st: { sendBy: string | null; email: string | null; phone: string | null }) {
+  return [
+    st.sendBy === 'email' || st.sendBy === 'both' ? `by email to ${st.email}` : null,
+    st.sendBy === 'whatsapp' || st.sendBy === 'both' ? `on WhatsApp to ${st.phone}` : null,
+  ].filter(Boolean).join(' and ');
 }

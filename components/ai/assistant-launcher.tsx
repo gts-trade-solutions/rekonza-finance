@@ -34,7 +34,8 @@ import { ai, type AiSuggestion } from '@/lib/api/ai';
 import { MC_PER_CREDIT, TRIAL_CREDITS, formatCredits } from '@/lib/billing/catalog';
 import { cn } from '@/lib/utils';
 import { usePermission } from '@/lib/store/hooks';
-import { asksForProforma } from '@/lib/ai/proforma-parse';
+import { asksForInvoice, asksForProforma } from '@/lib/ai/proforma-parse';
+import { INVOICE_SEED } from '@/lib/ai/proforma-bot';
 import { ProformaBot } from './proforma-bot';
 import { AssistantMessage, StreamingMessage, UserMessage } from './messages';
 import { useCredits } from './credits-provider';
@@ -48,6 +49,8 @@ const isPhone = () => window.matchMedia('(max-width: 639.98px)').matches;
 export function AssistantLauncher() {
   const { wallet, setAvailable, topUp, assistantOpen: open, setAssistantOpen: setOpen, proforma, openProforma, closeProforma, finishProforma } = useCredits();
   const canProforma = usePermission('sales', 'create');
+  // Turning a proforma into the tax invoice takes the right to edit sales too, as the order's Ready button does.
+  const canInvoice = usePermission('sales', 'edit');
   /** Asking about the books is on, or an administrator may turn it on. */
   const askOn = !!wallet && wallet.mode !== 'unconfigured' && (wallet.enabled || wallet.canManage);
   const showBot = !!proforma || !askOn;
@@ -155,8 +158,8 @@ export function AssistantLauncher() {
   const send = (raw: string) => {
     const question = raw.trim();
     if (!question || streaming) return;
-    // A proforma to make, not a question about the books: the proforma assistant, free.
-    if (canProforma && asksForProforma(question)) {
+    // A proforma to make, or one to turn into the tax invoice, not a question about the books: the proforma assistant, free.
+    if (canProforma && ((canInvoice && asksForInvoice(question)) || asksForProforma(question))) {
       setInput('');
       openProforma(question);
       return;
@@ -295,6 +298,22 @@ export function AssistantLauncher() {
                       <span className="block text-[13px] font-semibold">Make a proforma invoice</span>
                       <span className="block text-xs leading-snug text-muted-foreground">
                         Nine quick questions: company, GSTIN, product, quantity, discount, then email or WhatsApp. No credits.
+                      </span>
+                    </span>
+                  </button>
+                )}
+                {canProforma && canInvoice && (
+                  <button
+                    type="button"
+                    onClick={() => openProforma(INVOICE_SEED)}
+                    className="flex w-full items-start gap-3 rounded-md border px-3 py-2.5 text-left transition-colors hover:border-primary/60 hover:bg-primary/10"
+                    data-slot="ai-panel-proforma-invoice"
+                  >
+                    <FileText className="mt-0.5 size-4 shrink-0 text-primary" />
+                    <span>
+                      <span className="block text-[13px] font-semibold">Turn a proforma into the tax invoice</span>
+                      <span className="block text-xs leading-snug text-muted-foreground">
+                        Pick the proforma, check the invoice, then email or WhatsApp it. No credits.
                       </span>
                     </span>
                   </button>

@@ -35,6 +35,7 @@ import { formatINRCompact, toRupees } from '@/lib/money';
 import { downloadCsv, downloadJson } from '@/components/shared/report-shell';
 import { api, gst, invoices as invoiceApi, type InvoiceListItem, type InvoiceListResponse } from '@/lib/api/client';
 import { useApi, useApiAction } from '@/lib/api/use-api';
+import { useAssistantMade } from '@/components/ai/credits-provider';
 
 // Three statuses an issued invoice can have; drafts and cancelled ones apart.
 const FILTERS = ['all', 'unpaid', 'partially_paid', 'paid', 'draft', 'void'] as const;
@@ -85,7 +86,9 @@ export default function InvoicesPage() {
   };
 
   // Refetched whenever the filter or the period changes, because both are
-  // applied by the database rather than in the browser.
+  // applied by the database rather than in the browser; and after the proforma
+  // assistant makes an invoice from the panel.
+  const made = useAssistantMade();
   const state = useApi<InvoiceListResponse>(
     () =>
       invoiceApi.list({
@@ -94,12 +97,12 @@ export default function InvoicesPage() {
         to: range.mode === 'all' ? undefined : range.to,
         limit: 500,
       }),
-    [filter, range.from, range.to, range.mode],
+    [filter, range.from, range.to, range.mode, made],
   );
 
   // Zoho's payment summary describes everything still owed, whatever view the
   // list is showing, so it reads every open invoice on its own.
-  const open = useApi(() => invoiceApi.list({ open: true, limit: 500 }), []);
+  const open = useApi(() => invoiceApi.list({ open: true, limit: 500 }), [made]);
 
   const send = useApiAction(invoiceApi.send);
   const mail = useApi(() => api.get<{ configured: boolean }>('/api/email'), []);

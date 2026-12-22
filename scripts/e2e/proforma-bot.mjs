@@ -10,7 +10,14 @@
 //     refused first), its address, a product, quantity and discount in one
 //     answer, the totals worked out here and compared, WhatsApp to a typed
 //     number, the new customer on file;
-//   - a sales user makes one; a viewer sees no button and is refused by the API.
+//   - the proforma turned into the tax invoice: Sales Orders → "Invoice a
+//     proforma with AI", its PI number typed, the invoice at the proforma's
+//     total, WhatsApp; the invoice, the order at Ready for delivery, its
+//     challan, the link opening signed out, the proforma no longer offered;
+//     on the AI page, "convert PI/… to invoice" typed;
+//   - a sales user makes one and invoices it, and sees only their own; a staff
+//     user may make proformas but not invoice them; a viewer sees no button and
+//     is refused by the API.
 //
 // With DEMO=1, against the online demo build (DEMO_SNAPSHOT=1): the same
 // questions on the recording, nothing saved or sent.
@@ -257,9 +264,80 @@ try {
     await stranger.close();
     const masters = (await admin.api('GET', '/api/masters')).body;
     ok('the new service is in Items, SAC 998714, ₹750', masters.items.some((i) => i.name === service && i.hsnSac === '998714'), JSON.stringify(masters.items.find((i) => i.name === service) ?? null).slice(0, 160));
+
+    // ── 1b. That proforma becomes the tax invoice. ─────────────────────────────
+    await admin.go('/sales/sales-orders');
+    ok('Sales Orders has "Invoice a proforma with AI"', await page.locator('[data-slot="doc-proforma-invoice-ai"]').count() === 1);
+    await page.locator('[data-slot="doc-proforma-invoice-ai"]').click();
+    const bi = driver(page, '[data-slot="ai-panel"]');
+    await bi.expect('it opens on the open proformas', 'inv-pick');
+    ok('step 1 of 3', /Tax invoice from a proforma · step 1 of 3/.test(await bi.progress()), await bi.progress());
+    const listed = await bi.options('pi:');
+    ok('the proforma just made is offered first', listed[0]?.text.includes(pi), listed.map((o) => o.text.split('\n')[0]).slice(0, 3).join(', '));
+    s = await bi.say(pi.toLowerCase());
+    ok('its number typed → the invoice to check', s === 'inv-review', s);
+    const inv = bi.bot.locator('[data-slot="proforma-preview"][data-kind="invoice"]').last();
+    const invText = await inv.innerText();
+    ok('a Tax invoice with both lines, due on the customer\'s terms', /Tax invoice/i.test(invText) && invText.includes(stockedItem.name) && invText.includes(service) && /due \d{2}\/\d{2}\/\d{4}/i.test(invText), invText.slice(0, 200).replace(/\s+/g, ' '));
+    ok('at the proforma\'s total', (await bi.bot.locator('[data-slot="proforma-total"]').last().innerText()) === total, total);
+    ok('the goods go on a delivery challan; the order is marked ready', /delivery challan \(DC/.test(invText) && /Ready for delivery/.test(invText));
+    ok('more than in stock: the invoice says it goes below zero', /goes below zero in stock with this invoice/.test(invText), invText.match(/[^\n]*below zero[^\n]*/)?.[0]);
+    await bi.pick('inv:ok');
+    await bi.expect('Make the tax invoice → how to send it', 'inv-send');
+    s = await bi.pick('send:whatsapp');
+    ok('the number on file: made at once', s === 'inv-done', s);
+    const invCard = await bi.bot.locator('[data-slot="proforma-invoiced"]').last().innerText();
+    const invNumber = invCard.match(/INV\/[\w-]+\/\d+/)?.[0];
+    const dcNumber = invCard.match(/DC\/[\w-]+\/\d+/)?.[0];
+    ok('the card names the invoice, the proforma and the challan', !!invNumber && !!dcNumber && invCard.includes(pi), invCard.replace(/\s+/g, ' '));
+    ok('progress says the invoice is made', /Tax invoice made/.test(await bi.progress()));
+    const invLinks = await bi.bot.locator('[data-slot="proforma-links"] a').evaluateAll((els) => els.map((e) => ({ text: e.innerText.trim(), href: e.getAttribute('href') })));
+    const invWa = invLinks.find((l) => /WhatsApp/.test(l.text));
+    ok('WhatsApp: the invoice, its due date and its own link', !!invWa && new RegExp(`tax invoice ${invNumber.replace(/\//g, '\\/')} for ₹.*due by .*\\/share\\/`).test(decodeURIComponent(invWa.href)), decodeURIComponent(invWa?.href ?? '').slice(0, 160));
+    const openInv = invLinks.find((l) => l.text === 'Open the invoice');
+    ok('Open the invoice → its print', /^\/sales\/invoices\/\d+\/print$/.test(openInv?.href ?? ''), openInv?.href);
+    ok('the challan is linked', invLinks.some((l) => l.text === `Delivery challan ${dcNumber}` && /^\/sales\/challans\/\d+$/.test(l.href)));
+    const invId = openInv.href.match(/invoices\/(\d+)/)[1];
+    const detail = JSON.stringify((await admin.api('GET', `/api/invoices/${invId}`)).body ?? {});
+    const totalPaise = Math.round(Number(total.replace(/[^\d.]/g, '')) * 100);
+    ok('the invoice is on file: sent, at that total', detail.includes(`"number":"${invNumber}"`) && detail.includes('"status":"sent"') && detail.includes(`"totalPaise":${totalPaise}`), detail.slice(0, 200));
+    await admin.go(`/sales/sales-orders/${soId}`);
+    await page.getByText('Details', { exact: true }).first().click();
+    await page.waitForTimeout(500);
+    ok('the sales order is now Ready for delivery', /Stage\s*Ready for delivery/i.test(await page.locator('main').innerText()));
+    const invShare = decodeURIComponent(invWa.href).match(/https?:\/\/\S+\/share\/[\w-]+/)?.[0];
+    const stranger2 = await browser.newContext();
+    const sp2 = await stranger2.newPage();
+    await sp2.goto(invShare.replace(/^https?:\/\/[^/]+/, BASE), { waitUntil: 'domcontentloaded', timeout: 120000 });
+    await sp2.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
+    ok('the WhatsApp link opens the tax invoice, signed out', (await sp2.locator('body').innerText()).includes(invNumber), invShare);
+    await stranger2.close();
+    const again = (await admin.api('POST', '/api/ai/proforma', { answer: { text: `convert ${pi} to invoice` } })).body;
+    ok('asked for again, it is no longer open', again?.state?.step === 'inv-pick' && !JSON.stringify(again.messages).includes(`"pi:${soId}"`), again?.messages?.map((m) => m.text).join(' | ').slice(0, 200));
+  }
+  if (DEMO) {
+    // The demo: the proforma just made, worked out as its invoice; nothing saved.
+    await b.pick('inv:this');
+    await b.expect('"Make the tax invoice from it now" → the invoice to check', 'inv-review');
+    await b.bot.getByRole('button', { name: 'Close' }).click();
+    await page.locator('[data-slot="ai-launcher"]').click();
+    await b.expect('closed part way through the invoice and opened again: still there', 'inv-review');
+    ok('at the proforma\'s total', (await b.bot.locator('[data-slot="proforma-total"]').last().innerText()) === total, total);
+    await b.pick('inv:ok');
+    s = await b.pick('send:none');
+    ok('made on the demo: nothing saved, said so', s === 'inv-done' && (await b.latest()).some((m) => /online demo, so nothing was saved or sent/.test(m.text)), s);
+    const card = await b.bot.locator('[data-slot="proforma-invoiced"]').last().innerText();
+    const next = (n) => n.replace(/(\d+)$/, (d) => String(Number(d) + 1).padStart(d.length, '0'));
+    ok('named as the next invoice and challan', card.includes(`Would be Tax invoice ${next(recording.lastNumbers.inv)}`) && card.includes(next(recording.lastNumbers.dc)), card.replace(/\s+/g, ' '));
+    await b.bot.getByRole('button', { name: 'Close' }).click();
+    await page.locator('[data-slot="doc-proforma-invoice-ai"]').click();
+    const bd = driver(page, '[data-slot="ai-panel"]');
+    await bd.expect('"Invoice a proforma with AI" on the demo → the list', 'inv-pick');
+    ok('the sample company has none open: said, with a way to make one', (await bd.latest()).some((m) => /no open proforma yet/.test(m.text)) && (await bd.options('restart')).length === 1);
   }
 
   // ── 2. A new company by GSTIN, typed answers. ──────────────────────────────
+  let pi2 = null;
   const company = `Kaveri Test ${tag}`;
   await admin.go('/ai');
   let b2;
@@ -313,11 +391,41 @@ try {
     const masters = (await admin.api('GET', '/api/masters')).body;
     const c = masters.contacts.find((x) => x.name === company || x.displayName === company);
     ok('the new customer is on file with the GSTIN', !!c && c.gstin === GSTIN, JSON.stringify(c ?? null).slice(0, 200));
+
+    // Its invoice, asked for in so many words on the AI page.
+    pi2 = (await b2.bot.locator('[data-slot="proforma-done"]').last().innerText()).match(/PI\/[\w-]+\/\d+/)?.[0];
+    await admin.go('/ai');
+    let b4;
+    if (await page.locator('[data-slot="ai-input"]').count()) {
+      await page.locator('[data-slot="ai-input"]').fill(`convert ${pi2} to invoice`);
+      await page.locator('[data-slot="ai-input"]').press('Enter');
+      b4 = driver(page, 'main');
+      s = await b4.step();
+      ok(`"convert ${pi2} to invoice" typed on the AI page → that invoice`, s === 'inv-review', s);
+    } else {
+      await page.locator('[data-slot="ai-proforma-invoice"]').click();
+      b4 = driver(page, 'main');
+      s = await b4.say(pi2);
+      ok('the AI page\'s "Turn a proforma into the tax invoice", its number typed → that invoice', s === 'inv-review', s);
+    }
+    ok('the invoice is the proforma\'s total', (await b4.bot.locator('[data-slot="proforma-total"]').last().innerText()) === total2, total2);
+    s = await b4.say('yes');
+    ok('"yes" → send', s === 'inv-send', s);
+    s = await b4.pick('send:none');
+    ok('made, not sent', s === 'inv-done' && /INV\//.test(await b4.bot.locator('[data-slot="proforma-invoiced"]').last().innerText()), s);
   }
   await admin.ctx.close();
 
   // ── 3. Roles. ──────────────────────────────────────────────────────────────
   if (!DEMO) {
+    // The admin leaves a proforma open (through the assistant's API), so a sales user's list can be seen to leave it out.
+    const adm = await session('arun');
+    let at = (await adm.api('POST', '/api/ai/proforma', { answer: { text: 'make a proforma for apex motors' } })).body;
+    for (const answer of [{ text: `${word} 1 nos` }, { choice: 'disc:none' }, { choice: 'more:no' }, { choice: 'review:ok' }, { choice: 'send:none' }]) {
+      at = (await adm.api('POST', '/api/ai/proforma', { state: at.state, answer })).body;
+    }
+    const adminOpen = at?.state?.result;
+    ok('the admin has a proforma open', at?.state?.step === 'done' && !!adminOpen, at?.state?.step);
     const sales = await session('vikram');
     await sales.go('/sales/sales-orders');
     ok('a sales user has the button', await sales.page.locator('[data-slot="doc-proforma-ai"]').count() === 1);
@@ -330,14 +438,71 @@ try {
     await b3.pick('review:ok');
     s = await b3.pick('send:none');
     ok('a sales user makes one, not sent', s === 'done', s);
+    const madeCard = await b3.bot.locator('[data-slot="proforma-done"]').last().innerText();
+    const pi3 = madeCard.match(/PI\/[\w-]+\/\d+/)?.[0];
+    const so3 = madeCard.match(/SO\/[\w-]+\/\d+/)?.[0];
+    // Its invoice in the same panel; closed part way, the conversation is kept.
+    await b3.pick('inv:this');
+    await b3.expect('"Make the tax invoice from it now" → the invoice to check', 'inv-review');
+    await b3.bot.getByRole('button', { name: 'Close' }).click();
+    await sales.page.locator('[data-slot="ai-launcher"]').click();
+    await b3.expect('closed part way through the invoice and opened again: still there', 'inv-review');
+    await b3.pick('inv:ok');
+    s = await b3.pick('send:none');
+    ok('their own proforma turned into the invoice', s === 'inv-done', s);
+    // The list behind fetches again: the order is invoiced, without a reload.
+    const rowOf = (n) => sales.page.locator('table tbody tr', { hasText: n }).first();
+    await sales.page.waitForFunction((n) => [...document.querySelectorAll('table tbody tr')].some((tr) => tr.textContent.includes(n) && /invoiced|ready/i.test(tr.textContent)), so3, { timeout: 20000 }).catch(() => {});
+    ok('the Sales Orders list behind shows it invoiced, without a reload', /invoiced|ready/i.test(await rowOf(so3).innerText().catch(() => '')), (await rowOf(so3).innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 160));
     await b3.bot.getByRole('button', { name: 'Close' }).click();
     await sales.page.locator('[data-slot="doc-proforma-ai"]').click();
     await b3.expect('once made and closed, the button starts a new proforma', 'company');
+    // Another one, for the list of their own.
+    await b3.say('apex motors');
+    await b3.say(`${word} 1 nos`);
+    await b3.pick('disc:none');
+    await b3.pick('more:no');
+    await b3.pick('review:ok');
+    s = await b3.pick('send:none');
+    const pi3b = (await b3.bot.locator('[data-slot="proforma-done"]').last().innerText()).match(/PI\/[\w-]+\/\d+/)?.[0];
+    ok('a second one made', s === 'done' && !!pi3b, pi3b);
+    await b3.bot.getByRole('button', { name: 'Close' }).click();
+    ok('a sales user may invoice a proforma', await sales.page.locator('[data-slot="doc-proforma-invoice-ai"]').count() === 1);
+    await sales.page.locator('[data-slot="doc-proforma-invoice-ai"]').click();
+    await b3.expect('→ their open proformas', 'inv-pick');
+    const theirs = await b3.options('pi:');
+    // Vikram sees only his own records (own-records): his proforma, not the admin's.
+    // (PI numbers run per branch, so another branch's PI/26-27/0002 can share the number: counted, not matched by text.
+    // Whose records are whose is proven in scripts/tests/proforma-bot.test.ts.)
+    ok('only their own open proforma is offered: not the admin\'s, nor theirs invoiced already', theirs.length === 1 && theirs[0].text.includes(pi3b) && !theirs.some((o) => o.id === `pi:${adminOpen?.salesOrderId}`), theirs.map((o) => `${o.id} ${o.text.split('\n')[0]}`).join(', '));
+    await b3.pick(theirs.find((o) => o.text.includes(pi3b)).id);
+    await b3.pick('inv:ok');
+    s = await b3.pick('send:none');
+    ok('a sales user turns their proforma into the invoice', s === 'inv-done', s);
     await sales.ctx.close();
+
+    // Suresh is staff on the book's custom Storekeeper role, which has no Sales at all: for this
+    // check he is on the plain staff role (Sales: view and create), and is put back after.
+    const suresh = (await adm.api('GET', '/api/settings/users')).body.users.find((u) => u.email === 'suresh@raceautospares.in');
+    const plain = await adm.api('POST', '/api/settings/users', { action: 'update', id: suresh.id, role: 'staff', customRoleId: null });
+    ok('a staff user, on the plain staff role for this check', plain.status === 200, String(plain.status));
+    try {
+      const staff = await session('suresh');
+      await staff.go('/sales/sales-orders');
+      ok('a staff user may make proformas', await staff.page.locator('[data-slot="doc-proforma-ai"]').count() === 1);
+      ok('but has no invoice button (no right to edit sales)', await staff.page.locator('[data-slot="doc-proforma-invoice-ai"]').count() === 0);
+      const asked = (await staff.api('POST', '/api/ai/proforma', { answer: { text: `convert ${pi3} to invoice` } })).body;
+      ok('asked by typing, told why, and left at question 1', asked?.state?.step === 'company' && asked.messages.some((m) => m.tone === 'warn' && /needs the right to edit sales/.test(m.text)), asked?.messages?.[0]?.text?.slice(0, 120));
+      await staff.ctx.close();
+    } finally {
+      const back = await adm.api('POST', '/api/settings/users', { action: 'update', id: suresh.id, role: suresh.role, customRoleId: suresh.customRoleId });
+      ok('and put back on their own role', back.status === 200, String(back.status));
+      await adm.ctx.close();
+    }
 
     const viewer = await session('deepa');
     await viewer.go('/sales/sales-orders');
-    ok('a viewer has no button', await viewer.page.locator('[data-slot="doc-proforma-ai"]').count() === 0);
+    ok('a viewer has no button', await viewer.page.locator('[data-slot="doc-proforma-ai"]').count() === 0 && await viewer.page.locator('[data-slot="doc-proforma-invoice-ai"]').count() === 0);
     const refused = await viewer.api('POST', '/api/ai/proforma', {});
     ok('and the API refuses a viewer', refused.status === 403, String(refused.status));
     await viewer.ctx.close();
