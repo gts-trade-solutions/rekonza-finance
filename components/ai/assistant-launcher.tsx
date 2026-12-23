@@ -34,7 +34,7 @@ import { ai, type AiSuggestion } from '@/lib/api/ai';
 import { MC_PER_CREDIT, TRIAL_CREDITS, formatCredits } from '@/lib/billing/catalog';
 import { cn } from '@/lib/utils';
 import { usePermission } from '@/lib/store/hooks';
-import { asksForInvoice, asksForProforma } from '@/lib/ai/proforma-parse';
+import { asksForInvoice, asksForProforma, asksToEdit } from '@/lib/ai/proforma-parse';
 import { INVOICE_SEED } from '@/lib/ai/proforma-bot';
 import { ProformaBot } from './proforma-bot';
 import { AssistantMessage, StreamingMessage, UserMessage } from './messages';
@@ -158,8 +158,8 @@ export function AssistantLauncher() {
   const send = (raw: string) => {
     const question = raw.trim();
     if (!question || streaming) return;
-    // A proforma to make, or one to turn into the tax invoice, not a question about the books: the proforma assistant, free.
-    if (canProforma && ((canInvoice && asksForInvoice(question)) || asksForProforma(question))) {
+    // A proforma to make, to change or to turn into the tax invoice, not a question about the books: the proforma assistant, free.
+    if (canProforma && ((canInvoice && (asksForInvoice(question) || asksToEdit(question)?.proforma)) || asksForProforma(question))) {
       setInput('');
       openProforma(question);
       return;

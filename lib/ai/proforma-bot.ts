@@ -28,6 +28,11 @@
 // which raises the invoice — and the delivery challan for the goods — as the
 // sales order's own Ready button does (services/order-stages.ts).
 //
+// A proforma made already is changed the same way (editOf): the one just made,
+// or one picked from the list. It opens at its items, the same questions change
+// them, and Save changes rewrites it in place, as the sales order's Edit does —
+// the same PI number, date and sales order — then sends it again if asked.
+//
 // No server imports: the screen and the tests use it too.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -39,6 +44,8 @@ export const BOT_STEPS = [
   'qty', 'discount', 'more', 'review', 'change', 'send', 'email', 'phone', 'done',
   // A proforma turned into the tax invoice.
   'inv-pick', 'inv-review', 'inv-send', 'inv-email', 'inv-phone', 'inv-done',
+  // A proforma made already, changed: which one, and why when the company asks a reason for each change.
+  'edit-pick', 'edit-reason',
 ] as const;
 export type BotStep = (typeof BOT_STEPS)[number];
 
@@ -138,11 +145,17 @@ export const BotLineSchema = z.object({
   inStock: z.number().nullable(),
   /** Exempt, nil-rated or non-GST: a new product on a bill of supply is saved to Items as that. */
   taxPref: z.enum(TAX_PREFS).optional(),
+  /** A line with no item, as a proforma being changed has it (typed on the order form): kept as text, not added to Items. */
+  free: z.boolean().optional(),
 });
 export type BotLine = z.infer<typeof BotLineSchema>;
 
 /** The line being put together: a product chosen, its quantity and discount still to come. */
-export const BotDraftSchema = BotLineSchema.partial().extend({ kind: z.enum(['goods', 'service']) });
+export const BotDraftSchema = BotLineSchema.partial().extend({
+  kind: z.enum(['goods', 'service']),
+  /** A line being changed: its quantity and discount before, offered to keep. */
+  was: z.object({ qty: z.number().positive().max(1e9), discountPct: z.number().min(0).max(100), discountLabel: s(40) }).optional(),
+});
 export type BotDraft = z.infer<typeof BotDraftSchema>;
 
 export const BotStateSchema = z.object({
@@ -172,6 +185,27 @@ export const BotStateSchema = z.object({
     proformaNumber: z.string(),
     totalPaise: z.number().int(),
   }).nullable(),
+  /** A proforma made already, being changed: saved over in place, its number and date kept. */
+  editOf: z.object({
+    salesOrderId: z.string().max(20),
+    salesOrderNumber: z.string().max(50),
+    proformaNumber: z.string().max(50),
+    /** Its total before the change, to say what the change did to it. */
+    totalPaise: z.number().int(),
+    /** Opened from the end of the conversation that made it (not the list): a cancel goes back there. */
+    fromDone: z.boolean(),
+    /** It as it was opened, put back if the change is cancelled. */
+    was: z.object({
+      customer: BotCustomerSchema,
+      lines: z.array(BotLineSchema).max(50),
+      invoiceType: z.enum(INVOICE_TYPES).nullable(),
+      exportWithTax: z.boolean().nullable(),
+    }),
+  }).nullable().default(null),
+  /** Why it is being changed, when the company keeps a reason for every change (Settings → Controls). */
+  reason: s(500).default(null),
+  /** How many times this conversation has saved changes to its proforma: a send after each is its own. */
+  revision: z.number().int().min(0).max(1000).default(0),
   /** The proforma being turned into the tax invoice. */
   source: z.object({
     salesOrderId: z.string().max(20),
@@ -287,6 +321,9 @@ export type BotCard =
       totalPaise: number;
       sent: string[];
       demo: boolean;
+      /** Changed, not made: the same proforma saved over, and its total before. */
+      edited?: boolean;
+      wasTotalPaise?: number;
     }
   | {
       type: 'invoiced';

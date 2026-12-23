@@ -21,7 +21,15 @@ import 'server-only';
 // is left on the order, at its prices and discounts, and the delivery challan
 // for its goods. Its preview is that, made and rolled back, the same way. It
 // takes the right to edit sales, as that button does, and someone who sees
-// only their own records sees and invoices only their own proformas.
+// only their own records sees and invoices only their own proformas — and
+// only those of the branches they may act in, as every screen keeps them.
+//
+// A proforma changed is saved through updateSalesDocument, as the sales
+// order's Edit saves it: the same row, number, date and PI number, every
+// field the assistant does not ask about kept as it was, refused once
+// anything on it is invoiced or delivered, and logged old → new with the
+// reason for it when the company asks one. Its preview is that edit, made
+// and rolled back.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { sql } from 'kysely';
@@ -40,11 +48,13 @@ import { isHsnDigits } from '../../tax/hsn';
 import { CreateInput as ContactCreateInput, checkGstin, duplicates, toRow } from '../contact-input';
 import { ItemInput } from '../services/item-input';
 import { checkNewItem, insertItem } from '../services/item-checks';
-import { createSalesOrder } from '../services/sales-documents';
+import { createSalesOrder, updateSalesDocument, type CreateSalesOrderInput } from '../services/sales-documents';
 import { tradeProfile } from '../services/trade-profile';
 import { markInvoiceSent } from '../services/sales';
 import { raiseProforma, setOrderStage } from '../services/order-stages';
 import { getPolicies } from '../services/org-settings';
+import { editAfterSendingAllowed } from '../services/doc-preferences';
+import { allowedBranchIds } from '../auth/branches';
 import { indiaToday } from '../services/held-journals';
 import { searchHsnCodes } from '../services/hsn-search';
 import { stockPosition } from '../reports/stock';
@@ -56,7 +66,7 @@ import { ownedBy } from '../own-records';
 import { lookupGstin } from '../integrations/gst/returns-service';
 import { companyLookups } from '../integrations/lookup-allowance';
 import { findEmail, whatsappDigits } from '../../ai/proforma-parse';
-import { invoiceTypeLabel, typeOfTreatment, type BotCustomer, type BotPreview, type BotProforma, type BotState, type TaxPref } from '../../ai/proforma-bot';
+import { BotLineSchema, invoiceTypeLabel, typeOfTreatment, type BotCustomer, type BotLine, type BotPreview, type BotProforma, type BotState, type TaxPref } from '../../ai/proforma-bot';
 import { taxLabelOf, type CustomerPrices, type PortCreated, type PortCustomer, type PortInvoiced, type PortItem, type PortLookup, type PortSent, type ProformaPort } from './proforma-turn';
 
 export interface LiveContext {
@@ -65,6 +75,8 @@ export interface LiveContext {
   userName: string;
   role: RoleName;
   branchId: number;
+  /** Their home branch, for the branches they may act in; read from their user when left out. */
+  homeBranchId?: number | null;
   /** For the IP in the audit trail, and the site's address in links. */
   req?: Request;
   ip?: string | null;
@@ -108,6 +120,8 @@ async function dryRun<T>(fn: (trx: Trx) => Promise<T>): Promise<T> {
 type Made = { at: number; fp: string; created: Promise<PortCreated> };
 const made = (globalThis as { __rekonzaProformaMade2?: Map<string, Made> }).__rekonzaProformaMade2 ??= new Map();
 const KEEP_MS = 30 * 60_000;
+/** The same for a change saved: one per conversation, proforma and save, with what was in it. */
+const edited = (globalThis as { __rekonzaProformaEdited?: Map<string, Made> }).__rekonzaProformaEdited ??= new Map();
 /** The same for the tax invoice made from a proforma: one per conversation and proforma. */
 const invoiced = (globalThis as { __rekonzaProformaInvoiced?: Map<string, { at: number; made: Promise<PortInvoiced> }> }).__rekonzaProformaInvoiced ??= new Map();
 /**
@@ -136,7 +150,7 @@ async function orderRow(ex: Executor, orgId: number, id: number) {
 /** What a proforma holds: its customer and lines, as a short hash. */
 function fingerprint(st: BotState) {
   const c = st.customer;
-  const lines = st.lines.map((l) => [l.itemId, l.itemId ? null : l.name, l.qty, l.ratePaise, l.discountPct, l.gstRatePct, l.hsnSac, l.uqc, l.taxPref ?? null]);
+  const lines = st.lines.map((l) => [l.itemId, l.itemId ? null : l.name, l.qty, l.ratePaise, l.discountPct, l.gstRatePct, l.hsnSac, l.uqc, l.taxPref ?? null, l.free ?? false]);
   return createHash('sha256').update(JSON.stringify([
     c?.id ?? null, c?.id ? null : [c?.name, c?.gstin, c?.stateCode, c?.address, c?.country ?? null], lines, st.invoiceType, st.exportWithTax,
   ])).digest('base64url');
@@ -159,12 +173,18 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
   const { orgId } = ctx;
   const today = indiaToday();
 
-  const [org, chosen, policies, trade] = await Promise.all([
+  const home = ctx.homeBranchId !== undefined ? ctx.homeBranchId
+    : (await ex.selectFrom('users').select('home_branch_id').where('id', '=', ctx.userId).where('org_id', '=', orgId).executeTakeFirst())?.home_branch_id ?? null;
+  const [org, chosen, policies, trade, branchIds, ordersEditable] = await Promise.all([
     ex.selectFrom('organizations').select('name').where('id', '=', orgId).executeTakeFirst(),
     ex.selectFrom('branches').select(['id', 'state_code']).where('id', '=', ctx.branchId).where('org_id', '=', orgId).executeTakeFirst(),
     getPolicies(ex, orgId),
     tradeProfile(ex, orgId),
+    // The branches this person may act in (auth/branches.ts): a proforma of another is not theirs to change or invoice.
+    allowedBranchIds({ userId: ctx.userId, orgId, role: ctx.role, homeBranchId: home }, ex),
+    editAfterSendingAllowed(ex, orgId, 'sales_order'),
   ]);
+  const mine = [...branchIds];
   // Someone with no branch of their own (home branch Primary, kept as none) works in the primary one.
   const branch = chosen ?? await ex.selectFrom('branches').select(['id', 'state_code']).where('org_id', '=', orgId).where('is_primary', '=', 1).executeTakeFirst();
   if (!branch) throw notFound('Your branch could not be found. Pick one from the branch menu.');
@@ -273,6 +293,11 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
         lineItemIds.push(Number(l.itemId));
         continue;
       }
+      // A line typed on the order with no item stays one: its text, not a new product.
+      if (l.free) {
+        lineItemIds.push(null);
+        continue;
+      }
       const key = `${l.kind}:${l.name.toLowerCase()}`;
       const already = madeNow.get(key) ?? (await trx.selectFrom('items').select('id').where('org_id', '=', orgId).where('is_archived', '=', 0)
         .where('kind', '=', l.kind).where('name', '=', l.name).executeTakeFirst())?.id;
@@ -295,26 +320,94 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       if (keep) await audit({ trx, action: 'create', targetType: 'item', targetId: id, targetLabel: l.name, detail: `Added ${l.kind} "${l.name}" (proforma assistant)` });
     }
 
+    // The type asked first: an export's IGST as chosen (true paid, false under the LUT), a bill of supply's no tax.
+    const taxed = {
+      ...(c.treatment === 'overseas' && st.exportWithTax !== null ? { exportFromSource: st.exportWithTax } : {}),
+      billOfSupply: st.invoiceType === 'bos',
+    };
+    const lines = st.lines.map((l, i) => ({
+      itemId: lineItemIds[i], hsnSac: l.hsnSac, qty: l.qty, uqc: l.uqc,
+      ratePaise: l.ratePaise, discountPct: l.discountPct, gstRatePct: l.gstRatePct,
+      // A proforma changed keeps each line's own wording; a new one takes the item's name.
+      ...(st.editOf || l.free ? { description: l.name } : {}),
+    }));
+    if (st.editOf) {
+      const so = await saveOver(trx, st, customerId, { ...taxed, lines });
+      return { customerId, addedCustomer, addedItems, so };
+    }
     const so = await createSalesOrder(trx, orgId, ctx.userId, {
       branchId: branch!.id,
       customerId,
       date: today,
       placeOfSupply: c.stateCode ?? undefined,
       status: 'open',
-      // The type asked first: an export's IGST as chosen (true paid, false under the LUT), a bill of supply's no tax.
-      ...(c.treatment === 'overseas' && st.exportWithTax !== null ? { exportFromSource: st.exportWithTax } : {}),
-      billOfSupply: st.invoiceType === 'bos',
-      lines: st.lines.map((l, i) => ({
-        itemId: lineItemIds[i], hsnSac: l.hsnSac, qty: l.qty, uqc: l.uqc,
-        ratePaise: l.ratePaise, discountPct: l.discountPct, gstRatePct: l.gstRatePct,
-      })),
+      ...taxed,
+      lines,
     });
     return { customerId, addedCustomer, addedItems, so };
   }
 
+  /**
+   * A proforma changed: the order rewritten in place by the sales order's own
+   * Edit (updateSalesDocument), which refuses it once anything on it is
+   * invoiced or delivered, or when Sales Order Preferences keep confirmed
+   * orders as they are. Only what the assistant asks about changes: its date,
+   * branch, notes, terms, reference, salesperson, shipping and the rest are
+   * carried over as they are, and so is its place of supply for the same
+   * customer. Its PI number, date and stage are not the edit's to touch.
+   */
+  async function saveOver(trx: Trx, st: BotState, customerId: number, part: Pick<CreateSalesOrderInput, 'lines' | 'billOfSupply' | 'exportFromSource'>) {
+    const e = st.editOf!;
+    if (!canEdit) throw forbidden(NO_EDIT);
+    const id = Number(e.salesOrderId);
+    // Still an open proforma of this company's, and this person's to change (own records).
+    const open = Number.isInteger(id) && id > 0 ? await proformasQ(trx).where('s.id', '=', id).executeTakeFirst() : null;
+    if (!open) throw conflict(`${e.proformaNumber} can't be changed any more: it may be invoiced, ready for delivery or cancelled already.`);
+    const problem = await editProblem(trx, id, open.proforma_number ?? open.number, open.number);
+    if (problem) throw conflict(problem);
+    const so = await trx.selectFrom('sales_orders')
+      .select(['total', 'branch_id', 'customer_id', 'order_date', 'expected_ship_date', 'place_of_supply', 'notes', 'reference_number', 'terms', 'shipping_charge', 'adjustment', 'adjustment_label', 'reverse_charge', 'salesperson_id', 'payment_terms', 'delivery_method'])
+      .where('id', '=', id).where('org_id', '=', orgId).executeTakeFirstOrThrow();
+    const same = so.customer_id === customerId;
+    const saved = await updateSalesDocument(trx, orgId, ctx.userId, id, {
+      kind: 'sales-order',
+      input: {
+        branchId: so.branch_id,
+        customerId,
+        date: String(so.order_date).slice(0, 10),
+        expectedShipDate: so.expected_ship_date ? String(so.expected_ship_date).slice(0, 10) : null,
+        // Set on the order for this customer (shipped to another state, say): kept while they stay the customer.
+        placeOfSupply: same ? so.place_of_supply : st.customer!.stateCode ?? undefined,
+        notes: so.notes,
+        referenceNumber: so.reference_number,
+        terms: so.terms,
+        shippingChargePaise: toPaiseFromSql(so.shipping_charge as string),
+        adjustmentPaise: toPaiseFromSql(so.adjustment as string),
+        adjustmentLabel: so.adjustment_label,
+        // Reverse charge is the buyer's: kept for the same customer, and never on a bill of supply.
+        reverseCharge: same && !part.billOfSupply && Number(so.reverse_charge) === 1,
+        salespersonId: so.salesperson_id,
+        paymentTerms: so.payment_terms,
+        deliveryMethod: so.delivery_method,
+        ...part,
+      },
+    });
+    return { ...saved, wasTotalPaise: toPaiseFromSql(so.total as string) };
+  }
+
+  /**
+   * What the sales order's Edit would undo on a proforma's order without
+   * refusing it: quantities cancelled on it (Cancel Items), which rewriting its
+   * lines would bring back. Said, and changed on the order itself.
+   */
+  async function editProblem(q: Executor, id: number, pi: string, so: string): Promise<string | null> {
+    const cancelled = await q.selectFrom('sales_order_lines').select('id').where('sales_order_id', '=', id).where('qty_cancelled', '>', '0').executeTakeFirst();
+    return cancelled ? `Part of ${pi} was cancelled on its sales order, and changing it here would bring that back. Change it on sales order ${so} instead.` : null;
+  }
+
   async function readPreview(trx: Trx, st: BotState, b: Awaited<ReturnType<typeof build>>): Promise<BotPreview> {
     const head = await trx.selectFrom('sales_orders')
-      .select(['subtotal', 'cgst', 'sgst', 'igst', 'cess', 'total', 'place_of_supply', 'supply_type', 'shipping_charge', 'adjustment', 'bill_of_supply'])
+      .select(['subtotal', 'cgst', 'sgst', 'igst', 'cess', 'total', 'place_of_supply', 'supply_type', 'shipping_charge', 'adjustment', 'adjustment_label', 'bill_of_supply', 'order_date', 'proforma_date'])
       .where('id', '=', b.so.id).executeTakeFirstOrThrow();
     const lines = await trx.selectFrom('sales_order_lines')
       .select(['description', 'hsn_sac', 'qty', 'uqc', 'rate', 'discount_pct', 'gst_rate_pct', 'taxable', 'cgst', 'sgst', 'igst', 'cess', 'line_total', 'item_id'])
@@ -337,13 +430,19 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
           hsnSac: l.hsn_sac, qty: Number(l.qty), uqc: l.uqc ?? st.lines[i]?.uqc ?? '', ratePaise: p(l.rate),
           discountPct: Number(l.discount_pct), discountPaise: gross - p(l.taxable), taxablePaise: p(l.taxable),
           gstRatePct: Number(l.gst_rate_pct), taxPaise: p(l.cgst) + p(l.sgst) + p(l.igst) + p(l.cess), totalPaise: p(l.line_total),
-          isNew: !st.lines[i]?.itemId,
+          isNew: !st.lines[i]?.itemId && !st.lines[i]?.free,
         };
       }),
       subtotalPaise: p(head.subtotal), cgstPaise: p(head.cgst), sgstPaise: p(head.sgst), igstPaise: p(head.igst), cessPaise: p(head.cess),
+      // Shipping and an adjustment set on the order's form: a proforma changed here keeps them, and its total counts them.
+      extras: [
+        { label: 'Shipping', paise: p(head.shipping_charge) },
+        { label: head.adjustment_label || 'Adjustment', paise: p(head.adjustment) },
+      ].filter((x) => x.paise !== 0),
       roundOffPaise: p(head.total) - (p(head.subtotal) + taxes + p(head.shipping_charge) + p(head.adjustment)),
       totalPaise: p(head.total),
-      date: today,
+      // The proforma's own date once it has one (a proforma changed keeps it).
+      date: String(head.proforma_date ?? head.order_date ?? today).slice(0, 10),
       adds: [
         ...(b.addedCustomer ? [`${c.name} as a new customer`] : []),
         ...b.addedItems.map((n) => `${n} as a new product`),
@@ -353,16 +452,23 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
 
   const canShare = hasPermission(ctx.role, 'sales', 'export');
   const canInvoice = hasPermission(ctx.role, 'sales', 'edit');
+  // Changing a proforma is the sales order's Edit, which takes the same right.
+  const canEdit = canInvoice;
+  const NO_EDIT = "Changing a proforma needs the right to edit sales, as the sales order's Edit does.";
   const mail = opts.mail ?? { ready: mailReady(), send: emailDocument, sendInvoice: emailInvoice };
   const sendInvoiceMail = mail.sendInvoice ?? emailInvoice;
   const base = siteUrl(ctx.req);
 
   // ── Proformas still to invoice ──
+  // An admin acts in every branch; anyone else in their own, and always in the one the
+  // assistant makes their proformas in (their branch now, or the primary one), so one just made is found.
+  const reach = ctx.role === 'admin' ? null : [...new Set([...mine, branch.id])];
   const proformasQ = (q: Executor = ex) => ownedBy(
     q.selectFrom('sales_orders as s').innerJoin('contacts as c', 'c.id', 's.customer_id')
       .select(['s.id', 's.number', 's.proforma_number', 's.proforma_date', 's.customer_id', 'c.display_name', 's.total', 's.invoiced_amount', 's.status'])
       .where('s.org_id', '=', orgId).where('s.proforma_number', 'is not', null)
-      .where('s.status', 'in', ['open', 'partially_invoiced']).where('s.stage', '<>', 'ready'),
+      .where('s.status', 'in', ['open', 'partially_invoiced']).where('s.stage', '<>', 'ready')
+      .$if(reach !== null, (w) => w.where('s.branch_id', 'in', reach!)),
     // Someone who sees only their own records sees only the proformas they made (own-records.ts).
     's.created_by_user_id',
   );
@@ -590,7 +696,9 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
     },
 
     async send(st, created) {
-      return sendOnce(`${orgId}:${ctx.userId}:${st.key}:proforma:${created.salesOrderId}:${st.sendBy}:${st.email ?? ''}:${st.phone ?? ''}`, async () => {
+      // A send after a change saved is its own (st.revision), not the one before the change.
+      // What it holds is in the key too: a change saved again after a lost reply is sent again, as it now is.
+      return sendOnce(`${orgId}:${ctx.userId}:${st.key}:proforma:${created.salesOrderId}:${st.revision}:${fingerprint(st)}:${st.sendBy}:${st.email ?? ''}:${st.phone ?? ''}`, async () => {
         const out: PortSent = { done: [], problems: [], links: [] };
         const name = st.customer!.name;
         const soId = Number(created.salesOrderId);
@@ -699,6 +807,110 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
         return await making;
       } catch (err) {
         invoiced.delete(key);
+        throw err;
+      }
+    },
+
+    // ── A proforma made already, changed ──
+
+    canEdit,
+    changeReasons: !!policies.controls?.changeReasons,
+    // Every proforma's order is confirmed: a company that keeps confirmed orders as they are can't change one here.
+    editLocked: ordersEditable ? null
+      : "Your Sales Order Preferences don't allow editing confirmed orders, and a proforma's sales order is confirmed, so it can't be changed. An admin can allow it in Settings → Preferences → Sales Orders.",
+
+    async editableProformas() {
+      if (!canEdit) return [];
+      // Open proformas with nothing on them invoiced or delivered: the sales order's Edit refuses the rest.
+      const rows = await proformasQ().where('s.status', '=', 'open')
+        .where((eb) => eb.not(eb.exists(eb.selectFrom('sales_order_lines as l').select('l.id').whereRef('l.sales_order_id', '=', 's.id')
+          .where((w) => w.or([
+            w('l.qty_invoiced', '>', '0'), w('l.qty_delivered', '>', '0'), w('l.qty_cancelled', '>', '0'),
+            w.exists(w.selectFrom('challan_lines as cl').select('cl.id').whereRef('cl.so_line_id', '=', 'l.id')),
+          ])))))
+        .orderBy('s.proforma_date', 'desc').orderBy('s.id', 'desc').limit(5000).execute();
+      return rows.map(toProforma).filter((p) => !p.partlyInvoiced);
+    },
+
+    async proformaToEdit(salesOrderId) {
+      const id = Number(salesOrderId);
+      if (!canEdit || !Number.isInteger(id) || id <= 0) return null;
+      const r = await proformasQ().where('s.id', '=', id).executeTakeFirst();
+      if (!r) return null;
+      const pf = toProforma(r);
+      if (pf.partlyInvoiced) throw conflict(`Part of ${pf.proformaNumber} is invoiced already, so it can't be changed. Delete that invoice first, or make a new proforma.`);
+      const head = await ex.selectFrom('sales_orders').select(['bill_of_supply', 'supply_type']).where('id', '=', id).where('org_id', '=', orgId).executeTakeFirstOrThrow();
+      const rows = await ex.selectFrom('sales_order_lines as l').leftJoin('items as i', 'i.id', 'l.item_id')
+        .select(['l.item_id', 'l.description', 'l.hsn_sac', 'l.qty', 'l.uqc', 'l.rate', 'l.discount_pct', 'l.gst_rate_pct', 'i.kind', 'i.name', 'i.uqc as item_uqc', 'i.tax_pref'])
+        .where('l.sales_order_id', '=', id).orderBy('l.line_no').execute();
+      const onOrder = `Change it on sales order ${pf.salesOrderNumber} instead.`;
+      const problem = await editProblem(ex, id, pf.proformaNumber, pf.salesOrderNumber);
+      if (problem) throw conflict(problem);
+      if (!rows.length) throw conflict(`${pf.proformaNumber} has no lines. ${onOrder}`);
+      if (rows.length > 50) throw conflict(`${pf.proformaNumber} has ${rows.length} lines, more than the assistant takes (50). ${onOrder}`);
+      const lines: BotLine[] = rows.map((l, i) => {
+        const pct = Number(l.discount_pct);
+        const line = {
+          kind: l.kind === 'service' || (!l.kind && /^99/.test(l.hsn_sac ?? '')) ? 'service' as const : 'goods' as const,
+          itemId: l.item_id ? String(l.item_id) : null,
+          name: (l.description ?? l.name ?? '').trim() || `Line ${i + 1}`,
+          hsnSac: l.hsn_sac,
+          uqc: l.uqc || l.item_uqc || 'NOS',
+          ratePaise: toPaiseFromSql(l.rate as string),
+          gstRatePct: Number(l.gst_rate_pct),
+          qty: Number(l.qty),
+          discountPct: pct,
+          discountLabel: pct ? `${pct}%` : null,
+          inStock: null,
+          ...(l.tax_pref ? { taxPref: l.tax_pref as TaxPref } : {}),
+          ...(l.item_id ? {} : { free: true }),
+        };
+        // A line the assistant can't hold as it is (a long description, a quantity of 0) is changed on the order itself.
+        const ok = BotLineSchema.safeParse(line);
+        if (!ok.success) throw conflict(`Line ${i + 1} of ${pf.proformaNumber} can't be changed here (${ok.error.issues[0].path.join(' ')}: ${ok.error.issues[0].message}). ${onOrder}`);
+        return ok.data;
+      });
+      const supply = head.supply_type;
+      return {
+        ...pf, lines, billOfSupply: Number(head.bill_of_supply) === 1,
+        exportWithTax: supply === 'export_with_tax' ? true : supply === 'export_lut' ? false : null,
+      };
+    },
+
+    async update(st) {
+      const e = st.editOf;
+      if (!e) throw badRequest('Pick the proforma to change first.');
+      if (!canEdit) throw forbidden(NO_EDIT);
+      // The company keeps a reason for every change: the assistant asks it, and it goes in the audit trail.
+      if (policies.controls?.changeReasons && !st.reason?.trim()) throw badRequest('Say why you are changing it: your company keeps a reason for every change in the audit trail.');
+      // A double tap, or the request sent again, saves it once; the same save changed since is saved as it now is.
+      const key = `${orgId}:${ctx.userId}:${st.key}:edit:${e.salesOrderId}:${st.revision}`;
+      const fp = fingerprint(st);
+      const seen = edited.get(key);
+      if (seen && seen.fp === fp && Date.now() - seen.at < KEEP_MS) return seen.created;
+      for (const [k, v] of edited) if (Date.now() - v.at > KEEP_MS) edited.delete(k);
+      const saving = run(async (trx) => {
+        const b = await build(trx, st, true);
+        const so = b.so as Awaited<ReturnType<typeof updateSalesDocument>> & { wasTotalPaise: number };
+        // Its numbers as the book has them, not as the conversation says.
+        const pi = (await trx.selectFrom('sales_orders').select('proforma_number').where('id', '=', so.id).executeTakeFirst())?.proforma_number ?? so.number;
+        // The sales order's Edit leaves this trail: what it was and what it is, field by field.
+        await audit({
+          trx, action: 'update', targetType: 'sales-order', targetId: so.id, targetLabel: so.number,
+          detail: `Edited ${so.number}, proforma ${pi} (proforma assistant)`,
+          payload: { before: so.before, after: so.after },
+          reason: st.reason,
+        });
+        return {
+          salesOrderId: String(so.id), salesOrderNumber: so.number, proformaNumber: pi, totalPaise: so.totalPaise,
+          addedCustomer: b.addedCustomer, addedItems: b.addedItems, wasTotalPaise: so.wasTotalPaise,
+        } satisfies PortCreated;
+      });
+      edited.set(key, { at: Date.now(), fp, created: saving });
+      try {
+        return await saving;
+      } catch (err) {
+        edited.delete(key);
         throw err;
       }
     },

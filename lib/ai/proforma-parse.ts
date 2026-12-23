@@ -507,6 +507,86 @@ export function asksToMakeProforma(text: string): boolean {
   return /\b(make|create|raise|generate|prepare|draft|new|another)\b/.test(t);
 }
 
+/** "Edit …", "please change …", "I want to modify …", "can you edit …": a request that starts by asking for a change. */
+const EDIT_LEAD = /^(?:(?:please|pls|kindly|ok|okay|now|then|and|so|hi|hey|also)[,!.]?\s+)*(?:(?:i|we)\s+(?:want|need|would like|wanna|have)\s+(?:to\s+)?|(?:can|could|will|would)\s+(?:you|i|we)\s+(?:please\s+)?|let\s+me\s+|let'?s\s+|go\s+(?:ahead\s+and\s+)?)?(?:edit|change|modify|correct|amend|revise|update|alter|fix|rework|redo)\b/;
+/**
+ * About the proforma's look or setup, not one proforma: its template, terms,
+ * logo, numbering series, status ("change the proforma template", "update me
+ * on the proforma status") — a question for the AI, or a screen of Settings.
+ */
+const ABOUT_SETUP = /\b(templates?|terms|conditions|t&c|logo|pdf|format|layout|design|series|numbering|prefix|settings?|preferences?|status|fields?|columns?|theme|colou?rs?|fonts?|signature|footer|header|watermark|reminders?)\b|^\s*update\s+(me|us)\b/;
+/** The words of the request itself, and what in it is to change: what is left names the proforma. */
+const EDIT_WORDS = /\b(please|pls|kindly|ok|okay|now|then|and|so|hi|hey|also|i|we|want|need|would|like|wanna|have|to|can|could|will|you|let|me|lets|go|ahead|edit|editing|change|modify|correct|amend|revise|update|alter|fix|rework|redo|the|a|an|my|our|this|that|it|its|one|same|proforma|pi|invoice|just|made|last|latest|again|for|of|in|on|option|give|quantity|quantities|qty|rate|rates|price|prices|discount|discounts|item|items|product|products|customer|type|line|lines|amount|total|gst|tax|hsn|date|address|email|phone|number)\b/gi;
+
+/**
+ * What is left once the request's words are out is what to change, not a name:
+ * a number, a quantity or a discount ("edit this proforma, qty 10", "update the
+ * PI with 20% discount", "change the proforma to 5 pcs"), or a line to add or take off.
+ */
+const CHANGE_DETAIL = /[%₹]|\d|^(?:with|to|by|at|add|adding|remove|removing|delete|drop|more|less|increase|reduce|make|set|put|plus|minus|extra)\b/i;
+/** "Change the customer to Apex Motors", "party should be Ravi Motors": the customer to change it to. */
+const CUSTOMER_TO = /\b(?:customer|party|client|buyer)(?:['’]?s)?(?:\s+name)?\s+(?:to|as|into|should\s+be|=)\s+(?:the\s+)?(?:customer\s+)?(.+?)\s*[.!]?\s*$/i;
+/** "Change the customer", with nothing more. */
+const CUSTOMER_ONLY = /^(?:(?:please|pls|kindly|ok|okay|now|then|so)[,!.]?\s+)*(?:change|edit|update|modify|correct|fix|switch|alter)\s+(?:the\s+|its\s+|this\s+|that\s+)?(?:proforma(?:['’]?s)?\s+|pi(?:['’]?s)?\s+)?(?:customer|party|client|buyer)(?:['’]?s)?(?:\s+name)?\s*[.!]?\s*$/i;
+
+/**
+ * A request to change the customer of the proforma in hand ("change the
+ * customer to Apex Motors", "change the customer"), with the name said, if
+ * any. Null when it is about anything else.
+ */
+export function customerChangeIn(text: string): { name: string | null } | null {
+  const t = text.replace(PROFORMA_WORDS, 'proforma').replace(/\s+/g, ' ').trim();
+  if (docNumberIn(t)) return null;
+  const to = CUSTOMER_TO.exec(t);
+  if (to) {
+    const name = to[1].replace(/["“”]/g, '').trim();
+    return { name: name.length >= 2 ? name.slice(0, 200) : null };
+  }
+  return CUSTOMER_ONLY.test(t) ? { name: null } : null;
+}
+
+/**
+ * A request to change a proforma made already — "edit it", "edit this
+ * proforma", "change PI/26-27/0003", "modify the proforma for Kumar Steels",
+ * "I want to edit the PI" — with what names the proforma: its number or the
+ * company ('' when nothing does); whether that is a name (`named`), not what
+ * is to change ("change the quantity"); and whether a proforma was said in so
+ * many words. Null for anything else: a question about editing ("how do I
+ * edit a proforma?"), or an invoice to change ("edit the invoice for Ravi").
+ */
+export function asksToEdit(text: string): { query: string; named: boolean; proforma: boolean; rest: string } | null {
+  const plain = text.replace(PROFORMA_WORDS, 'proforma').replace(/\s+/g, ' ').trim();
+  const t = plain.toLowerCase();
+  if (!t || QUESTION_START.test(t) || ABOUT_IT.test(t)) return null;
+  // The setup words are looked for outside the company named ("… for Design Works" is a company).
+  const named = companyFromRequest(plain);
+  const at = named ? t.lastIndexOf(named.toLowerCase()) : -1;
+  if (ABOUT_SETUP.test(at > 0 ? t.slice(0, at) : t)) return null;
+  const number = docNumberIn(plain);
+  const proforma = /\b(proforma|pi)\b/.test(t) || !!number;
+  // Asked for at the start, or "edit" said with the proforma anywhere ("PI/26-27/0003 edit").
+  if (!EDIT_LEAD.test(t) && !(proforma && /\b(edit|editing|modify|amend|revise)\b/.test(t))) return null;
+  // An invoice, not a proforma ("the invoice type" is question 1 of the proforma).
+  if (!proforma && /\binvoic/.test(t) && !/\b(invoice\s+type|type\s+of\s+(the\s+)?invoice)\b/.test(t)) return null;
+  if (number) return { query: number, named: true, proforma: true, rest: '' };
+  // The customer to change, not a proforma named: this one, its customer.
+  if (customerChangeIn(plain)) return { query: '', named: false, proforma, rest: '' };
+  // "for Apex Motors, qty 10": the company, without what is to change after it.
+  const company = named ? named.replace(/\s*[,;].*$/, '').replace(/\s+(?:qty|quantity|with|at|to)\b.*$/i, '').trim() || null : null;
+  // What is left once the request's own words are out: a company ("edit Apex Motors"), or nothing.
+  const rest = plain
+    .replace(/['’]s\b/gi, '')
+    .replace(/['’](?=\s|$)/g, '')
+    .replace(EDIT_WORDS, ' ')
+    .replace(/[.?!,:;]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // "for Kumar Steels", "of 3M India": a company named; otherwise a number or a line left over is what to change.
+  if (rest.length >= 2 && CHANGE_DETAIL.test(rest) && !(company && /\b(?:for|of)\s+\S/i.test(plain))) return { query: '', named: false, proforma, rest: '' };
+  if (company && rest.length >= 2) return { query: company.replace(/['’]s?$/i, '').trim(), named: true, proforma, rest };
+  return proforma && rest.length >= 2 ? { query: rest, named: true, proforma, rest } : { query: '', named: false, proforma, rest: rest.length >= 2 ? rest : '' };
+}
+
 /** Whether a question to the assistant is really asking for a proforma to be made. */
 export function asksForProforma(text: string): boolean {
   const t = text.toLowerCase().trim();

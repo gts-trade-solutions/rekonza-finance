@@ -25,6 +25,12 @@ import 'server-only';
 // invoice"): which proforma, the invoice as it will be, email or WhatsApp.
 // The invoice is raised the way the sales order's Ready for delivery button
 // raises it, so it is the invoice the screens would have made.
+//
+// A proforma made already is changed here too: the one just made ("Edit this
+// proforma"), or one picked from the list, or asked for ("edit PI/26-27/0003").
+// It opens at its items, the same questions change them, and Save changes
+// rewrites it in place as the sales order's Edit does: the same PI number,
+// date and order, the change in the audit trail, then sent again if asked.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { randomBytes } from 'node:crypto';
@@ -34,7 +40,7 @@ import { GST_RATES, stateName, stateTaxLabel } from '../../tax/gst';
 import { checkHsnCode, type HsnDigits } from '../../tax/hsn';
 import { toUqc } from '../../tax/uqc';
 import {
-  ambiguousDiscount, asksForInvoice, asksForProforma, asksToMakeProforma, clearWinner, companyFromRequest, discountPct, findEmail, findGstin, findPhone,
+  ambiguousDiscount, asksForInvoice, asksForProforma, asksToEdit, asksToMakeProforma, clearWinner, companyFromRequest, customerChangeIn, discountPct, findEmail, findGstin, findPhone,
   findStateCode, invoiceTypeIn, isDocNumber, isRestart, looksLikeAddress, proformaQuery, looksLikeGstin, rankByName, readCountry, readDiscount, readExportTax,
   readQuantity, readRupeesPaise, readYesNo, sameDocNumber, saysOnlyInvoice, saysUnregistered, scoreName, splitProductLine, typeAnswer, typeLead, type Discount,
 } from '../../ai/proforma-parse';
@@ -104,6 +110,8 @@ export interface PortCreated {
   totalPaise: number;
   addedCustomer: boolean;
   addedItems: string[];
+  /** A change saved: the total it had before, as the book had it. */
+  wasTotalPaise?: number;
 }
 
 export interface PortSent {
@@ -168,6 +176,24 @@ export interface ProformaPort {
   /** Make it: the order marked Ready for delivery, its invoice and the challan for its goods. */
   makeInvoice(state: BotState): Promise<PortInvoiced>;
   sendInvoice(state: BotState, made: PortInvoiced): Promise<PortSent>;
+
+  // ── A proforma made already, changed ──
+  /** May change a proforma: the right to edit sales, which the sales order's Edit needs. */
+  canEdit: boolean;
+  /** The company keeps a reason for every change (Settings → Controls): asked before the change is saved. */
+  changeReasons: boolean;
+  /** Why no proforma can be changed at all (Sales Order Preferences keep confirmed orders as they are); null when they can. */
+  editLocked: string | null;
+  /** Proformas that can still be changed (nothing on them invoiced or delivered) and that this person may see, newest first. */
+  editableProformas(): Promise<BotProforma[]>;
+  /** One of them with its lines as the assistant holds them; null when it can't be changed any more. Throws an ApiError a person can act on. */
+  proformaToEdit(salesOrderId: string): Promise<(BotProforma & { lines: BotLine[] } & ProformaTax) | null>;
+  /**
+   * Save the changes to the proforma in state.editOf over it, as the sales
+   * order's Edit does: the same order, PI number and date. The preview of a
+   * state with editOf is that edit, made and undone.
+   */
+  update(state: BotState): Promise<PortCreated>;
 }
 
 /** A proforma's own type, which its invoice keeps: a bill of supply; an export under the LUT (false) or with IGST (true). */
@@ -196,6 +222,7 @@ export function freshState(): BotState {
     v: 1, key: randomBytes(12).toString('base64url'), step: 'type', invoiceType: null, exportWithTax: null, seed: null,
     customer: null, lines: [], draft: null,
     typed: null, editing: null, sendBy: null, email: null, phone: null, result: null, source: null, invoice: null,
+    editOf: null, reason: null, revision: 0,
   };
 }
 
@@ -212,6 +239,9 @@ export function taxLabelOf(supplyType: string, placeOfSupply: string, billOfSupp
     default: return 'No GST';
   }
 }
+
+/** Said when someone who may make proformas may not change one. */
+const NO_EDIT_RIGHT = "Changing a proforma needs the right to edit sales, the same right the sales order's Edit needs. Ask your admin for it; you can still make proformas.";
 
 /** Said when someone who may make proformas may not raise the invoice. */
 const NO_INVOICE_RIGHT = "Turning a proforma into the tax invoice needs the right to edit sales, the same right the sales order's Ready for delivery button needs. Ask your admin for it; you can still make proformas.";
@@ -290,6 +320,8 @@ export async function proformaTurn(port: ProformaPort, prior: BotState | null, a
 
   const wantsInvoice = text ? asksForInvoice(text) : null;
   const inInvoicing = !!prior && isInvoiceStep(prior.step);
+  // Choosing a proforma to change, as choosing one to invoice: a request for something else is taken up.
+  const choosing = inInvoicing || prior?.step === 'edit-pick';
   // "Convert it to the tax invoice", "make the invoice from it now", typed once
   // a proforma is made: that proforma, as the button under it does.
   const invoiceIt = prior?.step === 'done' && !!prior.result && !!text && (wantsInvoice
@@ -305,17 +337,38 @@ export async function proformaTurn(port: ProformaPort, prior: BotState | null, a
   const typeNamed = !!wantsInvoice && (
     ((!prior || prior.step === 'type') && !!wantsInvoice.query && !!typeAnswer(wantsInvoice.query))
     || (prior?.step === 'type' && !isDocNumber(wantsInvoice.query) && !/\b(proforma|convert|turn)\b/i.test(text)));
-  const startInvoice = !invoiceIt && (answer?.choice === 'mode:invoice'
-    || (!!wantsInvoice && !typeNamed && (!prior || isFinalStep(prior.step) || prior.step === 'type' || prior.step === 'company' || prior.step === 'company-pick' || (inInvoicing && !!wantsInvoice.query)))
-    || (prior?.step === 'inv-done' && !!text && !isRestart(text) && !asksForProforma(text) && !!companyFromRequest(text)));
+  // "Edit it", "change the quantity", typed once a proforma is made: that one, as
+  // the button under it does, unless another is named ("edit PI/26-27/0002").
+  let wantsEdit = !!text && !wantsInvoice && !invoiceIt ? asksToEdit(text) : null;
+  const atDone = prior?.step === 'done' && !!prior.result;
+  // Once one is made, and no proforma said: a customer on file named in full is a name, not a
+  // request ("Alter Engineering"); another customer named ("edit Apex Motors") is theirs to pick.
+  if (wantsEdit && atDone && !wantsEdit.named) {
+    const customers = await port.customers();
+    const nameOf = (r: PortCustomer) => [r.name, r.legalName, r.tradeName];
+    if (clearWinner(rankByName(text, customers, nameOf), 0.97)) wantsEdit = null;
+    else if (wantsEdit.rest) {
+      const who = clearWinner(rankByName(wantsEdit.rest, customers, nameOf));
+      if (who && who.id !== prior!.customer?.id) wantsEdit = { ...wantsEdit, query: who.name, named: true };
+    }
+  }
+  const editIt = !!wantsEdit && atDone && !(wantsEdit.named && !namesThisOne(wantsEdit.query, prior!));
+  // "Edit PI/26-27/0003", "change the proforma for Kumar Steels": typed to start,
+  // at the first questions or once one is finished; or the button that turns to changing one.
+  const startEdit = !invoiceIt && !editIt && (answer?.choice === 'mode:edit'
+    || (!!wantsEdit && (wantsEdit.proforma || (atDone && wantsEdit.named))
+      && (!prior || isFinalStep(prior.step) || prior.step === 'type' || prior.step === 'company' || prior.step === 'company-pick')));
+  const startInvoice = !invoiceIt && !startEdit && (answer?.choice === 'mode:invoice'
+    || (!!wantsInvoice && !typeNamed && (!prior || isFinalStep(prior.step) || prior.step === 'type' || prior.step === 'company' || prior.step === 'company-pick' || (choosing && !!wantsInvoice.query)))
+    || (prior?.step === 'inv-done' && !!text && !wantsEdit && !isRestart(text) && !asksForProforma(text) && !!companyFromRequest(text)));
   // A new proforma: asked for once one is finished ("a proforma for Kumar Steels"),
   // or in so many words part way through an invoice ("make a proforma for …").
   // Part way through an invoice, "the proforma for Kumar Steels" names the one to invoice.
-  const restart = !invoiceIt && !startInvoice && (!prior || answer?.choice === 'restart' || (!!text && isRestart(text))
+  const restart = !invoiceIt && !startInvoice && !editIt && !startEdit && (!prior || answer?.choice === 'restart' || (!!text && isRestart(text))
     || (!!text && !wantsInvoice && (
       (prior.step === 'done' && (asksForProforma(text) || !!companyFromRequest(text)))
       || (prior.step === 'inv-done' && asksForProforma(text))
-      || (inInvoicing && asksToMakeProforma(text)))));
+      || (choosing && asksToMakeProforma(text)))));
   if (startInvoice) {
     st = freshState();
     if (!port.canInvoice) {
@@ -326,9 +379,22 @@ export async function proformaTurn(port: ProformaPort, prior: BotState | null, a
       const query = wantsInvoice ? wantsInvoice.query : text ? proformaQuery(text) : '';
       if (query) say.push(...(await handle(port, st, { text: query })));
     }
+  } else if (startEdit) {
+    st = freshState();
+    if (!port.canEdit || port.editLocked) {
+      say.push({ text: port.canEdit ? port.editLocked! : NO_EDIT_RIGHT, tone: 'warn' }, { text: greeting(port, !!prior) });
+    } else {
+      st.step = 'edit-pick';
+      say.push({ text: editGreeting(port) });
+      if (wantsEdit?.named) say.push(...(await handle(port, st, { text: wantsEdit.query })));
+    }
   } else if (restart) {
     st = freshState();
-    say.push({ text: greeting(port, !!prior), options: port.canInvoice ? [{ id: 'mode:invoice', label: 'Or turn a proforma into the tax invoice' }] : undefined });
+    const modes: BotOption[] = [
+      ...(port.canEdit && !port.editLocked ? [{ id: 'mode:edit', label: 'Or change a proforma made already' }] : []),
+      ...(port.canInvoice ? [{ id: 'mode:invoice', label: 'Or turn a proforma into the tax invoice' }] : []),
+    ];
+    say.push({ text: greeting(port, !!prior), options: modes.length ? modes : undefined });
     if (text && !isRestart(text)) {
       // "An export proforma for Gulf Fleet": question 1 answered already, and
       // the company kept for question 2. "A proforma for Ravi Motors": the
@@ -344,7 +410,13 @@ export async function proformaTurn(port: ProformaPort, prior: BotState | null, a
     const was = prior!;
     st = structuredClone(was);
     try {
-      say.push(...(await handle(port, st, invoiceIt ? { choice: 'inv:this' } : answer ?? {})));
+      say.push(...(await handle(port, st, invoiceIt ? { choice: 'inv:this' } : editIt ? { choice: 'edit:this' } : answer ?? {})));
+      // "Change the customer to Apex Motors": opened, and on to its customer, the name answered.
+      const toCustomer = editIt && text ? customerChangeIn(text) : null;
+      if (toCustomer && st.editOf && st.step === 'change') {
+        say.push(...(await handle(port, st, { choice: 'chg:customer' })));
+        if (toCustomer.name && (st.step as string) === 'company') say.push(...(await handle(port, st, { text: toCustomer.name })));
+      }
     } catch (err) {
       // Refused by a rule a person can act on (a GSTIN on a vendor, a code the
       // business's HSN setting does not take): say so, and ask the same again.
@@ -380,18 +452,36 @@ function invoiceGreeting(port: ProformaPort) {
   return port.demo ? `${lead} This is the online demo, so nothing is saved or sent.` : lead;
 }
 
+function editGreeting(port: ProformaPort) {
+  const lead = "I'll change a proforma with you: pick it, change what you need, then save it. It keeps its PI number and date, and nothing is saved until you say so.";
+  return port.demo ? `${lead} This is the online demo, so nothing is saved or sent.` : lead;
+}
+
+/** Whether what a typed edit names is the proforma this conversation has just made: its number, or its customer. */
+function namesThisOne(query: string, st: BotState): boolean {
+  const r = st.result;
+  if (!r) return false;
+  if (isDocNumber(query) || /^(PI|SO)\//i.test(query)) return sameDocNumber(query, r.proformaNumber) || sameDocNumber(query, r.salesOrderNumber);
+  return !!st.customer && scoreName(query, st.customer.name) >= 0.75;
+}
+
 // ── Reading an answer ────────────────────────────────────────────────────────
 
 async function handle(port: ProformaPort, st: BotState, a: BotAnswer): Promise<BotMessage[]> {
   const text = a.text?.trim() ?? '';
   const choice = a.choice ?? '';
   if (!text && !choice) return [];
+  // Changing a proforma: "Cancel the edit" wherever it is offered, and typed in so many words.
+  // A bare "cancel" or "keep it as it was" only where the whole change is in hand (what to
+  // change, the review, the reason, the send): part way through a line it answers that line.
+  const wholeChange = st.editing === null && (st.step === 'change' || st.step === 'review' || st.step === 'edit-reason' || st.step === 'send');
+  if (st.editOf && (choice === 'edit:cancel' || (!choice && (CANCEL_THE_EDIT.test(text) || (wholeChange && CANCEL_EDIT.test(text)))))) return cancelEdit(st);
   // "Change the invoice type", offered wherever it may help: back to question 1.
   // (Not part way through changing a line, whose line is held in the draft.)
   // Typed, only in so many words: "change the invoice type", "change type", "wrong invoice type"
   // ("change the tyre type" or "Switch type horn relay" is an answer to the question asked).
   const toType = choice === 'chg:type' || (!choice && TO_TYPE.test(text));
-  if (toType && st.editing === null && !isInvoiceStep(st.step) && !isFinalStep(st.step) && st.step !== 'type') {
+  if (toType && st.editing === null && !isInvoiceStep(st.step) && !isFinalStep(st.step) && st.step !== 'type' && st.step !== 'edit-pick' && st.step !== 'edit-reason') {
     // A line part way through being added is not kept: said, so it is added again after.
     const aside = st.draft?.name ? [{ text: `${bold(st.draft.name)} was not added yet: add it again once the type is chosen.`, tone: 'warn' as const }] : [];
     st.draft = null;
@@ -431,13 +521,25 @@ async function handle(port: ProformaPort, st: BotState, a: BotAnswer): Promise<B
     case 'new-rate':
       return answerRate(st, text);
     case 'qty':
+      // A line being changed: its quantity as it was.
+      if (st.draft?.was && (choice === 'qty:keep' || (!choice && KEEP_IT.test(text)))) {
+        st.draft.qty = st.draft.was.qty;
+        return carryOn(st, NONE);
+      }
       return answerQty(st, text);
     case 'discount':
+      if (st.draft?.was && (choice === 'disc:keep' || (!choice && KEEP_IT.test(text)))) {
+        // Said again as it was ("10%", "₹500 off"), and worked out on the quantity now.
+        const w = st.draft.was;
+        st.draft.discountLabel = w.discountPct ? (w.discountLabel ?? `${w.discountPct}%`) : 'No discount';
+        st.draft.discountPct = undefined;
+        return finishLine(st);
+      }
       return answerDiscount(st, choice, text);
     case 'more':
       return answerMore(port, st, choice, text);
     case 'review':
-      return answerReview(st, choice, text);
+      return answerReview(port, st, choice, text);
     case 'change':
       return answerChange(st, choice, text);
     case 'send':
@@ -451,7 +553,14 @@ async function handle(port: ProformaPort, st: BotState, a: BotAnswer): Promise<B
       return answerPhone(port, st, text);
     case 'done':
       if (choice === 'inv:this') return invoiceThisOne(port, st);
-      return [{ text: `${st.result?.proformaNumber ?? 'The proforma'} is made. Tap **Make another proforma** to start a new one.` }];
+      if (choice === 'edit:this') return editThisOne(port, st);
+      return [{
+        text: `${st.result?.proformaNumber ?? 'The proforma'} is ${st.revision ? 'saved' : 'made'}. Tap **Make another proforma** to start a new one${port.canEdit && !port.editLocked ? ', or **Edit this proforma** to change it' : ''}.`,
+      }];
+    case 'edit-pick':
+      return answerEditPick(port, st, choice, text);
+    case 'edit-reason':
+      return answerReason(st, choice, text);
     case 'inv-pick':
       return answerInvoicePick(port, st, choice, text);
     case 'inv-review':
@@ -859,7 +968,8 @@ async function carryOn(st: BotState, extra: Extra): Promise<BotMessage[]> {
   if (extra.qty) d.qty = extra.qty;
   if (extra.discount) d.discountLabel = discountWords(extra.discount);
   // A new product on a bill of supply: exempt, nil-rated or non-GST, asked in place of its GST rate.
-  const noRate = d.gstRatePct === undefined || (st.invoiceType === 'bos' && !d.itemId && !d.taxPref);
+  // (Not a line typed on the order, which keeps its own rate.)
+  const noRate = d.gstRatePct === undefined || (st.invoiceType === 'bos' && !d.itemId && !d.free && !d.taxPref);
   if (d.ratePaise === undefined || noRate || !d.uqc) {
     st.step = d.hsnSac === undefined ? 'new-hsn' : noRate ? 'new-gst' : !d.uqc ? 'new-unit' : 'new-rate';
     return [];
@@ -1110,11 +1220,14 @@ async function answerMore(port: ProformaPort, st: BotState, choice: string, text
 
 // Review and changes ─────────────────────────────────────────────────────────
 
-function answerReview(st: BotState, choice: string, text: string): BotMessage[] {
-  const yn = choice === 'review:ok' ? true : choice === 'review:change' ? false : text ? readYesNo(text) : null;
-  if (yn === true) st.step = 'send';
+function answerReview(port: ProformaPort, st: BotState, choice: string, text: string): BotMessage[] {
+  // Changing one: "save", "save the changes" is yes.
+  const yn = choice === 'review:ok' || (!!st.editOf && !choice && SAVE_IT.test(text)) ? true
+    : choice === 'review:change' ? false : text ? readYesNo(text) : null;
+  // A company that keeps a reason for every change has it asked before the change is saved.
+  if (yn === true) st.step = st.editOf && port.changeReasons && !st.reason ? 'edit-reason' : 'send';
   else if (yn === false || /\b(change|edit|wrong|fix|remove|add|delete|different)\b/i.test(text)) st.step = 'change';
-  else if (text) return [{ text: `Tap ${bold('Looks right')} to go on, or ${bold('Change something')}.`, tone: 'warn' }];
+  else if (text) return [{ text: `Tap ${bold(st.editOf ? 'Save changes' : 'Looks right')} to go on, or ${bold('Change something')}.`, tone: 'warn' }];
   return [];
 }
 
@@ -1140,7 +1253,7 @@ function answerChange(st: BotState, choice: string, text: string): BotMessage[] 
   const edit = at('chg:line:');
   if (edit >= 0 && st.lines[edit]) {
     const l = st.lines.splice(edit, 1)[0];
-    st.draft = { ...l, qty: undefined, discountPct: undefined, discountLabel: undefined };
+    st.draft = { ...l, qty: undefined, discountPct: undefined, discountLabel: undefined, was: { qty: l.qty, discountPct: l.discountPct, discountLabel: l.discountLabel } };
     st.editing = edit;
     st.step = 'qty';
     return [{ text: `Changing ${bold(l.name)}: it was ${qtyText(l.qty)} ${l.uqc}${l.discountPct ? `, ${l.discountLabel ?? `${l.discountPct}%`} off` : ''}.` }];
@@ -1176,10 +1289,10 @@ async function answerSend(port: ProformaPort, st: BotState, choice: string, text
     else if (/\bboth\b|e-?mail.*whats|whats.*e-?mail/.test(t)) how = 'both';
     else if (/whats\s?app|\bwa\b|\bwhatsup\b/.test(t)) how = 'whatsapp';
     else if (/e-?mail|\bmail\b/.test(t)) how = 'email';
-    else if (/^(no|none|don'?t send|do not send|just create|create( only)?|just make|make it( only)?$|later|not now|skip)\b/.test(t)) how = 'none';
+    else if (/^(no|none|don'?t send|do not send|just create|create( only)?|just make|make it( only)?$|just save|save( it)?( only)?$|later|not now|skip)\b/.test(t)) how = 'none';
   }
   if (!how || !['email', 'whatsapp', 'both', 'none'].includes(how)) {
-    return text ? [{ text: `Tap Email, WhatsApp, both, or ${isInvoiceStep(st.step) ? 'make' : 'create'} it without sending.`, tone: 'warn' }] : [];
+    return text ? [{ text: `Tap Email, WhatsApp, both, or ${isInvoiceStep(st.step) ? 'make' : st.editOf ? 'save' : 'create'} it without sending.`, tone: 'warn' }] : [];
   }
   st.sendBy = how;
   return nextContactOrCreate(port, st);
@@ -1196,7 +1309,7 @@ async function nextContactOrCreate(port: ProformaPort, st: BotState): Promise<Bo
     st.step = invoicing ? 'inv-phone' : 'phone';
     return [];
   }
-  return invoicing ? makeInvoice(port, st) : create(port, st);
+  return invoicing ? makeInvoice(port, st) : st.editOf ? saveEdit(port, st) : create(port, st);
 }
 
 async function answerEmail(port: ProformaPort, st: BotState, text: string): Promise<BotMessage[]> {
@@ -1227,21 +1340,31 @@ async function create(port: ProformaPort, st: BotState): Promise<BotMessage[]> {
   }
   st.result = { salesOrderId: made.salesOrderId, salesOrderNumber: made.salesOrderNumber, proformaNumber: made.proformaNumber, totalPaise: made.totalPaise };
   st.step = 'done';
+  return saved(port, st, made, port.demo
+    ? `This is the online demo, so nothing was saved or sent. On your own company, the proforma below is made now, on a sales order at the stage Proforma sent.`
+    : `Done. ${bold(made.proformaNumber)} is made, on sales order ${made.salesOrderNumber} at the stage Proforma sent.${addedWords(st, made)}`);
+}
 
+/** What a save added besides the proforma: a new customer, new products. */
+function addedWords(st: BotState, made: PortCreated) {
+  const extras = [
+    made.addedCustomer ? `${st.customer!.name} added to your customers` : null,
+    made.addedItems.length ? `${made.addedItems.join(', ')} added to your Items` : null,
+  ].filter(Boolean);
+  return extras.length ? ` ${extras.join('; ')}.` : '';
+}
+
+/** A proforma made or changed: sent if asked, then said, with the links to it. */
+async function saved(port: ProformaPort, st: BotState, made: PortCreated, text: string, edited?: { wasTotalPaise: number }): Promise<BotMessage[]> {
   let sent: PortSent = { done: [], problems: [], links: [] };
   if (st.sendBy && st.sendBy !== 'none') {
     // The proforma is saved by now: a send that fails is told, never mistaken for the save failing.
     try {
       sent = await port.send(st, made);
     } catch (err) {
-      sent.problems.push(`${made.proformaNumber} is made, but sending it failed (${personProblem(err) ?? 'the server could not send it'}). Open it below and send it from the sales order.`);
+      sent.problems.push(`${made.proformaNumber} is ${edited ? 'saved' : 'made'}, but sending it failed (${personProblem(err) ?? 'the server could not send it'}). Open it below and send it from the sales order.`);
     }
   }
-
-  const extras = [
-    made.addedCustomer ? `${st.customer!.name} added to your customers` : null,
-    made.addedItems.length ? `${made.addedItems.join(', ')} added to your Items` : null,
-  ].filter(Boolean);
   const links: BotLink[] = [
     ...sent.links,
     ...(port.demo ? [] : [
@@ -1250,18 +1373,191 @@ async function create(port: ProformaPort, st: BotState): Promise<BotMessage[]> {
     ]),
   ];
   const out: BotMessage[] = [{
-    text: port.demo
-      ? `This is the online demo, so nothing was saved or sent. On your own company, the proforma below is made now, on a sales order at the stage Proforma sent.`
-      : `Done. ${bold(made.proformaNumber)} is made, on sales order ${made.salesOrderNumber} at the stage Proforma sent.${extras.length ? ` ${extras.join('; ')}.` : ''}`,
+    text,
     tone: 'ok',
     card: {
       type: 'done', proformaNumber: made.proformaNumber, salesOrderNumber: made.salesOrderNumber, customerName: st.customer!.name,
       totalPaise: made.totalPaise, sent: sent.done, demo: port.demo,
+      ...(edited ? { edited: true, wasTotalPaise: edited.wasTotalPaise } : {}),
     },
     links,
   }];
   for (const p of sent.problems) out.push({ text: p, tone: 'warn' });
   return out;
+}
+
+// ── A proforma made already, changed ─────────────────────────────────────────
+
+/** "Cancel the edit", typed. */
+const CANCEL_EDIT = /^\s*(please\s+)?(cancel|discard|undo)(\s+(the|my|this|these|all))?(\s+(edit|edits|change|changes|editing))?(\s+please)?\s*[.!]?\s*$|^\s*(keep it as it was|don'?t (save|change)( it)?|leave it( as it (was|is))?)\s*[.!]?\s*$/i;
+/** "Cancel the edit", "discard my changes": the whole change, in so many words, wherever it is said. */
+const CANCEL_THE_EDIT = /^\s*(please\s+)?(cancel|discard|undo|abandon|scrap)\s+(the\s+|my\s+|this\s+|these\s+|all\s+(the\s+|my\s+|these\s+)?)?(edit|edits|change|changes|editing)(\s+please)?\s*[.!]?\s*$/i;
+/** "Keep it as it was", "same", "no change": a line being changed keeps its quantity or discount. */
+const KEEP_IT = /^\s*(?:(?:ok(?:ay)?|no)[,\s]+)?(?:keep(?:\s+it)?(?:\s+the\s+same|\s+as\s+(?:it\s+)?(?:was|is|before))?|(?:the\s+)?same(?:\s+as\s+before)?|as\s+before|as\s+it\s+(?:was|is)|no\s+change|unchanged|leave\s+it(?:\s+as\s+it\s+(?:was|is))?|don'?t\s+change(?:\s+it)?)\s*[.!]?\s*$/i;
+/** "Save", "save it", "save the changes": yes, at the review of a change. */
+const SAVE_IT = /^\s*(ok(ay)?[,\s]+|yes[,\s]+)?(please\s+)?save(\s+(it|them|this|now|the changes|changes|my changes))?(\s+please)?\s*[.!]?\s*$/i;
+
+const REASONS: Record<string, string> = {
+  'why:customer': 'The customer asked for a change',
+  'why:mistake': 'Correcting a mistake',
+  'why:price': 'Prices or discount agreed again',
+};
+
+/** The proforma this conversation has just made (or just changed), opened to change. */
+async function editThisOne(port: ProformaPort, st: BotState): Promise<BotMessage[]> {
+  if (!port.canEdit) return [{ text: NO_EDIT_RIGHT, tone: 'warn' }];
+  return st.result ? openEdit(port, st, st.result.salesOrderId) : [];
+}
+
+/**
+ * A proforma opened to change: its customer, lines and type as the book has
+ * them, shown as it stands (through the same edit the save makes, so one that
+ * can't be changed is said now), then what to change. Nothing in the
+ * conversation moves if it can't be opened.
+ */
+async function openEdit(port: ProformaPort, st: BotState, salesOrderId: string): Promise<BotMessage[]> {
+  if (!port.canEdit) return [{ text: NO_EDIT_RIGHT, tone: 'warn' }];
+  if (port.editLocked) return [{ text: port.editLocked, tone: 'warn' }];
+  const next = structuredClone(st);
+  const r = st.result;
+  let of: { salesOrderId: string; salesOrderNumber: string; proformaNumber: string; totalPaise: number };
+  if (port.demo && r && r.salesOrderId === salesOrderId) {
+    // Nothing was saved on the demo: the proforma is this conversation's own.
+    of = { ...r };
+  } else {
+    let p: Awaited<ReturnType<ProformaPort['proformaToEdit']>>;
+    try {
+      p = await port.proformaToEdit(salesOrderId);
+    } catch (err) {
+      const problem = personProblem(err);
+      if (!problem) throw err;
+      return [{ text: problem, tone: 'warn' }];
+    }
+    if (!p) return [{ text: "That proforma can't be changed any more: it may be invoiced, delivered, ready for delivery or cancelled already.", tone: 'warn' }];
+    const c = await port.customer(p.customerId);
+    if (!c) {
+      return [{ text: `${p.customerName}, the customer on ${p.proformaNumber}, is not one of your active customers any more, so it can't be changed here. Change it on sales order ${p.salesOrderNumber}.`, tone: 'warn' }];
+    }
+    // Another customer's email and number are not this one's.
+    if (c.id !== st.customer?.id) {
+      next.email = null;
+      next.phone = null;
+    }
+    next.customer = c;
+    next.lines = p.lines;
+    // Its own type: a bill of supply as saved, else what its customer takes; an export's IGST as saved.
+    next.invoiceType = p.billOfSupply ? 'bos' : typeOfTreatment(c.treatment);
+    next.exportWithTax = p.exportWithTax ?? null;
+    of = { salesOrderId: p.salesOrderId, salesOrderNumber: p.salesOrderNumber, proformaNumber: p.proformaNumber, totalPaise: p.totalPaise };
+  }
+  if (!next.customer || !next.lines.length) return [];
+  next.editOf = {
+    ...of,
+    fromDone: !!r,
+    was: { customer: structuredClone(next.customer), lines: structuredClone(next.lines), invoiceType: next.invoiceType, exportWithTax: next.exportWithTax },
+  };
+  next.result = null;
+  next.source = null;
+  next.invoice = null;
+  next.draft = null;
+  next.typed = null;
+  next.seed = null;
+  next.editing = null;
+  next.reason = null;
+  next.sendBy = null;
+  next.step = 'change';
+  let preview: BotPreview;
+  try {
+    preview = await port.preview(next);
+  } catch (err) {
+    const problem = personProblem(err);
+    if (!problem) throw err;
+    return [{ text: `${bold(of.proformaNumber)} can't be changed here: ${problem}`, tone: 'warn' }];
+  }
+  Object.assign(st, next);
+  return [{
+    text: `Changing ${bold(of.proformaNumber)}, on sales order ${of.salesOrderNumber}. It keeps its PI number and date. This is it as it stands:`,
+    card: { type: 'preview', preview },
+  }];
+}
+
+/** The change given up: the proforma as it was opened, and nothing saved. */
+function cancelEdit(st: BotState): BotMessage[] {
+  const e = st.editOf!;
+  st.customer = e.was.customer;
+  st.lines = e.was.lines;
+  st.invoiceType = e.was.invoiceType;
+  st.exportWithTax = e.was.exportWithTax;
+  st.editOf = null;
+  st.reason = null;
+  st.draft = null;
+  st.typed = null;
+  st.editing = null;
+  st.sendBy = null;
+  // Back where it was opened from: the proforma just made, or the list.
+  if (e.fromDone) {
+    st.result = { salesOrderId: e.salesOrderId, salesOrderNumber: e.salesOrderNumber, proformaNumber: e.proformaNumber, totalPaise: e.totalPaise };
+    st.step = 'done';
+  } else {
+    st.customer = null;
+    st.lines = [];
+    st.step = 'edit-pick';
+  }
+  return [{ text: `Nothing is changed: ${bold(e.proformaNumber)} stays as it was.` }];
+}
+
+async function answerEditPick(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
+  if (choice === 'edit:all') {
+    st.typed = null;
+    return [];
+  }
+  if (choice === 'edit:this' || choice === 'edit:cancel') return [];
+  if (choice.startsWith('edit:')) return openEdit(port, st, choice.slice(5));
+  if (!text) return [];
+  const list = await port.editableProformas();
+  // "PI/26-27/0004", "the proforma for Kumar Steels", "Kumar Steels": what names it.
+  const found = findProformas(proformaQuery(text), list);
+  if (found.length === 1) return openEdit(port, st, found[0].salesOrderId);
+  if (!found.length) {
+    st.typed = null;
+    return list.length ? [{ text: `No proforma you can change matches "${said(text)}". Tap one below, or type its PI number or the company's name.`, tone: 'warn' }] : [];
+  }
+  st.typed = said(text);
+  return [];
+}
+
+function answerReason(st: BotState, choice: string, text: string): BotMessage[] {
+  const why = REASONS[choice] ?? (text.replace(/\s+/g, ' ').trim().length >= 3 ? text.replace(/\s+/g, ' ').trim().slice(0, 500) : null);
+  if (!why) return text ? [{ text: 'Type a few words on why it is being changed, or tap one of the reasons.', tone: 'warn' }] : [];
+  st.reason = why;
+  st.step = 'send';
+  return [];
+}
+
+/** The changes saved over the proforma, then sent again if asked. */
+async function saveEdit(port: ProformaPort, st: BotState): Promise<BotMessage[]> {
+  const e = st.editOf!;
+  let made: PortCreated;
+  try {
+    made = await port.update(st);
+  } catch (err) {
+    const problem = personProblem(err);
+    if (!problem) throw err;
+    st.step = 'review';
+    return [{ text: `I couldn't save the changes: ${problem}`, tone: 'error' }];
+  }
+  st.result = { salesOrderId: made.salesOrderId, salesOrderNumber: made.salesOrderNumber, proformaNumber: made.proformaNumber, totalPaise: made.totalPaise };
+  // A send after this save is its own, not the one after the last save.
+  st.revision += 1;
+  st.editOf = null;
+  st.reason = null;
+  st.step = 'done';
+  const was = made.wasTotalPaise ?? e.totalPaise;
+  const total = made.totalPaise === was ? `The total stays ${inr(made.totalPaise)}.` : `The total was ${inr(was)}; it is now ${inr(made.totalPaise)}.`;
+  return saved(port, st, made, port.demo
+    ? `This is the online demo, so nothing was saved or sent. On your own company, ${bold(made.proformaNumber)} is changed now, keeping its number and date. ${total}`
+    : `Saved. ${bold(made.proformaNumber)} is changed, keeping its number and date, on sales order ${made.salesOrderNumber}. ${total}${addedWords(st, made)}`,
+  { wasTotalPaise: was });
 }
 
 // ── A proforma turned into the tax invoice ───────────────────────────────────
@@ -1325,7 +1621,8 @@ function findProformas(typed: string, list: BotProforma[]): BotProforma[] {
   const byNumber = list.filter((p) => sameDocNumber(t, p.proformaNumber) || sameDocNumber(t, p.salesOrderNumber));
   // A number names one or none; "PI Industries" is a name.
   if (byNumber.length || isDocNumber(t)) return byNumber;
-  const ranked = rankByName(t, list, (p) => [p.customerName], { limit: 50 });
+  // Close enough to be that customer: "Apex Motors" is not Ravi Motors because both are Motors (0.57).
+  const ranked = rankByName(t, list, (p) => [p.customerName], { limit: 50, floor: 0.7 });
   if (!ranked.length) return [];
   // Every proforma of the best-matching customer, not only the first.
   const best = ranked[0].score;
@@ -1671,6 +1968,8 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
         messages: [{
           text: q(stocked ? '7–8' : 8, stocked ? 'Stock and quantity' : 'Quantity',
             `How many ${d?.uqc ?? 'units'} of ${bold(d?.name ?? 'it')}?${stocked ? ` ${qtyText(d!.inStock!)} ${d!.uqc} in stock.` : ''}`),
+          // A line being changed: its quantity as it was, to keep.
+          ...(d?.was ? { options: [{ id: 'qty:keep', label: `Keep ${qtyText(d.was.qty)} ${d.uqc ?? ''}`.trim(), hint: 'as it was' }] } : {}),
         }],
         input: { kind: 'number', placeholder: `Quantity in ${d?.uqc ?? 'units'}` },
       };
@@ -1681,9 +1980,13 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
       const earned = (terms?.discounts ?? [])
         .filter((r) => (r.itemId === null || r.itemId === d?.itemId) && (d?.qty ?? 0) >= r.minQty)
         .reduce((best, r) => Math.max(best, r.discountPct), 0);
+      // A line being changed: its discount as it was comes first.
+      const was = d?.was;
+      const kept = was?.discountPct ? `${(was.discountLabel ?? `${was.discountPct}%`).replace(/\s*off$/i, '')} off` : null;
       const options: BotOption[] = [
-        ...(earned > 0 ? [{ id: `disc:${earned}`, label: `${earned}%`, hint: `${name}'s price list`, primary: true }] : []),
-        { id: 'disc:none', label: 'No discount', primary: !(earned > 0) },
+        ...(kept ? [{ id: 'disc:keep', label: `Keep ${kept}`, hint: 'as it was', primary: true }] : []),
+        ...(earned > 0 ? [{ id: `disc:${earned}`, label: `${earned}%`, hint: `${name}'s price list`, primary: !was }] : []),
+        { id: 'disc:none', label: 'No discount', primary: was ? !kept : !(earned > 0), ...(was && !kept ? { hint: 'as it was' } : {}) },
         ...[5, 10].filter((p) => p !== earned).map((p) => ({ id: `disc:${p}`, label: `${p}%` })),
       ];
       return {
@@ -1704,7 +2007,7 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
     case 'change':
       return {
         messages: [{
-          text: 'What would you like to change?',
+          text: st.editOf ? `What would you like to change in ${bold(st.editOf.proformaNumber)}?` : 'What would you like to change?',
           options: [
             ...st.lines.flatMap((l, i) => [
               { id: `chg:line:${i}`, label: `Quantity or discount: ${l.name}` },
@@ -1714,7 +2017,8 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
             { id: 'chg:add', label: 'Add another item' },
             { id: 'chg:customer', label: 'A different customer' },
             { id: 'chg:type', label: 'The invoice type', hint: st.invoiceType ? INVOICE_TYPE_LABEL[st.invoiceType] : undefined },
-            { id: 'chg:back', label: 'Nothing, back to the proforma', primary: true },
+            { id: 'chg:back', label: st.editOf ? 'Nothing more: back to the proforma to save it' : 'Nothing, back to the proforma', primary: true },
+            ...(st.editOf ? [{ id: 'edit:cancel', label: 'Cancel: keep it as it was' }] : []),
           ],
         }],
         input: { kind: 'none', placeholder: '' },
@@ -1737,10 +2041,21 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
           text: 'Anything else?',
           options: [
             { id: 'restart', label: 'Make another proforma', primary: true },
+            ...(port.canEdit && !port.editLocked ? [{ id: 'edit:this', label: 'Edit this proforma', hint: 'Items, quantities, discount, customer or type' }] : []),
             ...(port.canInvoice ? [{ id: 'inv:this', label: 'Make the tax invoice from it now', hint: 'When the customer is ready to buy' }] : []),
           ],
         }],
-        input: { kind: 'text', placeholder: 'Or "proforma for <company>"' },
+        input: { kind: 'text', placeholder: port.canEdit && !port.editLocked ? 'Or "edit it", or "proforma for <company>"' : 'Or "proforma for <company>"' },
+      };
+    case 'edit-pick':
+      return askEditPick(port, st);
+    case 'edit-reason':
+      return {
+        messages: [{
+          text: `${bold('Why are you changing it?')}  \nYour company keeps a reason for every change in the audit trail, beside who made it and when.`,
+          options: [...Object.entries(REASONS).map(([id, label]) => ({ id, label })), { id: 'edit:cancel', label: 'Cancel: keep it as it was' }],
+        }],
+        input: { kind: 'text', placeholder: 'The reason for the change' },
       };
     case 'inv-pick':
       return askInvoicePick(port, st);
@@ -1805,6 +2120,39 @@ async function askInvoicePick(port: ProformaPort, st: BotState): Promise<Asked> 
   };
 }
 
+async function askEditPick(port: ProformaPort, st: BotState): Promise<Asked> {
+  const list = await port.editableProformas();
+  if (!list.length) {
+    return {
+      messages: [{
+        text: port.demo
+          ? 'The sample company has no proforma to change yet. Make one first: when it is made, tap **Edit this proforma**.'
+          : 'There is no proforma to change: each one is invoiced or delivered already, or none has been made yet. Make one first.',
+        options: [{ id: 'restart', label: 'Make a proforma', primary: true }],
+      }],
+      input: { kind: 'text', placeholder: 'Or "proforma for <company>"' },
+    };
+  }
+  const shown = st.typed ? findProformas(st.typed, list) : list;
+  const options: BotOption[] = shown.slice(0, 8).map((p) => ({
+    id: `edit:${p.salesOrderId}`,
+    label: `${p.proformaNumber} · ${p.customerName}`,
+    hint: `${inr(p.totalPaise)} · ${dmy(p.proformaDate)} · ${p.salesOrderNumber}`,
+  }));
+  if (st.typed) options.push({ id: 'edit:all', label: `All proformas you can change (${list.length})` });
+  const more = !st.typed && list.length > 8 ? ` The ${list.length - 8} older ones: type the PI number or the company's name.` : '';
+  const moreTyped = st.typed && shown.length > 8 ? ` The latest 8 of ${shown.length} are below: type the PI number for another.` : '';
+  return {
+    messages: [{
+      text: st.typed
+        ? `These proformas match "${st.typed}". Which one?${moreTyped}`
+        : `${bold('Which proforma?')}  \nWhich proforma do you want to change? Tap it, or type its PI number or the company's name. One invoiced or delivered already can't be changed.${more}`,
+      options,
+    }],
+    input: { kind: 'text', placeholder: 'PI number or company name' },
+  };
+}
+
 async function askInvoiceReview(port: ProformaPort, st: BotState): Promise<Asked> {
   const src = st.source!;
   const order: BotLink[] = port.demo ? [] : [{ label: `Change it on sales order ${src.salesOrderNumber}`, href: `/sales/sales-orders/${src.salesOrderId}` }];
@@ -1846,6 +2194,22 @@ function lookupNote(c: BotCustomer): string | undefined {
 async function askReview(port: ProformaPort, st: BotState): Promise<Asked> {
   try {
     const preview = await port.preview(st);
+    const e = st.editOf;
+    if (e) {
+      const total = preview.totalPaise === e.totalPaise ? '' : ` The total goes from ${inr(e.totalPaise)} to ${inr(preview.totalPaise)}.`;
+      return {
+        messages: [{
+          text: `Here is ${bold(e.proformaNumber)} with your changes, as it will be saved: the same PI number and date.${total} Save it?`,
+          card: { type: 'preview', preview },
+          options: [
+            { id: 'review:ok', label: 'Save changes', primary: true },
+            { id: 'review:change', label: 'Change something else' },
+            { id: 'edit:cancel', label: 'Cancel: keep it as it was' },
+          ],
+        }],
+        input: { kind: 'text', placeholder: 'Or type save, or what to change' },
+      };
+    }
     return {
       messages: [{
         text: `Here is the ${preview.typeLabel ? `${preview.typeLabel} ` : ''}proforma for ${bold(preview.customerName)}. Does it look right?`,
@@ -1868,22 +2232,27 @@ function askSend(port: ProformaPort, st: BotState): Asked {
   const email = st.email ?? c.email;
   const phone = st.phone ?? c.phone;
   const invoicing = isInvoiceStep(st.step);
-  const verb = invoicing ? 'Make' : 'Create';
+  const editing = !invoicing && !!st.editOf;
+  const verb = invoicing ? 'Make' : editing ? 'Save' : 'Create';
   const options: BotOption[] = [
     { id: 'send:whatsapp', label: `${verb} it and send on WhatsApp`, hint: phone ?? 'I will ask for the number', primary: true },
     { id: 'send:email', label: `${verb} it and email it`, hint: email ?? 'I will ask for the address' },
     { id: 'send:both', label: `${verb} it and send both ways` },
     { id: 'send:none', label: `${verb} it, don't send yet` },
+    ...(editing ? [{ id: 'edit:cancel', label: 'Cancel: keep it as it was' }] : []),
   ];
   const notes = [
     port.mailReady || port.demo ? null : 'Email is not set up on this server yet, so for email I will open your own mail app with everything filled in.',
   ].filter(Boolean);
   const body = invoicing
     ? `How should the tax invoice go to ${bold(c.name)}? Making it posts it to your books and marks the order Ready for delivery.`
-    : `How should it go to ${bold(c.name)}? Creating it saves the proforma.`;
+    : editing
+      ? `Send the changed proforma to ${bold(c.name)} again? Saving it changes ${st.editOf!.proformaNumber} in place: the same number and date.`
+      : `How should it go to ${bold(c.name)}? Creating it saves the proforma.`;
+  const full = `${body}${notes.length ? `  \n${notes.join(' ')}` : ''}`;
   return {
     messages: [{
-      text: q(invoicing ? 3 : 10, 'Send', `${body}${notes.length ? `  \n${notes.join(' ')}` : ''}`),
+      text: editing ? `${bold('Save and send')}  \n${full}` : q(invoicing ? 3 : 10, 'Send', full),
       options,
     }],
     input: { kind: 'text', placeholder: 'Or type an email or WhatsApp number' },

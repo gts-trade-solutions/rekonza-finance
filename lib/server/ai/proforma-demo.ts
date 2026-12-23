@@ -14,6 +14,9 @@ import 'server-only';
 // way — the one just made in the conversation, or one the sample company had
 // open when it was recorded — and named as the next invoice and challan.
 //
+// A proforma changed (the one just made, or a recorded one) is worked out the
+// same way again and keeps its numbers; nothing is saved.
+//
 // A GSTIN typed on the demo never reaches a paid lookup (the demo is public):
 // it is answered from what the number itself says, or, for the two sample
 // GSTINs the recording carries, from their sample record, so a visitor can see
@@ -47,7 +50,10 @@ export interface ProformaDemoRecording {
   /** The last numbers used, so the demo's proforma (and its invoice and challan) read as the next ones. */
   lastNumbers: { so: string | null; pi: string | null; inv?: string | null; dc?: string | null };
   /** The sample company's proformas still to invoice, with their lines, for turning one into the invoice. */
-  proformas?: (BotProforma & { lines: BotLine[] } & ProformaTax)[];
+  proformas?: (BotProforma & { lines: BotLine[] } & ProformaTax & {
+    /** Whether the book would let it be changed, and the demo can show it as the book would (recorded). */
+    editable?: boolean;
+  })[];
   /** Sample GST records, for showing the address fill in from a GSTIN. */
   samples: Record<string, PortLookup>;
   /** The customers' price lists, by customer id (only those who have one). */
@@ -62,6 +68,13 @@ const rec = recordingJson as unknown as ProformaDemoRecording;
 function nextNumber(last: string | null, fallback: string) {
   const m = last?.match(/^(.*?)(\d+)$/);
   return m ? `${m[1]}${String(Number(m[2]) + 1).padStart(m[2].length, '0')}` : fallback;
+}
+
+/** A recorded proforma as the conversation takes it: without what only the recording keeps. */
+function asRecorded(p: NonNullable<ProformaDemoRecording['proformas']>[number]) {
+  const pf = structuredClone(p);
+  delete pf.editable;
+  return pf;
 }
 
 export function demoPort(recording: ProformaDemoRecording = rec): ProformaPort {
@@ -102,11 +115,13 @@ export function demoPort(recording: ProformaDemoRecording = rec): ProformaPort {
       lines: lines.map(({ l, t, gross }) => ({
         name: l.name, hsnSac: l.hsnSac, qty: l.qty, uqc: l.uqc, ratePaise: l.ratePaise, discountPct: l.discountPct,
         discountPaise: gross - t.taxable, taxablePaise: t.taxable, gstRatePct: l.gstRatePct, taxPaise: t.total - t.taxable,
-        totalPaise: t.total, isNew: !l.itemId,
+        totalPaise: t.total, isNew: !l.itemId && !l.free,
       })),
       subtotalPaise: tax.taxablePaise, cgstPaise: tax.cgstPaise, sgstPaise: tax.sgstPaise, igstPaise: tax.igstPaise, cessPaise: tax.cessPaise,
-      roundOffPaise: roundOff, totalPaise: rounded, date: today,
-      adds: [...(c.id ? [] : [`${c.name} as a new customer`]), ...st.lines.filter((l) => !l.itemId).map((l) => `${l.name} as a new product`)],
+      // A recorded proforma being changed keeps its own date.
+      roundOffPaise: roundOff, totalPaise: rounded,
+      date: (st.editOf && recording.proformas?.find((x) => x.salesOrderId === st.editOf!.salesOrderId)?.proformaDate) || today,
+      adds: [...(c.id ? [] : [`${c.name} as a new customer`]), ...st.lines.filter((l) => !l.itemId && !l.free).map((l) => `${l.name} as a new product`)],
     };
   }
 
@@ -180,7 +195,7 @@ export function demoPort(recording: ProformaDemoRecording = rec): ProformaPort {
         ),
         totalPaise: p.totalPaise,
         addedCustomer: !st.customer?.id,
-        addedItems: st.lines.filter((l) => !l.itemId).map((l) => l.name),
+        addedItems: st.lines.filter((l) => !l.itemId && !l.free).map((l) => l.name),
       };
     },
     async send(st) {
@@ -197,7 +212,7 @@ export function demoPort(recording: ProformaDemoRecording = rec): ProformaPort {
     },
     async proforma(id) {
       const p = recording.proformas?.find((x) => x.salesOrderId === id);
-      return p ? structuredClone(p) : null;
+      return p ? asRecorded(p) : null;
     },
     async invoicePreview(st) {
       const goods = st.lines.some((l) => l.kind === 'goods');
@@ -228,6 +243,30 @@ export function demoPort(recording: ProformaDemoRecording = rec): ProformaPort {
     },
     async sendInvoice(st) {
       return { done: [], problems: [`Nothing is sent from the online demo. On your own company the invoice goes ${sentWhere(st)}, with a link to view, download and pay it.`], links: [] };
+    },
+
+    // ── A proforma changed: worked out again, its numbers kept, nothing saved ──
+    canEdit: true,
+    changeReasons: false,
+    editLocked: null,
+    async editableProformas() {
+      const editable = new Set((recording.proformas ?? []).filter((x) => x.editable !== false).map((x) => x.salesOrderId));
+      return (await this.openProformas()).filter((p) => !p.partlyInvoiced && editable.has(p.salesOrderId));
+    },
+    async proformaToEdit(id) {
+      const p = recording.proformas?.find((x) => x.salesOrderId === id);
+      if (!p || p.partlyInvoiced || p.editable === false) return null;
+      return asRecorded(p);
+    },
+    async update(st) {
+      const e = st.editOf;
+      if (!e) throw badRequest('Pick the proforma to change first.');
+      const p = preview(st);
+      return {
+        salesOrderId: e.salesOrderId, salesOrderNumber: e.salesOrderNumber, proformaNumber: e.proformaNumber, totalPaise: p.totalPaise,
+        addedCustomer: !st.customer?.id,
+        addedItems: st.lines.filter((l) => !l.itemId && !l.free).map((l) => l.name),
+      };
     },
   };
 }

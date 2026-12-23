@@ -14,9 +14,9 @@ import { sql } from 'kysely';
 import { db, type Trx } from '../../lib/server/db';
 import { installChartOfAccounts, accountIds, CODE } from '../../lib/server/ledger/chart-of-accounts';
 import {
-  ambiguousDiscount, asksForInvoice, asksForProforma, asksToMakeProforma, isDocNumber, proformaQuery, clearWinner, companyFromRequest, discountPct, findGstin, findPhone, findStateCode,
+  ambiguousDiscount, asksForInvoice, asksForProforma, asksToEdit, asksToMakeProforma, isDocNumber, proformaQuery, clearWinner, companyFromRequest, discountPct, findGstin, findPhone, findStateCode,
   invoiceTypeIn, looksLikeAddress, rankByName, readCountry, readDiscount, readExportTax, readInvoiceType, readQuantity, readYesNo, sameDocNumber, saysOnlyInvoice, scoreName,
-  splitProductLine, typeAnswer, typeLead,
+  splitProductLine, typeAnswer, typeLead, customerChangeIn,
 } from '../../lib/ai/proforma-parse';
 import { cloneDocument } from '../../lib/server/services/clone-document';
 import { createProfile } from '../../lib/server/services/recurring-profiles';
@@ -32,6 +32,9 @@ import { createSalesOrder, updateSalesDocument } from '../../lib/server/services
 import { challanFromSalesOrder, invoiceFromChallan } from '../../lib/server/services/order-flow';
 import { printableDocument } from '../../lib/server/services/document-print';
 import { indiaToday } from '../../lib/server/services/held-journals';
+import { setPolicies } from '../../lib/server/services/org-settings';
+import { saveDocPreferences } from '../../lib/server/services/doc-preferences';
+import { gstinCheckChar } from '../../lib/gst/withholding';
 
 // ── Reading what is typed ────────────────────────────────────────────────────
 
@@ -268,11 +271,45 @@ const PROFORMAS: BotProforma[] = [
   { salesOrderId: '9', salesOrderNumber: 'SO/26-27/0009', proformaNumber: 'PI/26-27/0005', proformaDate: '2026-12-21', customerId: '12', customerName: 'Kumar Steels', totalPaise: 2360_00, partlyInvoiced: false },
 ];
 
+test('a request to change a proforma is told from what is to change in it, from an invoice and from a question', () => {
+  const e = (t: string) => asksToEdit(t);
+  assert.deepEqual(e('edit it'), { query: '', named: false, proforma: false, rest: '' });
+  assert.deepEqual(e('Edit this proforma'), { query: '', named: false, proforma: true, rest: '' });
+  assert.deepEqual(e('I want to edit the proforma invoice'), { query: '', named: false, proforma: true, rest: '' });
+  assert.deepEqual(e('i want edit option there'), { query: '', named: false, proforma: false, rest: 'there' });
+  assert.deepEqual(e('change the quantity'), { query: '', named: false, proforma: false, rest: '' });
+  assert.deepEqual(e('change the invoice type'), { query: '', named: false, proforma: false, rest: '' });
+  assert.deepEqual(e('change PI/26-27/0003'), { query: 'PI/26-27/0003', named: true, proforma: true, rest: '' });
+  assert.deepEqual(e('PI/26-27/0003 edit'), { query: 'PI/26-27/0003', named: true, proforma: true, rest: '' });
+  assert.deepEqual(e('please modify the proforma for Kumar Steels'), { query: 'Kumar Steels', named: true, proforma: true, rest: 'Kumar Steels' });
+  assert.deepEqual(e("edit Kumar Steels' proforma"), { query: 'Kumar Steels', named: true, proforma: true, rest: 'Kumar Steels' });
+  assert.deepEqual(e('can you change the quantity in the proforma?'), { query: '', named: false, proforma: true, rest: '' });
+  // A company named without the word proforma is what is left, for the assistant to look up.
+  assert.deepEqual(e('Edit Apex Motors'), { query: '', named: false, proforma: false, rest: 'Apex Motors' });
+  // A company whose name has a setup word in it is still a company.
+  assert.equal(e('edit the proforma for Design Works')?.query, 'Design Works');
+  // About the proforma's look or setup: a question for the AI, not a proforma to change (the independent check's cases).
+  for (const q of ['change the proforma template', 'update proforma terms and conditions', 'fix the proforma PDF logo', 'update the PI series',
+    'update me on proforma status', 'can you change the proforma template?']) assert.equal(e(q), null, q);
+  // Not a change to a proforma.
+  assert.equal(e('how do I edit a proforma?'), null);
+  assert.equal(e('what is a proforma'), null);
+  assert.equal(e('edit the invoice for Ravi Motors'), null);
+  assert.equal(e('change it to invoice'), null);
+  assert.equal(e('Ravi Motors'), null);
+  // A name that starts with an edit word names no proforma, so it opens nothing outside the end of one.
+  assert.equal(e('Alter Engineering')?.proforma ?? false, false);
+  assert.equal(e('make a proforma for Kumar Steels'), null);
+});
+
 function fakePort(over: Partial<ProformaPort> = {}) {
   const created: BotState[] = [];
   const sent: BotState[] = [];
   const invoices: BotState[] = [];
   const invoiceSends: BotState[] = [];
+  const updates: BotState[] = [];
+  // What a change saved leaves on the stand-in book, read back when the proforma is opened again.
+  const saved = new Map<string, { lines: BotState['lines']; totalPaise: number }>();
   const port: ProformaPort = {
     demo: false, today: '2026-12-22', orgName: 'Test Co', branchStateCode: '33', hsnDigits: 4, mailReady: true,
     exports: { lutArn: 'AD3303260456781', lutGap: null, defaultWithTax: false },
@@ -322,10 +359,30 @@ function fakePort(over: Partial<ProformaPort> = {}) {
       invoiceSends.push(structuredClone(st));
       return { done: ['WhatsApp is ready'], problems: [], links: [{ label: 'Send on WhatsApp', href: 'https://wa.me/919840012345', external: true, primary: true }] };
     },
+    canEdit: true,
+    changeReasons: false,
+    editLocked: null,
+    async editableProformas() { return structuredClone(PROFORMAS.filter((p) => !p.partlyInvoiced)); },
+    async proformaToEdit(id) {
+      const p = PROFORMAS.find((x) => x.salesOrderId === id && !x.partlyInvoiced);
+      const now = saved.get(id);
+      return p ? { ...structuredClone(p), lines: structuredClone(now?.lines ?? [{ ...SAVED_LINE }]), totalPaise: now?.totalPaise ?? p.totalPaise, billOfSupply: false, exportWithTax: null } : null;
+    },
+    async update(st) {
+      updates.push(structuredClone(st));
+      const e = st.editOf!;
+      // What the lines come to with 18% GST, so a change shows in the total.
+      const totalPaise = Math.round(st.lines.reduce((s, l) => s + l.ratePaise * l.qty * (1 - l.discountPct / 100), 0) * 1.18);
+      saved.set(e.salesOrderId, { lines: structuredClone(st.lines), totalPaise });
+      return { salesOrderId: e.salesOrderId, salesOrderNumber: e.salesOrderNumber, proformaNumber: e.proformaNumber, totalPaise, addedCustomer: !st.customer?.id, addedItems: [] } satisfies PortCreated;
+    },
     ...over,
   };
-  return { port, created, sent, invoices, invoiceSends };
+  return { port, created, sent, invoices, invoiceSends, updates };
 }
+
+/** A proforma's line as the book has it: 4 brake pad sets at ₹1,000, no discount (₹4,720 with GST). */
+const SAVED_LINE = { kind: 'goods' as const, itemId: '1', name: 'Brake pad set', hsnSac: '8708', uqc: 'SET', ratePaise: 1000_00, gstRatePct: 18, qty: 4, discountPct: 0, discountLabel: null, inStock: null };
 
 /**
  * Answers in turn, each checked against the step it was given at; the last
@@ -1225,6 +1282,351 @@ test('sending the invoice: the number asked for; held for approval is not sent; 
 
 // ── On the real book ─────────────────────────────────────────────────────────
 
+// ── A proforma made already, changed ─────────────────────────────────────────
+
+/** The proforma made at the end of a conversation: 4 brake pad sets for Ravi Motors, not sent. */
+async function madeOne(port: ProformaPort) {
+  return talk(port, [
+    ['company', { choice: 'cust:11' }],
+    ['kind', { choice: 'kind:goods' }],
+    ['product', { choice: 'item:1' }],
+    ['qty', { text: '4' }],
+    ['discount', { choice: 'disc:none' }],
+    ['more', { choice: 'more:no' }],
+    ['review', { choice: 'review:ok' }],
+    ['send', { choice: 'send:none' }],
+  ]);
+}
+const again = (s: BotState) => BotStateSchema.parse(JSON.parse(JSON.stringify(s)));
+const texts = (t: BotTurn) => t.messages.map((m) => m.text).join(' | ');
+
+test('the proforma just made is changed in the same conversation: the same number, the new total, sent again as its own', async () => {
+  const { port, created, sent, updates } = fakePort();
+  const made = await madeOne(port);
+  assert.equal(made.state.step, 'done');
+  const offered = made.messages.flatMap((m) => m.options ?? []);
+  assert.ok(offered.some((o) => o.id === 'edit:this' && o.label === 'Edit this proforma'), 'offered once the proforma is made');
+
+  // Opened at what to change, with the proforma as it stands.
+  let t = await proformaTurn(port, again(made.state), { choice: 'edit:this' });
+  assert.equal(t.state.step, 'change', texts(t));
+  assert.equal(t.state.editOf?.proformaNumber, 'PI/26-27/0003');
+  assert.equal(t.state.editOf?.fromDone, true);
+  assert.equal(t.state.result, null);
+  assert.ok(t.messages.some((m) => /Changing \*\*PI\/26-27\/0003\*\*, on sales order SO\/26-27\/0007/.test(m.text) && m.card?.type === 'preview'), texts(t));
+  const change = t.messages.flatMap((m) => m.options ?? []).map((o) => o.id);
+  for (const id of ['chg:line:0', 'chg:rate:0', 'chg:remove:0', 'chg:add', 'chg:customer', 'chg:type', 'chg:back', 'edit:cancel']) assert.ok(change.includes(id), `offers ${id}`);
+
+  // The quantity and discount changed through the same questions.
+  t = await proformaTurn(port, again(t.state), { choice: 'chg:line:0' });
+  assert.equal(t.state.step, 'qty');
+  t = await proformaTurn(port, again(t.state), { text: '6' });
+  t = await proformaTurn(port, again(t.state), { choice: 'disc:10' });
+  assert.equal(t.state.step, 'review', texts(t));
+  assert.ok(t.messages.some((m) => /Here is \*\*PI\/26-27\/0003\*\* with your changes/.test(m.text)), texts(t));
+  const review = t.messages.flatMap((m) => m.options ?? []);
+  assert.deepEqual(review.map((o) => o.id), ['review:ok', 'review:change', 'edit:cancel']);
+  assert.equal(review[0].label, 'Save changes');
+
+  t = await proformaTurn(port, again(t.state), { text: 'save' });
+  assert.equal(t.state.step, 'send', 'typed "save" is yes');
+  assert.ok(t.messages.some((m) => m.options?.some((o) => o.id === 'send:none' && o.label === "Save it, don't send yet")), texts(t));
+  t = await proformaTurn(port, again(t.state), { choice: 'send:email' });
+  assert.equal(t.state.step, 'done', texts(t));
+  assert.equal(created.length, 1, 'not made again');
+  assert.equal(updates.length, 1, 'saved over it once');
+  assert.deepEqual([updates[0].lines[0].qty, updates[0].lines[0].discountPct], [6, 10]);
+  assert.equal(updates[0].editOf?.salesOrderId, '7');
+  // 6 × ₹1,000 less 10% = ₹5,400 + 18% = ₹6,372.
+  assert.deepEqual(t.state.result, { salesOrderId: '7', salesOrderNumber: 'SO/26-27/0007', proformaNumber: 'PI/26-27/0003', totalPaise: 6372_00 });
+  assert.deepEqual([t.state.revision, t.state.editOf], [1, null]);
+  const done = t.messages.find((m) => m.card?.type === 'done')!;
+  assert.match(done.text, /^Saved\. \*\*PI\/26-27\/0003\*\* is changed, keeping its number and date, on sales order SO\/26-27\/0007\. The total was ₹4,720\.00; it is now ₹6,372\.00\./);
+  assert.ok(done.card?.type === 'done' && done.card.edited === true && done.card.wasTotalPaise === 4720_00 && done.card.totalPaise === 6372_00);
+  assert.equal(sent.length, 1, 'sent, the changed one');
+  assert.deepEqual([sent[0].revision, sent[0].email], [1, 'accounts@ravi.example'], 'a send of its own, to the email on file');
+
+  // Changed again, typed: then given up, it is as it was saved.
+  t = await proformaTurn(port, again(t.state), { text: 'change the quantity' });
+  assert.equal(t.state.step, 'change', texts(t));
+  t = await proformaTurn(port, again(t.state), { choice: 'chg:remove:0' });
+  assert.equal(t.state.step, 'kind', 'the last line removed: an item asked for');
+  t = await proformaTurn(port, again(t.state), { text: 'cancel the edit' });
+  assert.equal(t.state.step, 'done', texts(t));
+  assert.ok(t.messages.some((m) => /Nothing is changed: \*\*PI\/26-27\/0003\*\* stays as it was/.test(m.text)));
+  assert.deepEqual([t.state.lines.length, t.state.lines[0].qty, t.state.result?.totalPaise, t.state.editOf], [1, 6, 6372_00, null]);
+  assert.equal(updates.length, 1, 'nothing saved');
+  // And the tax invoice from it is still offered.
+  assert.ok(t.messages.some((m) => m.options?.some((o) => o.id === 'inv:this')));
+});
+
+test('a proforma picked to change: by number, company or the list; invoiced in part, another customer\'s or not on file is refused; the reason asked when the company keeps one', async () => {
+  const { port, updates } = fakePort();
+  // The greeting offers it beside invoicing one.
+  const hello = await proformaTurn(port, null, null);
+  assert.ok(hello.messages.some((m) => m.options?.some((o) => o.id === 'mode:edit')));
+
+  // By its number, typed to start.
+  let t = await proformaTurn(port, null, { text: 'edit PI/26-27/0003' });
+  assert.equal(t.state.step, 'change', texts(t));
+  assert.deepEqual([t.state.editOf?.salesOrderId, t.state.editOf?.fromDone, t.state.customer?.id, t.state.invoiceType], ['7', false, '11', 'b2b']);
+  // Given up: back to the list, not to a proforma "made".
+  t = await proformaTurn(port, again(t.state), { choice: 'edit:cancel' });
+  assert.equal(t.state.step, 'edit-pick', texts(t));
+  assert.deepEqual([t.state.customer, t.state.lines], [null, []]);
+  // The list: what can still be changed (PI/26-27/0004 is invoiced in part).
+  const ids = t.messages.flatMap((m) => m.options ?? []).map((o) => o.id);
+  assert.deepEqual(ids, ['edit:7', 'edit:9']);
+  t = await proformaTurn(port, again(t.state), { text: 'PI/26-27/0004' });
+  assert.ok(t.messages.some((m) => /No proforma you can change matches "PI\/26-27\/0004"/.test(m.text)), texts(t));
+  // A customer no longer on file: said, and nothing opened.
+  t = await proformaTurn(port, again(t.state), { choice: 'edit:9' });
+  assert.equal(t.state.step, 'edit-pick');
+  assert.ok(t.messages.some((m) => m.tone === 'warn' && /Kumar Steels, the customer on PI\/26-27\/0005, is not one of your active customers/.test(m.text)), texts(t));
+  // By the company, from the button.
+  t = await proformaTurn(port, null, { choice: 'mode:edit' });
+  assert.equal(t.state.step, 'edit-pick');
+  t = await proformaTurn(port, again(t.state), { text: 'the proforma for Ravi Motors' });
+  assert.equal(t.state.editOf?.salesOrderId, '7', texts(t));
+  // Part way through choosing, a new proforma asked for is one.
+  const fresh = await proformaTurn(port, again({ ...t.state, step: 'edit-pick', editOf: null }), { text: 'make a new proforma' });
+  assert.equal(fresh.state.step, 'type');
+
+  // Once one is made, another named is picked from the list, not this one changed.
+  const made = await madeOne(port);
+  const other = await proformaTurn(port, again(made.state), { text: 'edit the proforma for Kumar Steels' });
+  assert.equal(other.state.step, 'edit-pick', texts(other));
+  const same = await proformaTurn(port, again(made.state), { text: 'edit PI 3' });
+  assert.deepEqual([same.state.step, same.state.editOf?.fromDone], ['change', true], texts(same));
+  // Turning it into the invoice, or making another, is still read as that.
+  assert.equal((await proformaTurn(port, again(made.state), { text: 'convert it to invoice' })).state.step, 'inv-review');
+  assert.equal((await proformaTurn(port, again(made.state), { text: 'a proforma for Kumar Steels' })).state.step, 'type');
+
+  // A company that keeps a reason for every change: asked before saving, and saved with it.
+  const strict = fakePort({ changeReasons: true });
+  t = await proformaTurn(strict.port, null, { text: 'change PI/26-27/0003' });
+  t = await proformaTurn(strict.port, again(t.state), { choice: 'chg:back' });
+  assert.equal(t.state.step, 'review');
+  t = await proformaTurn(strict.port, again(t.state), { choice: 'review:ok' });
+  assert.equal(t.state.step, 'edit-reason', texts(t));
+  assert.ok(t.messages.some((m) => m.options?.some((o) => o.id === 'why:customer')));
+  t = await proformaTurn(strict.port, again(t.state), { text: 'ok' });
+  assert.equal(t.state.step, 'edit-reason', 'two letters are not a reason');
+  t = await proformaTurn(strict.port, again(t.state), { text: 'Customer wants 2 more sets' });
+  assert.equal(t.state.step, 'send');
+  t = await proformaTurn(strict.port, again(t.state), { choice: 'send:none' });
+  assert.equal(t.state.step, 'done', texts(t));
+  assert.equal(strict.updates[0].reason, 'Customer wants 2 more sets');
+  assert.equal(t.state.reason, null, 'the next change asks again');
+  assert.equal(updates.length, 0);
+
+  // Someone who may not edit sales: not offered, and told when asked.
+  const viewer = fakePort({ canEdit: false });
+  const end = await madeOne(viewer.port);
+  assert.ok(!end.messages.some((m) => m.options?.some((o) => o.id === 'edit:this')));
+  const no = await proformaTurn(viewer.port, null, { text: 'edit PI/26-27/0003' });
+  assert.ok(no.messages.some((m) => m.tone === 'warn' && /needs the right to edit sales/.test(m.text)), texts(no));
+  assert.equal(no.state.step, 'type');
+  const refused = await proformaTurn(viewer.port, again(end.state), { choice: 'edit:this' });
+  assert.equal(refused.state.step, 'done');
+  assert.ok(refused.messages.some((m) => /needs the right to edit sales/.test(m.text)));
+  assert.equal(viewer.updates.length, 0);
+});
+
+test('the independent check\'s cases for changing one: another company named, a company named like a request, the order locked, cancel on every step, a reason like "wrong invoice type", a typed line on a bill of supply', async () => {
+  const APEX = { id: '13', name: 'Apex Motors', legalName: null, tradeName: null, gstin: null, city: 'Chennai', stateCode: '33', treatment: 'unregistered' as const };
+  const ALTER = { ...APEX, id: '14', name: 'Alter Engineering' };
+  const { port } = fakePort({
+    async customers() { return [{ id: '11', name: 'Ravi Motors', legalName: RAVI.legalName, tradeName: null, gstin: RAVI.gstin, city: 'Chennai', stateCode: '33', treatment: 'registered' }, APEX, ALTER]; },
+  });
+  const made = await madeOne(port);
+  // "Edit Apex Motors" once Ravi Motors' proforma is made: Apex Motors' proformas, not this one.
+  const apex = await proformaTurn(port, again(made.state), { text: 'Edit Apex Motors' });
+  assert.equal(apex.state.step, 'edit-pick', texts(apex));
+  assert.equal(apex.state.editOf, null);
+  assert.ok(apex.messages.some((m) => /No proforma you can change matches "Apex Motors"/.test(m.text)), 'Apex Motors has none: not Ravi Motors\' one');
+  // "Edit Ravi Motors": this one.
+  const ravi = await proformaTurn(port, again(made.state), { text: 'edit Ravi Motors' });
+  assert.deepEqual([ravi.state.step, ravi.state.editOf?.salesOrderId], ['change', '7'], texts(ravi));
+  // "Alter Engineering", a customer on file, is a name: not a change asked for.
+  const alter = await proformaTurn(port, again(made.state), { text: 'Alter Engineering' });
+  assert.deepEqual([alter.state.step, alter.state.editOf], ['done', null], texts(alter));
+
+  // Cancel is on every step of a change, and a reason that reads like "wrong invoice type" is a reason.
+  const strict = fakePort({ changeReasons: true });
+  let t = await proformaTurn(strict.port, null, { text: 'edit PI/26-27/0003' });
+  t = await proformaTurn(strict.port, again(t.state), { choice: 'chg:back' });
+  t = await proformaTurn(strict.port, again(t.state), { choice: 'review:ok' });
+  assert.ok(t.messages.some((m) => m.options?.some((o) => o.id === 'edit:cancel')), 'at the reason');
+  t = await proformaTurn(strict.port, again(t.state), { text: 'Wrong invoice type' });
+  assert.deepEqual([t.state.step, t.state.reason], ['send', 'Wrong invoice type'], texts(t));
+  assert.ok(t.messages.some((m) => m.options?.some((o) => o.id === 'edit:cancel')), 'at the send');
+  t = await proformaTurn(strict.port, again(t.state), { choice: 'edit:cancel' });
+  assert.equal(t.state.step, 'edit-pick');
+  assert.equal(strict.updates.length, 0);
+
+  // The company's Sales Order Preferences keep confirmed orders as they are: not offered, and said when asked.
+  const LOCK = "Your Sales Order Preferences don't allow editing confirmed orders.";
+  const locked = fakePort({ editLocked: LOCK });
+  const end = await madeOne(locked.port);
+  assert.ok(!end.messages.some((m) => m.options?.some((o) => o.id === 'edit:this' || o.id === 'mode:edit')));
+  const asked = await proformaTurn(locked.port, again(end.state), { text: 'edit it' });
+  assert.equal(asked.state.step, 'done');
+  assert.ok(asked.messages.some((m) => m.tone === 'warn' && m.text === LOCK), texts(asked));
+  const typed = await proformaTurn(locked.port, null, { text: 'edit PI/26-27/0003' });
+  assert.ok(typed.messages.some((m) => m.text === LOCK) && typed.state.step === 'type', texts(typed));
+  assert.ok(!(await proformaTurn(locked.port, null, null)).messages.some((m) => m.options?.some((o) => o.id === 'mode:edit')), 'not in the greeting');
+
+  // A line typed on a bill of supply (no item) keeps its tax: its quantity changed, no GST question.
+  const FREE = { kind: 'service' as const, itemId: null, name: 'Packing', hsnSac: '998549', uqc: 'OTH', ratePaise: 200_00, gstRatePct: 0, qty: 1, discountPct: 0, discountLabel: null, inStock: null, free: true };
+  const bos = fakePort({
+    async proformaToEdit(id) { return id === '7' ? { ...structuredClone(PROFORMAS[0]), lines: [{ ...FREE }], billOfSupply: true, exportWithTax: null } : null; },
+  });
+  t = await proformaTurn(bos.port, null, { text: 'edit PI/26-27/0003' });
+  assert.equal(t.state.invoiceType, 'bos');
+  t = await proformaTurn(bos.port, again(t.state), { choice: 'chg:line:0' });
+  t = await proformaTurn(bos.port, again(t.state), { text: '3' });
+  assert.equal(t.state.step, 'discount', texts(t));
+  t = await proformaTurn(bos.port, again(t.state), { choice: 'disc:none' });
+  assert.deepEqual([t.state.step, t.state.lines[0].free, t.state.lines[0].itemId, t.state.lines[0].qty], ['review', true, null, 3]);
+});
+
+test('the second check\'s cases for changing one: what to change said with the request, "keep it as it was" on a line, the customer changed by name, a recorded one the demo can\'t show', async () => {
+  // What to change typed with the request is not a name: this one is opened.
+  for (const t of ['edit this proforma, qty 10', 'update the PI with 20% discount', 'change the proforma to 5 pcs', 'edit this proforma, add one more brake pad'])
+    assert.deepEqual(asksToEdit(t), { query: '', named: false, proforma: true, rest: '' }, t);
+  assert.deepEqual(asksToEdit('edit the proforma for Apex Motors, qty 10')?.query, 'Apex Motors');
+  assert.deepEqual(asksToEdit('edit the proforma for 3M India')?.query, '3M India', 'a company with a number in it, named with "for"');
+  assert.deepEqual(asksToEdit('change the customer to Apex Motors'), { query: '', named: false, proforma: false, rest: '' });
+  assert.deepEqual(customerChangeIn('change the customer to Apex Motors'), { name: 'Apex Motors' });
+  assert.deepEqual(customerChangeIn('Change customer to Ravi Motors.'), { name: 'Ravi Motors' });
+  assert.deepEqual(customerChangeIn('change the customer'), { name: null });
+  assert.equal(customerChangeIn('edit the proforma for Apex Motors'), null);
+  assert.equal(customerChangeIn('change PI/26-27/0003 customer to Apex'), null, 'a proforma named by number is that one');
+
+  const APEX: BotCustomer = { ...RAVI, id: '13', name: 'Apex Motors', gstin: `33AAACA1234B1Z${gstinCheckChar('33AAACA1234B1Z')}`, legalName: 'Apex Motors Private Limited', tradeName: 'Apex Motors' };
+  const short = (c: BotCustomer) => ({ id: c.id!, name: c.name, legalName: c.legalName, tradeName: c.tradeName, gstin: c.gstin, city: c.city, stateCode: c.stateCode, treatment: c.treatment });
+  const { port, updates } = fakePort({
+    async customers() { return [short(RAVI), short(APEX)]; },
+    async customer(id) { return id === '11' ? structuredClone(RAVI) : id === '13' ? structuredClone(APEX) : null; },
+  });
+  const made = await madeOne(port);
+  for (const said of ['edit this proforma, qty 10', 'update the PI with 20% discount', 'edit this proforma, add one more brake pad']) {
+    const t = await proformaTurn(port, again(made.state), { text: said });
+    assert.deepEqual([t.state.step, t.state.editOf?.proformaNumber, t.state.editOf?.fromDone], ['change', 'PI/26-27/0003', true], `${said}: ${texts(t)}`);
+  }
+
+  // "Change the customer to Apex Motors": this one opened, and Apex Motors put on it, not Apex Motors' proformas.
+  let t = await proformaTurn(port, again(made.state), { text: 'change the customer to Apex Motors' });
+  assert.equal(t.state.editOf?.proformaNumber, 'PI/26-27/0003', texts(t));
+  assert.equal(t.state.customer?.id, '13', `${t.state.step}: ${texts(t)}`);
+  assert.notEqual(t.state.step, 'edit-pick');
+  // "Change the customer": straight to the company question.
+  t = await proformaTurn(port, again(made.state), { text: 'change the customer' });
+  assert.deepEqual([t.state.step, t.state.editOf?.proformaNumber, t.state.customer], ['company', 'PI/26-27/0003', null], texts(t));
+
+  // A line changed: its quantity and discount as they were are offered to keep, and "keep it as it was" keeps them.
+  const LINE = { ...SAVED_LINE, discountPct: 12.5, discountLabel: '12.5%' };
+  const disc = fakePort({
+    async proformaToEdit(id) { return id === '7' ? { ...structuredClone(PROFORMAS[0]), lines: [{ ...LINE }], billOfSupply: false, exportWithTax: null } : null; },
+  });
+  t = await proformaTurn(disc.port, null, { text: 'edit PI/26-27/0003' });
+  t = await proformaTurn(disc.port, again(t.state), { choice: 'chg:line:0' });
+  assert.equal(t.state.step, 'qty');
+  const keepQty = t.messages.flatMap((m) => m.options ?? []).find((o) => o.id === 'qty:keep');
+  assert.equal(keepQty?.label, 'Keep 4 SET');
+  t = await proformaTurn(disc.port, again(t.state), { text: '5' });
+  assert.equal(t.state.step, 'discount');
+  const discOptions = t.messages.flatMap((m) => m.options ?? []);
+  assert.deepEqual([discOptions[0].id, discOptions[0].label, discOptions[0].primary], ['disc:keep', 'Keep 12.5% off', true]);
+  // A bare "cancel" or "keep it as it was" here is about this line, not the whole change.
+  const bare = await proformaTurn(disc.port, again(t.state), { text: 'cancel' });
+  assert.ok(bare.state.editOf && bare.state.step === 'discount', texts(bare));
+  t = await proformaTurn(disc.port, again(t.state), { text: 'keep it as it was' });
+  assert.deepEqual([t.state.step, t.state.lines[0].qty, t.state.lines[0].discountPct, t.state.lines[0].discountLabel, !!t.state.editOf], ['review', 5, 12.5, '12.5%', true], texts(t));
+  assert.ok(!('was' in t.state.lines[0]), 'what it was is not kept on the line');
+  // The quantity kept by its button, the discount by its button.
+  t = await proformaTurn(disc.port, again(t.state), { choice: 'review:change' });
+  t = await proformaTurn(disc.port, again(t.state), { choice: 'chg:line:0' });
+  assert.equal(t.state.draft?.was?.qty, 5, 'the quantity as it is now');
+  t = await proformaTurn(disc.port, again(t.state), { choice: 'qty:keep' });
+  t = await proformaTurn(disc.port, again(t.state), { choice: 'disc:keep' });
+  assert.deepEqual([t.state.step, t.state.lines[0].qty, t.state.lines[0].discountPct], ['review', 5, 12.5]);
+  // "Keep it as it was" at the review gives the change up; "cancel the edit" does wherever it is said.
+  const kept = await proformaTurn(disc.port, again(t.state), { text: 'keep it as it was' });
+  assert.deepEqual([kept.state.step, kept.state.editOf], ['edit-pick', null], texts(kept));
+  t = await proformaTurn(disc.port, again(t.state), { choice: 'chg:line:0' });
+  t = await proformaTurn(disc.port, again(t.state), { text: '7' });
+  t = await proformaTurn(disc.port, again(t.state), { text: 'cancel the edit' });
+  assert.deepEqual([t.state.step, t.state.editOf], ['edit-pick', null], texts(t));
+  assert.equal(disc.updates.length + updates.length, 0, 'nothing saved');
+
+  // A ₹ discount kept is the same rupees off the new quantity.
+  const RS = { ...SAVED_LINE, discountPct: 12.5, discountLabel: '₹500 off' };
+  const rs = fakePort({
+    async proformaToEdit(id) { return id === '7' ? { ...structuredClone(PROFORMAS[0]), lines: [{ ...RS }], billOfSupply: false, exportWithTax: null } : null; },
+  });
+  t = await proformaTurn(rs.port, null, { text: 'edit PI/26-27/0003' });
+  t = await proformaTurn(rs.port, again(t.state), { choice: 'chg:line:0' });
+  t = await proformaTurn(rs.port, again(t.state), { text: '5' });
+  assert.equal(t.messages.flatMap((m) => m.options ?? [])[0].label, 'Keep ₹500 off');
+  t = await proformaTurn(rs.port, again(t.state), { choice: 'disc:keep' });
+  // ₹500 off 5 × ₹1,000 is 10%.
+  assert.deepEqual([t.state.lines[0].discountPct, t.state.lines[0].discountLabel], [10, '₹500 off']);
+
+  // The demo offers to change only what it can show as the book would.
+  const rec: ProformaDemoRecording = {
+    recordedAt: '', orgName: 'Demo Co', branchStateCode: '33', hsnDigits: 4, customers: [RAVI], recent: ['11'],
+    items: ITEMS.map((i) => ({ ...i, stock: null })), popular: { goods: ['1', '2'], service: ['3'] }, hsnCodes: [],
+    lastNumbers: { so: 'SO/26-27/0041', pi: 'PI/26-27/0009' }, samples: {},
+    proformas: [{ ...PROFORMAS[0], lines: [{ ...SAVED_LINE }], editable: false }, { ...PROFORMAS[2], customerId: '11', lines: [{ ...SAVED_LINE }], editable: true }],
+  };
+  const demo = demoPort(rec);
+  assert.deepEqual((await demo.editableProformas()).map((p) => p.salesOrderId), ['9']);
+  assert.equal(await demo.proformaToEdit('7'), null);
+  assert.ok(!('editable' in ((await demo.proformaToEdit('9')) ?? {})), 'the recording\'s own flag stays in the recording');
+  assert.ok(!('editable' in ((await demo.proforma('7')) ?? {})));
+  assert.ok(((await demo.proforma('7'))?.lines?.length ?? 0) > 0, 'still there to invoice');
+});
+
+test('the online demo changes the proforma just made and a recorded one, keeping their numbers, and saves nothing', async () => {
+  const rec: ProformaDemoRecording = {
+    recordedAt: '', orgName: 'Demo Co', branchStateCode: '33', hsnDigits: 4,
+    customers: [RAVI], recent: ['11'],
+    items: ITEMS.map((i) => ({ ...i, stock: null })),
+    popular: { goods: ['1', '2'], service: ['3'] }, hsnCodes: [],
+    lastNumbers: { so: 'SO/26-27/0041', pi: 'PI/26-27/0009' }, samples: {},
+    proformas: [{ ...PROFORMAS[0], lines: [{ ...SAVED_LINE }] }, { ...PROFORMAS[1], lines: [{ ...SAVED_LINE }] }],
+  };
+  const port = demoPort(rec);
+  const made = await madeOne(port);
+  assert.equal(made.state.result?.proformaNumber, 'PI/26-27/0010');
+  let t = await proformaTurn(port, again(made.state), { choice: 'edit:this' });
+  assert.equal(t.state.step, 'change', texts(t));
+  t = await proformaTurn(port, again(t.state), { choice: 'chg:line:0' });
+  t = await proformaTurn(port, again(t.state), { text: '5' });
+  t = await proformaTurn(port, again(t.state), { choice: 'disc:none' });
+  const card = t.messages.find((m) => m.card?.type === 'preview')?.card;
+  // 5 × ₹1,000 + 18% = ₹5,900.
+  assert.ok(card?.type === 'preview' && card.preview.totalPaise === 5900_00);
+  t = await proformaTurn(port, again(t.state), { choice: 'review:ok' });
+  t = await proformaTurn(port, again(t.state), { choice: 'send:none' });
+  assert.equal(t.state.step, 'done', texts(t));
+  assert.deepEqual([t.state.result?.proformaNumber, t.state.result?.salesOrderNumber, t.state.result?.totalPaise], ['PI/26-27/0010', 'SO/26-27/0042', 5900_00]);
+  assert.ok(t.messages.some((m) => /online demo, so nothing was saved or sent\. On your own company, \*\*PI\/26-27\/0010\*\* is changed now/.test(m.text)), texts(t));
+  // Its invoice is the changed one.
+  const inv = await proformaTurn(port, again(t.state), { choice: 'inv:this' });
+  const invCard = inv.messages.find((m) => m.card?.type === 'preview')?.card;
+  assert.ok(invCard?.type === 'preview' && invCard.preview.totalPaise === 5900_00);
+
+  // A recorded one, picked from the list (not the one invoiced in part), keeps its own date.
+  const list = await proformaTurn(port, null, { choice: 'mode:edit' });
+  assert.deepEqual(list.messages.flatMap((m) => m.options ?? []).map((o) => o.id), ['edit:7']);
+  t = await proformaTurn(port, again(list.state), { choice: 'edit:7' });
+  const asIs = t.messages.find((m) => m.card?.type === 'preview')?.card;
+  assert.ok(asIs?.type === 'preview' && asIs.preview.date === '2026-12-20' && asIs.preview.totalPaise === 4720_00, JSON.stringify(asIs));
+});
+
 const UNDO = Symbol('rollback');
 async function rolledBack(fn: (trx: Trx) => Promise<void>) {
   try {
@@ -1710,6 +2112,217 @@ test('on the real book: a bill of supply, an export under the LUT and with IGST,
     const b2cSo = await order(b2c.state.result!.salesOrderId);
     const walkIn = await customerOf(b2cSo.customer_id);
     assert.deepEqual([walkIn.gst_treatment, walkIn.gstin, walkIn.state_code, b2cSo.supply_type, Number(b2cSo.cgst) > 0], ['unregistered', null, '33', 'intra', true]);
+  });
+});
+
+test('on the real book: a proforma changed keeps its number, date, stage and the order\'s other fields, its typed lines stay text; refused once invoiced, to others, without the right or when the order is locked; the reason kept', async () => {
+  await rolledBack(async (trx) => {
+    const b = await book(trx);
+    const mails: unknown[] = [];
+    await trx.insertInto('contacts').values({ org_id: b.orgId, kind: 'customer', display_name: 'Ravi Motors', gst_treatment: 'unregistered', state_code: '33', email: 'accounts@ravi.example' } as never).execute();
+    const port = await testPort(trx, b, mails);
+    const made = await talk(port, [
+      ['company', { text: 'ravi motors' }],
+      ['kind', { text: 'brake pad set 2 nos' }],
+      ['discount', { choice: 'disc:none' }],
+      ['more', { choice: 'more:no' }],
+      ['review', { choice: 'review:ok' }],
+      ['send', { choice: 'send:email' }],
+    ], null, 'b2c');
+    assert.equal(made.state.step, 'done', texts(made));
+    assert.equal(mails.length, 1, 'emailed when made');
+    const soId = Number(made.state.result!.salesOrderId);
+    const pi = made.state.result!.proformaNumber;
+    const n = async (t: 'items' | 'sales_orders' | 'contacts') => Number((await trx.selectFrom(t).select(sql<number>`COUNT(*)`.as('n')).where('org_id', '=', b.orgId).executeTakeFirstOrThrow()).n);
+    const edits = () => trx.selectFrom('audit_log').select(['detail', 'payload', 'reason']).where('org_id', '=', b.orgId)
+      .where('action', '=', 'update').where('target_type', '=', 'sales-order').where('detail', 'like', 'Edited %').execute();
+
+    // What the order's own form sets, and the assistant does not ask about, and a line typed on it with no item.
+    await trx.updateTable('sales_orders').set({
+      notes: 'Deliver to the back gate.', terms: 'Advance 50%.', reference_number: 'PO-778', shipping_charge: '150.0000', expected_ship_date: '2027-01-05',
+      payment_terms: 'net_30', delivery_method: 'By road', adjustment: '-10.0000', adjustment_label: 'Round off',
+    }).where('id', '=', soId).execute();
+    await trx.insertInto('sales_order_lines').values({ org_id: b.orgId, sales_order_id: soId, line_no: 2, item_id: null, description: 'Packing and forwarding', hsn_sac: '998714', qty: '1', uqc: 'OTH', rate: '200.0000', discount_pct: '0', gst_rate_pct: '18' } as never).execute();
+    const was = await trx.selectFrom('sales_orders').selectAll().where('id', '=', soId).executeTakeFirstOrThrow();
+    const [items0, orders0, contacts0] = [await n('items'), await n('sales_orders'), await n('contacts')];
+
+    // Opened: both lines, the typed one as text; the shipping counted; its own date.
+    let t = await proformaTurn(port, again(made.state), { choice: 'edit:this' });
+    assert.equal(t.state.step, 'change', texts(t));
+    assert.deepEqual(t.state.lines.map((l) => [l.name, l.itemId === null, l.free ?? false, l.kind, l.qty]), [['Brake pad set', false, false, 'goods', 2], ['Packing and forwarding', true, true, 'service', 1]]);
+    const asIs = t.messages.find((m) => m.card?.type === 'preview')?.card;
+    assert.ok(asIs?.type === 'preview');
+    // 2 × ₹1,000 + ₹200, + 18% within Tamil Nadu = ₹2,596, ₹150 shipping and ₹10 off = ₹2,736.
+    assert.equal(asIs.preview.totalPaise, 2736_00);
+    assert.deepEqual(asIs.preview.extras, [{ label: 'Shipping', paise: 150_00 }, { label: 'Round off', paise: -10_00 }]);
+    assert.deepEqual(asIs.preview.lines.map((l) => l.isNew), [false, false], 'nothing new to add');
+    assert.equal(asIs.preview.date, String(was.proforma_date).slice(0, 10));
+    assert.deepEqual(asIs.preview.adds, []);
+
+    t = await proformaTurn(port, again(t.state), { choice: 'chg:line:0' });
+    t = await proformaTurn(port, again(t.state), { text: '3' });
+    t = await proformaTurn(port, again(t.state), { choice: 'disc:none' });
+    assert.equal(t.state.step, 'review', texts(t));
+    const review = t.messages.find((m) => m.card?.type === 'preview')?.card;
+    // 3 × ₹1,000 + ₹200 = ₹3,200 + 18% = ₹3,776, ₹150 shipping and ₹10 off = ₹3,916.
+    assert.ok(review?.type === 'preview' && review.preview.totalPaise === 3916_00);
+    const still = await trx.selectFrom('sales_orders').select(['total']).where('id', '=', soId).executeTakeFirstOrThrow();
+    assert.equal(String(still.total), String(was.total), 'the preview saved nothing');
+    t = await proformaTurn(port, again(t.state), { choice: 'review:ok' });
+    const atSend = again(t.state);
+    t = await proformaTurn(port, atSend, { choice: 'send:email' });
+    assert.equal(t.state.step, 'done', texts(t));
+    assert.equal(t.state.result?.totalPaise, 3916_00);
+    assert.equal(t.state.result?.proformaNumber, pi);
+    // The total before, as the book had it (the line typed in above was not counted in it).
+    const doneCard = t.messages.find((m) => m.card?.type === 'done')?.card;
+    assert.ok(doneCard?.type === 'done' && doneCard.wasTotalPaise === Math.round(Number(was.total) * 100), JSON.stringify(doneCard));
+
+    const now = await trx.selectFrom('sales_orders').selectAll().where('id', '=', soId).executeTakeFirstOrThrow();
+    for (const k of ['number', 'proforma_number', 'proforma_date', 'stage', 'status', 'order_date', 'notes', 'terms', 'reference_number', 'expected_ship_date', 'shipping_charge',
+      'adjustment', 'adjustment_label', 'payment_terms', 'delivery_method', 'salesperson_id', 'reverse_charge', 'bill_of_supply', 'created_by_user_id', 'branch_id', 'customer_id', 'place_of_supply'] as const) {
+      assert.equal(String(now[k]), String(was[k]), `${k} kept`);
+    }
+    assert.equal(Math.round(Number(now.total) * 100), 3916_00, 'the new total');
+    const lines = await trx.selectFrom('sales_order_lines').select(['item_id', 'description', 'qty', 'rate']).where('sales_order_id', '=', soId).orderBy('line_no').execute();
+    assert.deepEqual(lines.map((l) => [l.item_id === null, l.description, Number(l.qty), Number(l.rate)]), [[false, 'Brake pad set', 3, 1000], [true, 'Packing and forwarding', 1, 200]]);
+    assert.deepEqual([await n('items'), await n('sales_orders'), await n('contacts')], [items0, orders0, contacts0], 'the same order: no new order, item or customer');
+    const trail = await edits();
+    assert.equal(trail.length, 1);
+    assert.match(trail[0].detail ?? '', new RegExp(`^Edited ${now.number.replace(/\//g, '\\/')}, proforma ${pi.replace(/\//g, '\\/')} \\(proforma assistant\\)$`));
+    const change = (typeof trail[0].payload === 'string' ? JSON.parse(trail[0].payload) : trail[0].payload) as { before: { header: Record<string, unknown> } | Record<string, unknown>; after: unknown };
+    assert.ok(change.before && change.after, 'old → new for the edit log');
+    assert.equal(mails.length, 2, 'emailed again: the changed one is a send of its own');
+
+    // The same save sent again (a double tap, an answer lost): saved once and sent once.
+    const twice = await proformaTurn(port, atSend, { choice: 'send:email' });
+    assert.equal(twice.state.result?.totalPaise, 3916_00);
+    assert.equal((await edits()).length, 1);
+    assert.equal(mails.length, 2);
+
+    // Made a bill of supply with a taxed item: refused at the review, said, nothing saved.
+    t = await proformaTurn(port, again(t.state), { choice: 'edit:this' });
+    t = await proformaTurn(port, again(t.state), { choice: 'chg:type' });
+    t = await proformaTurn(port, again(t.state), { choice: 'type:bos' });
+    assert.equal(t.state.step, 'change', texts(t));
+    assert.ok(t.messages.some((m) => m.tone === 'error' && /A bill of supply carries no tax/.test(m.text)), texts(t));
+    t = await proformaTurn(port, again(t.state), { choice: 'edit:cancel' });
+    assert.equal(t.state.step, 'done');
+    assert.equal((await edits()).length, 1);
+    const doneState = again(t.state);
+
+    // Someone else who sees only their own records: nothing to change, and by its id put in by hand, refused.
+    const other = Number((await trx.insertInto('users').values({ org_id: b.orgId, name: 'Other', email: `pf-edit-${b.orgId}@example.test`, role: 'sales', is_active: 1 } as never).executeTakeFirstOrThrow()).insertId);
+    const byHand: BotState = { ...doneState, step: 'send', sendBy: 'none', editOf: { salesOrderId: String(soId), salesOrderNumber: now.number, proformaNumber: pi, totalPaise: 0, fromDone: false, was: { customer: doneState.customer!, lines: doneState.lines, invoiceType: 'b2c', exportWithTax: null } } };
+    assert.deepEqual(await withOwnerScope(other, () => port.editableProformas()), []);
+    assert.equal(await withOwnerScope(other, () => port.proformaToEdit(String(soId))), null);
+    await assert.rejects(withOwnerScope(other, () => port.update({ ...byHand, key: `${byHand.key}-other` })), /can't be changed any more/);
+    const notTheirs = await withOwnerScope(other, () => proformaTurn(port, doneState, { choice: 'edit:this' }));
+    assert.equal(notTheirs.state.step, 'done');
+    assert.ok(notTheirs.messages.some((m) => m.tone === 'warn' && /can't be changed any more/.test(m.text)), texts(notTheirs));
+    // Someone who may not edit sales.
+    const staff = await testPort(trx, b, [], 'staff');
+    assert.equal(staff.canEdit, false);
+    assert.deepEqual(await staff.editableProformas(), []);
+    await assert.rejects(staff.update({ ...byHand, key: `${byHand.key}-staff` }), /needs the right to edit sales/);
+    assert.equal((await edits()).length, 1);
+
+    // A company that keeps a reason for every change: refused without one, and kept in the trail with it.
+    await setPolicies(trx, b.orgId, null, { controls: { changeReasons: true } } as never);
+    const strict = await testPort(trx, b, mails);
+    assert.equal(strict.changeReasons, true);
+    await assert.rejects(strict.update({ ...byHand, key: `${byHand.key}-strict` }), /Say why you are changing it/);
+    t = await proformaTurn(strict, doneState, { choice: 'edit:this' });
+    t = await proformaTurn(strict, again(t.state), { choice: 'chg:line:0' });
+    t = await proformaTurn(strict, again(t.state), { text: '4' });
+    t = await proformaTurn(strict, again(t.state), { choice: 'disc:none' });
+    t = await proformaTurn(strict, again(t.state), { choice: 'review:ok' });
+    assert.equal(t.state.step, 'edit-reason', texts(t));
+    t = await proformaTurn(strict, again(t.state), { choice: 'why:mistake' });
+    t = await proformaTurn(strict, again(t.state), { choice: 'send:none' });
+    assert.equal(t.state.step, 'done', texts(t));
+    const withReason = await edits();
+    assert.equal(withReason.length, 2);
+    assert.ok(withReason.some((r) => r.reason === 'Correcting a mistake'), JSON.stringify(withReason.map((r) => r.reason)));
+    await setPolicies(trx, b.orgId, null, { controls: { changeReasons: false } } as never);
+
+    // Sales Order Preferences that keep confirmed orders as they are: said when it is opened, and nothing moves.
+    await saveDocPreferences(trx, b.orgId, null, 'sales_order', { settings: { allowEditAfterSending: false } });
+    const locked = await proformaTurn(port, again(t.state), { choice: 'edit:this' });
+    assert.equal(locked.state.step, 'done');
+    assert.ok(locked.messages.some((m) => m.tone === 'warn' && /Sales Order Preferences do not allow editing confirmed orders/.test(m.text)), texts(locked));
+    await saveDocPreferences(trx, b.orgId, null, 'sales_order', { settings: { allowEditAfterSending: true } });
+
+    // A quantity cancelled on the order (Cancel Items): not listed, and said when opened, since the change would bring it back.
+    await trx.updateTable('sales_order_lines').set({ qty_cancelled: '1' }).where('sales_order_id', '=', soId).where('line_no', '=', 2).execute();
+    assert.deepEqual(await port.editableProformas(), []);
+    await assert.rejects(port.proformaToEdit(String(soId)), /was cancelled on its sales order/);
+    await assert.rejects(port.update({ ...byHand, key: `${byHand.key}-cancelled` }), /was cancelled on its sales order/);
+    const cancelled = await proformaTurn(port, again(t.state), { choice: 'edit:this' });
+    assert.ok(cancelled.state.step === 'done' && cancelled.messages.some((m) => m.tone === 'warn' && /was cancelled on its sales order/.test(m.text)), texts(cancelled));
+    await trx.updateTable('sales_order_lines').set({ qty_cancelled: '0' }).where('sales_order_id', '=', soId).execute();
+    assert.equal((await port.editableProformas()).length, 1);
+
+    // Another branch's proforma, for someone who may act only in this one: not listed, opened, changed or invoiced.
+    const otherBranch = Number((await trx.insertInto('branches').values({ org_id: b.orgId, name: 'Branch B', state_code: '33', is_primary: 0 } as never).executeTakeFirstOrThrow()).insertId);
+    const inB = await talk(await testPort(trx, { ...b, branchId: otherBranch }, []), [
+      ['company', { text: 'ravi motors' }],
+      ['kind', { text: 'brake pad set 1 nos' }],
+      ['discount', { choice: 'disc:none' }],
+      ['more', { choice: 'more:no' }],
+      ['review', { choice: 'review:ok' }],
+      ['send', { choice: 'send:none' }],
+    ], null, 'b2c');
+    assert.equal(inB.state.step, 'done', texts(inB));
+    const bId = inB.state.result!.salesOrderId;
+    const here = Number((await trx.insertInto('users').values({ org_id: b.orgId, name: 'Here only', email: `pf-here-${b.orgId}@example.test`, role: 'sales', is_active: 1, home_branch_id: b.branchId } as never).executeTakeFirstOrThrow()).insertId);
+    await trx.insertInto('user_branches').values({ user_id: here, branch_id: b.branchId }).execute();
+    const hereOnly = await testPort(trx, { ...b, userId: here }, [], 'sales');
+    assert.ok(!(await hereOnly.editableProformas()).some((x) => x.salesOrderId === bId), 'not listed to change');
+    assert.ok(!(await hereOnly.openProformas()).some((x) => x.salesOrderId === bId), 'nor to invoice');
+    assert.ok((await hereOnly.editableProformas()).some((x) => x.salesOrderId === String(soId)), 'this branch\'s still is');
+    assert.equal(await hereOnly.proformaToEdit(bId), null);
+    assert.equal(await hereOnly.proforma(bId), null);
+    const bState: BotState = { ...byHand, key: `${byHand.key}-b`, editOf: { ...byHand.editOf!, salesOrderId: bId } };
+    await assert.rejects(hereOnly.update(bState), /can't be changed any more/);
+    await assert.rejects(hereOnly.makeInvoice({ ...bState, source: { salesOrderId: bId, salesOrderNumber: '', proformaNumber: '', customerName: '', totalPaise: 0 } }), /not open any more/);
+    // The admin, who acts in every branch, sees both (a port is made for each request: this one knows the new branch).
+    const adminNow = await testPort(trx, b, mails);
+    assert.ok((await adminNow.editableProformas()).some((x) => x.salesOrderId === bId));
+
+    // Invoiced: not listed, not opened, not saved over.
+    let inv = await proformaTurn(port, again(t.state), { choice: 'inv:this' });
+    inv = await proformaTurn(port, again(inv.state), { choice: 'inv:ok' });
+    inv = await proformaTurn(port, again(inv.state), { choice: 'send:none' });
+    assert.equal(inv.state.step, 'inv-done', texts(inv));
+    assert.deepEqual((await adminNow.editableProformas()).map((x) => x.salesOrderId), [bId], 'only the other branch\'s is left');
+    assert.equal(await port.proformaToEdit(String(soId)), null);
+    await assert.rejects(port.update({ ...byHand, key: `${byHand.key}-late` }), /can't be changed any more/);
+    const late = await proformaTurn(hereOnly, null, { text: `edit ${pi}` });
+    assert.equal(late.state.step, 'edit-pick');
+    assert.ok(late.messages.some((m) => /There is no proforma to change/.test(m.text)), texts(late));
+    assert.equal((await edits()).length, 2);
+
+    // Someone granted only Branch B, at work in this branch (their home branch, or the primary one):
+    // the assistant makes their proforma here, and finds it again to change or invoice.
+    const away = Number((await trx.insertInto('users').values({ org_id: b.orgId, name: 'Away', email: `pf-away-${b.orgId}@example.test`, role: 'sales', is_active: 1, home_branch_id: b.branchId } as never).executeTakeFirstOrThrow()).insertId);
+    await trx.insertInto('user_branches').values({ user_id: away, branch_id: otherBranch }).execute();
+    const awayMade = await talk(await testPort(trx, { ...b, userId: away }, [], 'sales'), [
+      ['company', { text: 'ravi motors' }],
+      ['kind', { text: 'brake pad set 1 nos' }],
+      ['discount', { choice: 'disc:none' }],
+      ['more', { choice: 'more:no' }],
+      ['review', { choice: 'review:ok' }],
+      ['send', { choice: 'send:none' }],
+    ], null, 'b2c');
+    assert.equal(awayMade.state.step, 'done', texts(awayMade));
+    const awayId = awayMade.state.result!.salesOrderId;
+    const awayNow = await testPort(trx, { ...b, userId: away }, [], 'sales');
+    assert.ok((await awayNow.editableProformas()).some((x) => x.salesOrderId === awayId), 'listed to change');
+    assert.ok((await awayNow.openProformas()).some((x) => x.salesOrderId === awayId), 'and to invoice');
+    assert.ok(await awayNow.proformaToEdit(awayId));
+    const awayEdit = await proformaTurn(awayNow, again(awayMade.state), { choice: 'edit:this' });
+    assert.deepEqual([awayEdit.state.step, awayEdit.state.editOf?.salesOrderId], ['change', awayId], texts(awayEdit));
   });
 });
 

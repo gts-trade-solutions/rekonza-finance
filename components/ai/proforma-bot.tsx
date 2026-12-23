@@ -156,11 +156,17 @@ export function ProformaBot({
   const invoicing = isInvoiceStep(step);
   const question = step ? (invoicing ? INVOICE_STEP_OF[step] : QUESTION_OF[step]) : undefined;
   const done = isFinalStep(step);
+  // A proforma being changed is named, whatever question it is at.
+  const changing = turn?.state.editOf;
   const progress = done
-    ? (invoicing ? 'Tax invoice made' : 'Proforma made')
-    : question
-      ? (invoicing ? `Tax invoice from a proforma · step ${question} of ${INVOICE_STEP_COUNT}` : `Question ${question} of ${QUESTION_COUNT}`)
-      : 'Starting…';
+    ? (invoicing ? 'Tax invoice made' : turn?.state.revision ? 'Proforma changed' : 'Proforma made')
+    : step === 'edit-pick'
+      ? 'Change a proforma'
+      : changing
+        ? `Changing ${changing.proformaNumber}`
+        : question
+          ? (invoicing ? `Tax invoice from a proforma · step ${question} of ${INVOICE_STEP_COUNT}` : `Question ${question} of ${QUESTION_COUNT}`)
+          : 'Starting…';
 
   return (
     <div className={cn('flex min-h-0 flex-1 flex-col', variant === 'full' && 'bg-card')} data-slot="proforma-bot" data-step={busy ? 'busy' : step ?? 'starting'}>
@@ -472,9 +478,11 @@ function Card({ card }: { card: BotCard }) {
         <div className="rounded-md border border-success/40 bg-success/10 p-3 text-[13px]" data-slot="proforma-done">
           <p className="flex items-center gap-1.5 font-semibold">
             <CheckCircle2 className="size-4 text-success" /> {card.demo ? 'Would be ' : ''}{card.proformaNumber}
+            {card.edited && <span className="font-normal text-muted-foreground" data-slot="proforma-changed"> · changed</span>}
           </p>
           <p className="text-xs text-muted-foreground">
             {card.customerName} · {formatINR(card.totalPaise)} · sales order {card.salesOrderNumber}
+            {card.edited && card.wasTotalPaise !== undefined && card.wasTotalPaise !== card.totalPaise && ` · was ${formatINR(card.wasTotalPaise)}`}
           </p>
           {card.sent.map((s) => (
             <p key={s} className="mt-1 text-xs">{s}</p>

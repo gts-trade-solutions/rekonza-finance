@@ -74,6 +74,8 @@ async function main() {
   // Its proformas still to invoice, with what is left on each line, for the demo's invoice.
   const itemKind = new Map(items.map((i) => [i.id, i.kind]));
   const proformas: NonNullable<ProformaDemoRecording['proformas']> = [];
+  // Those the book would let be changed (nothing invoiced, delivered, cancelled or on a challan).
+  const changeable = new Set((await port.editableProformas()).map((p) => p.salesOrderId));
   for (const p of await port.openProformas()) {
     const rows = await db.selectFrom('sales_order_lines').select(['item_id', 'description', 'hsn_sac', 'qty', 'qty_invoiced', 'qty_cancelled', 'uqc', 'rate', 'discount_pct', 'gst_rate_pct'])
       .where('sales_order_id', '=', Number(p.salesOrderId)).orderBy('line_no').execute();
@@ -86,15 +88,23 @@ async function main() {
         itemId: r.item_id ? String(r.item_id) : null, name: (r.description ?? 'Item').slice(0, 200), hsnSac: r.hsn_sac, uqc: (r.uqc ?? 'NOS').slice(0, 10),
         ratePaise: Math.round(Number(r.rate) * 100), gstRatePct: Number(r.gst_rate_pct), qty: left, discountPct: Number(r.discount_pct),
         discountLabel: Number(r.discount_pct) ? `${Number(r.discount_pct)}%` : null, inStock: null,
+        // A line typed on the order with no item: kept as text when it is changed, as the book does.
+        ...(r.item_id ? {} : { free: true }),
       } as const));
     // Its own type, which the invoice keeps: a bill of supply, an export under the LUT or with IGST.
-    const so = await db.selectFrom('sales_orders').select(['bill_of_supply', 'supply_type']).where('id', '=', Number(p.salesOrderId)).executeTakeFirstOrThrow();
+    const so = await db.selectFrom('sales_orders').select(['bill_of_supply', 'supply_type', 'shipping_charge', 'adjustment', 'place_of_supply'])
+      .where('id', '=', Number(p.salesOrderId)).executeTakeFirstOrThrow();
     const tax = {
       billOfSupply: Number(so.bill_of_supply) === 1,
       exportWithTax: so.supply_type === 'export_with_tax' ? true : so.supply_type === 'export_lut' ? false : null,
     };
     // A state carries at most 50 lines: a longer proforma is left out of the demo's list.
-    if (lines.length && lines.length <= 50) proformas.push({ ...p, ...tax, lines: lines.map((l) => ({ ...l })) });
+    // Changed on the demo only if the demo works it out as the book would: no shipping or
+    // adjustment on it, supplied to its customer's own state (the demo's preview has neither).
+    const stateCode = customers.find((c) => c.id === p.customerId)?.stateCode ?? null;
+    const editable = changeable.has(p.salesOrderId) && !Number(so.shipping_charge) && !Number(so.adjustment)
+      && (!so.place_of_supply || so.place_of_supply === stateCode || so.place_of_supply === '96');
+    if (lines.length && lines.length <= 50) proformas.push({ ...p, ...tax, editable, lines: lines.map((l) => ({ ...l })) });
   }
 
   // Two sample GST records, plainly made up, so a visitor sees the address fill

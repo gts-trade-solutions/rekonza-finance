@@ -33,7 +33,7 @@ const live = route(
     if (isFinalStep(input.state?.step) && !input.answer) throw badRequest('This is made already.');
     const { livePort } = await import('@/lib/server/ai/proforma-live');
     const meta = auditMeta(req);
-    const port = await livePort({ orgId, userId: user.userId, userName: user.name, role, branchId, req, ip: meta.ip, userAgent: meta.userAgent });
+    const port = await livePort({ orgId, userId: user.userId, userName: user.name, role, branchId, homeBranchId: user.homeBranchId, req, ip: meta.ip, userAgent: meta.userAgent });
     return proformaTurn(port, input.state ?? null, input.answer ?? null);
   },
   { permission: { module: 'sales', action: 'create' } },

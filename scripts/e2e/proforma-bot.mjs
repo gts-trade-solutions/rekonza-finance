@@ -18,6 +18,10 @@
 //     total, WhatsApp; the invoice, the order at Ready for delivery, its
 //     challan, the link opening signed out, the proforma no longer offered;
 //     on the AI page, "convert PI/… to invoice" typed;
+//   - a proforma made, then changed in the chatbot: "Edit this proforma", its
+//     quantity and discount changed, Save changes: the same PI number at the
+//     new total on the card, on file and in its print; changed again and
+//     cancelled; one made already opened from the greeting's list by number;
 //   - a sales user makes one and invoices it, and sees only their own; a staff
 //     user may make proformas but not invoice them; a viewer sees no button and
 //     is refused by the API.
@@ -473,6 +477,123 @@ try {
     const bp = previewOf(b2c);
     ok('a B2C buyer: no GSTIN asked, "B2B" not shown, CGST + SGST in Tamil Nadu', b2c?.state?.invoiceType === 'b2c' && bp?.typeLabel === 'B2C' && !bp.gstin && /CGST/.test(bp.taxLabel),
       `${b2c?.state?.step} ${JSON.stringify(bp ?? b2c?.messages?.map((m) => m.text)).slice(0, 200)}`);
+  }
+
+  // ── 1d. The proforma just made, changed in the chatbot: the same PI number, the new total. ──
+  {
+    await admin.go('/sales/sales-orders');
+    await page.locator('[data-slot="doc-proforma-ai"]').click();
+    const be = driver(page, '[data-slot="ai-panel"]');
+    if ((await be.step()) !== 'type') await be.bot.getByRole('button', { name: 'Start over' }).click();
+    await be.expect('a proforma to change: the type first', 'type');
+    await be.pick('type:b2b');
+    const custs = await be.options('cust:');
+    await be.pick(custs.find((o) => /Apex/.test(o.text))?.id ?? custs[0].id);
+    s = await be.say(`${word} 2 nos`);
+    if (s === 'discount') s = await be.pick('disc:none');
+    await be.pick('more:no');
+    await be.pick('review:ok');
+    s = await be.pick('send:none');
+    ok('made, to change', s === 'done', s);
+    const madeCard = await be.bot.locator('[data-slot="proforma-done"]').last().innerText();
+    const ePi = madeCard.match(/PI\/[\w-]+\/\d+/)?.[0];
+    const eSo = madeCard.match(/SO\/[\w-]+\/\d+/)?.[0];
+    const madeTotal = madeCard.match(/₹[\d,]+\.\d{2}/)?.[0];
+    ok('"Edit this proforma" is offered under it', (await be.options('edit:this')).length === 1 && /Edit this proforma/.test((await be.options('edit:this'))[0].text));
+    s = await be.pick('edit:this');
+    ok('Edit this proforma → it as it stands, and what to change', s === 'change', s);
+    ok('the header names the proforma being changed', (await be.progress()).includes(`Changing ${ePi}`), await be.progress());
+    const asIs = await be.bot.locator('[data-slot="proforma-preview"]').last().innerText();
+    ok('the proforma as it stands is shown', asIs.includes(firstWordUnique.name) && asIs.includes(madeTotal), asIs.slice(0, 200).replace(/\s+/g, ' '));
+    ok('with a way to cancel', (await be.options('edit:cancel')).length === 1);
+    await be.pick('chg:line:0');
+    await be.expect('its quantity is asked again', 'qty');
+    ok('with its quantity as it was, to keep', /^Keep \d/.test((await be.options('qty:keep'))[0]?.text ?? ''), (await be.options('qty:keep'))[0]?.text);
+    s = await be.say('5');
+    ok('then its discount', s === 'discount', s);
+    await be.pick('disc:10');
+    await be.expect('→ the proforma with the change', 'review');
+    const newTotal = await be.bot.locator('[data-slot="proforma-total"]').last().innerText();
+    ok('the review says the total goes from the old to the new', newTotal !== madeTotal && (await be.latest()).some((m) => m.text.includes(`goes from ${madeTotal} to ${newTotal}`)), `${madeTotal} → ${newTotal}`);
+    ok('"Save changes" is offered', ((await be.options('review:ok'))[0]?.text ?? '').startsWith('Save changes'));
+    s = await be.pick('review:ok');
+    if (s === 'edit-reason') {
+      // The company keeps a reason for every change (Settings → Controls): asked once, before saving.
+      ok('the company keeps a reason for every change: asked why, with the usual reasons and a cancel',
+        (await be.options('why:')).length >= 3 && (await be.options('edit:cancel')).length === 1);
+      s = await be.pick('why:customer');
+    }
+    ok('Save changes → send it again?', s === 'send', `${s}; last: ${(await be.latest()).map((m) => m.text).join(' ').slice(0, 160)}`);
+    ok('the buttons say save', /^Save it, don't send yet/.test((await be.options('send:none'))[0]?.text ?? ''), (await be.options('send:none'))[0]?.text);
+    s = await be.pick('send:none');
+    ok('saved', s === 'done', s);
+    const savedCard = await be.bot.locator('[data-slot="proforma-done"]').last().innerText();
+    ok('the same PI number, marked changed, at the new total, with the old one', savedCard.includes(ePi) && /changed/.test(savedCard) && savedCard.includes(newTotal) && savedCard.includes(`was ${madeTotal}`), savedCard.replace(/\s+/g, ' '));
+    ok('the header says changed', /Proforma changed/.test(await be.progress()), await be.progress());
+    if (DEMO) {
+      ok('the demo saved nothing, and says so', (await be.latest()).some((m) => /online demo, so nothing was saved or sent/.test(m.text)));
+    } else {
+      ok('said: saved, keeping its number and date', (await be.latest()).some((m) => /^Saved\. .* is changed, keeping its number and date/.test(m.text)), (await be.latest()).map((m) => m.text).join(' | ').slice(0, 200));
+      const href = (await be.bot.locator('[data-slot="proforma-links"] a').evaluateAll((els) => els.map((e) => e.getAttribute('href')))).find((h) => /as=proforma/.test(h ?? ''));
+      const eId = href?.match(/sales-order\/(\d+)/)?.[1];
+      await page.waitForTimeout(1500);
+      const listText = await page.locator('table').first().innerText();
+      ok('the list behind shows the order at the new total', listText.includes(eSo) && listText.includes(newTotal.replace(/^₹/, '')), eSo);
+      const rec = (await admin.api('GET', `/api/sales-documents/sales-order/${eId}`)).body ?? {};
+      const newPaise = Math.round(Number(newTotal.replace(/[^\d.]/g, '')) * 100);
+      ok('on file: the same order and PI number, at the new total, still at Proforma sent', rec.number === eSo && rec.proformaNumber === ePi && rec.totalPaise === newPaise && rec.stage === 'proforma',
+        JSON.stringify({ number: rec.number, pi: rec.proformaNumber, total: rec.totalPaise, stage: rec.stage }));
+      // The print in a tab of its own, the conversation left open in this one.
+      const tab = await admin.ctx.newPage();
+      await tab.goto(`${BASE}${href}`, { waitUntil: 'domcontentloaded', timeout: 180000 });
+      await tab.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
+      const printed = await tab.locator('body').innerText();
+      ok('its print: the same PI number at the new total', /Proforma Invoice/i.test(printed) && printed.includes(ePi) && printed.includes(newTotal.replace(/^₹/, '')), ePi);
+      await tab.close();
+    }
+
+    // Changed again, typed, and given up: nothing changes.
+    s = await be.say('edit this proforma, qty 10');
+    ok('"edit this proforma, qty 10" typed: this one opened, not a search for "10"', s === 'change' && (await be.progress()).includes(`Changing ${ePi}`), `${s}; ${await be.progress()}`);
+    s = await be.pick('chg:line:0');
+    s = await be.say('cancel');
+    ok('a bare "cancel" part way through a line is not the whole change given up', s === 'qty', s);
+    s = await be.say('keep it as it was');
+    ok('"keep it as it was" there keeps the quantity: on to its discount', s === 'discount', s);
+    s = await be.say('cancel the edit');
+    ok('"cancel the edit" gives the whole change up: back at the end', s === 'done', s);
+    s = await be.say('edit it');
+    ok('"edit it" typed opens it again', s === 'change', s);
+    s = await be.pick('chg:remove:0');
+    ok('its only line removed: an item asked for', s === 'kind', s);
+    s = await be.say('cancel the edit');
+    ok('cancelled: back at the end, nothing changed', s === 'done' && (await be.latest()).some((m) => /Nothing is changed: .* stays as it was/.test(m.text)), s);
+    ok('still at the saved total', (await be.bot.locator('[data-slot="proforma-done"]').last().innerText()).includes(newTotal));
+
+    // From the greeting: a proforma made already, picked from the list or typed.
+    await be.pick('restart');
+    ok('the greeting offers changing one made already', (await be.options('mode:edit')).length === 1);
+    s = await be.pick('mode:edit');
+    ok('→ the proformas that can be changed', s === 'edit-pick', s);
+    ok('the header says so', /Change a proforma/.test(await be.progress()), await be.progress());
+    if (DEMO && !(recording.proformas ?? []).some((x) => !x.partlyInvoiced)) {
+      ok('the sample company has none recorded: said, with a way to make one', (await be.latest()).some((m) => /no proforma to change yet/.test(m.text)) && (await be.options('restart')).length === 1);
+    } else if (DEMO) {
+      const listed = await be.options('edit:');
+      ok('the recorded proformas that can be changed are listed', listed.length >= 1, listed.map((o) => o.text.replace(/\s+/g, ' ')).slice(0, 3).join(' | '));
+      s = await be.pick(listed[0].id);
+      ok('one picked → it opens', s === 'change', s);
+      s = await be.pick('edit:cancel');
+      ok('given up from the list: back to the list', s === 'edit-pick', s);
+    } else {
+      const listed = await be.options('edit:');
+      ok('the one changed is listed, at its new total', listed.some((o) => o.text.includes(ePi) && o.text.includes(newTotal)), listed.map((o) => o.text.replace(/\s+/g, ' ')).slice(0, 3).join(' | '));
+      s = await be.say(ePi.toLowerCase());
+      ok('its number typed → it opens', s === 'change' && (await be.progress()).includes(ePi), s);
+      s = await be.pick('edit:cancel');
+      ok('given up from the list: back to the list', s === 'edit-pick', s);
+    }
+    await be.bot.getByRole('button', { name: 'Close' }).click();
   }
 
   // ── 2. A new company by GSTIN, typed answers. ──────────────────────────────
