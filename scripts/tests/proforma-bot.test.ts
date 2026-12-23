@@ -955,6 +955,43 @@ test('a customer\'s price list prices the item and offers its discount for the q
   assert.deepEqual(created[0].lines.map((l) => [l.ratePaise, l.qty, l.discountPct]), [[900_00, 12, 7.5]]);
 });
 
+test('a service is asked as a service; with none for sale in Items, that is said, and goods offered instead', async () => {
+  const toKind = async (port: ProformaPort, kind: 'goods' | 'service') => {
+    let t = await proformaTurn(port, null, { text: 'b2b' });
+    t = await proformaTurn(port, again(t.state), { choice: 'cust:11' });
+    assert.equal(t.state.step, 'kind', texts(t));
+    return proformaTurn(port, again(t.state), { choice: `kind:${kind}` });
+  };
+  // Services on file: listed, and asked as a service, not a product.
+  const { port } = fakePort();
+  let t = await toKind(port, 'service');
+  assert.equal(t.state.step, 'product');
+  const asked = t.messages.at(-1)!;
+  assert.match(asked.text, /^\*\*6\. Service\*\*/);
+  assert.match(asked.text, /Which service\? Pick from your list/);
+  assert.ok(asked.options?.some((o) => o.id === 'item:3'));
+  assert.equal(t.input?.placeholder, 'Service name, like "Installation charges"');
+
+  // None for sale (none yet, or only bought, or archived): said so, no "pick from your list" over nothing.
+  const none = fakePort({ async popularItems(k) { return ITEMS.filter((i) => i.kind === k && k === 'goods'); }, async items(k) { return ITEMS.filter((i) => i.kind === k && k === 'goods'); } });
+  t = await toKind(none.port, 'service');
+  const empty = t.messages.at(-1)!;
+  assert.match(empty.text, /^\*\*6\. Service\*\*/);
+  assert.match(empty.text, /You have no services for sale in Items yet\. Type the service's name/);
+  assert.doesNotMatch(empty.text, /Pick from your list/);
+  assert.deepEqual(empty.options?.map((o) => o.id), ['kind:goods'], 'goods offered, in case Service was tapped by mistake');
+  // Tapped: goods listed.
+  const goods = await proformaTurn(none.port, again(t.state), { choice: 'kind:goods' });
+  assert.equal(goods.state.step, 'product');
+  assert.equal(goods.state.draft?.kind, 'goods');
+  assert.match(goods.messages.at(-1)!.text, /^\*\*6\. Product\*\*\s+Which goods\? Pick from your list/);
+  assert.equal(goods.input?.placeholder, 'Product name (you can add "10 nos 5%")');
+  // A new service typed: added as a service.
+  t = await proformaTurn(none.port, again(t.state), { text: 'Annual maintenance' });
+  assert.equal(t.state.draft?.kind, 'service', texts(t));
+  assert.notEqual(t.state.step, 'product', texts(t));
+});
+
 test('an item whose whole name has numbers in it is that item, not a quantity of another', async () => {
   const bag: PortItem = { id: '20', kind: 'goods', name: 'Cement 50 kg bag', sku: null, hsnSac: '2523', uqc: 'BAG', ratePaise: 400_00, gstRatePct: 28 };
   const { port } = fakePort({ async items(kind) { return [...ITEMS, bag].filter((i) => i.kind === kind); } });

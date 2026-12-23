@@ -998,6 +998,8 @@ function stockWarning(d: BotDraft): BotMessage[] {
 
 async function answerProduct(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
   const d = st.draft ?? (st.draft = { kind: 'goods' });
+  // "It is a service" / "It is goods", offered when there is nothing of the kind tapped to pick.
+  if (choice === 'kind:goods' || choice === 'kind:service') return answerKind(port, st, choice, '');
   if (choice.startsWith('item:')) {
     const item = await port.item(choice.slice(5));
     if (!item) return [{ text: 'That product is not in the list any more. Type its name.', tone: 'warn' }];
@@ -1874,6 +1876,9 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
     case 'product': {
       const kind = d?.kind ?? 'goods';
       const what = kind === 'goods' ? 'goods' : 'service';
+      // Named for what it is: a service is not a product, and has no "nos" to count.
+      const title = kind === 'goods' ? 'Product' : 'Service';
+      const placeholder = kind === 'goods' ? 'Product name (you can add "10 nos 5%")' : 'Service name, like "Installation charges"';
       if (st.invoiceType === 'bos') {
         // A bill of supply: only what carries no GST, the most sold first.
         const popular = (await port.popularItems(kind)).filter(zeroRated);
@@ -1881,21 +1886,32 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
         const list = [...popular, ...(await port.items(kind)).filter((i) => zeroRated(i) && !shown.has(i.id))].slice(0, 8);
         return {
           messages: [{
-            text: q(6, 'Product', list.length
+            text: q(6, title, list.length
               ? `Which exempt, nil-rated or non-GST ${what}? A bill of supply takes only those. Pick from your list, or type a new one and I'll add it to your Items.`
               : `None of your ${what === 'goods' ? 'goods' : 'services'} is exempt, nil-rated or non-GST yet. Type a new one and I'll add it to your Items as one.`),
             options: [...list.map((i) => ({ id: `item:${i.id}`, label: i.name, hint: itemHint(i) })), { id: 'chg:type', label: 'Change the invoice type' }],
           }],
-          input: { kind: 'text', placeholder: 'Product name (you can add "10 nos 5%")' },
+          input: { kind: 'text', placeholder },
         };
       }
       const popular = await port.popularItems(kind);
+      // None on file to pick: said, not "pick from your list" over no list. Items that are only
+      // bought, or archived, are not offered for sale.
+      const none = kind === 'goods'
+        ? `You have no goods for sale in Items yet. Type the product's name and I'll add it to your Items.`
+        : `You have no services for sale in Items yet. Type the service's name (like "Installation charges" or "Annual maintenance") and I'll add it to your Items.`;
       return {
         messages: [{
-          text: q(6, 'Product', `Which ${what}? Pick from your list, or type its name. Something new? Type it and I'll add it to your Items.`),
-          options: popular.map((i) => ({ id: `item:${i.id}`, label: i.name, hint: itemHint(i) })),
+          text: q(6, title, popular.length
+            ? `Which ${what}? Pick from your list, or type its name. Something new? Type it and I'll add it to your Items.`
+            : `${none} An item kept for purchases only isn't offered here: mark it for sales in Items to see it.`),
+          options: [
+            ...popular.map((i) => ({ id: `item:${i.id}`, label: i.name, hint: itemHint(i) })),
+            // Nothing to pick: goods instead, if a service was tapped by mistake (and the other way).
+            ...(popular.length ? [] : [{ id: kind === 'goods' ? 'kind:service' : 'kind:goods', label: kind === 'goods' ? 'It is a service' : 'It is goods' }]),
+          ],
         }],
-        input: { kind: 'text', placeholder: 'Product name (you can add "10 nos 5%")' },
+        input: { kind: 'text', placeholder },
       };
     }
     case 'product-pick': {
@@ -1906,7 +1922,7 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
           text: `These are close to "${split.name || st.typed}" in your list. Which one?`,
           options: [
             ...ranked.map(({ row }) => ({ id: `item:${row.id}`, label: row.name, hint: itemHint(row) })),
-            { id: 'newitem', label: `None: add "${split.name || st.typed}" as a new product` },
+            { id: 'newitem', label: `None: add "${split.name || st.typed}" as a new ${d?.kind === 'service' ? 'service' : 'product'}` },
           ],
         }],
         input: { kind: 'text', placeholder: 'Or type the name again' },
