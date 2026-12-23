@@ -35,6 +35,8 @@ import { indiaToday } from '../../lib/server/services/held-journals';
 import { setPolicies } from '../../lib/server/services/org-settings';
 import { saveDocPreferences } from '../../lib/server/services/doc-preferences';
 import { gstinCheckChar } from '../../lib/gst/withholding';
+import { qtyWithUnit, uqcWords } from '../../lib/tax/uqc';
+import { termsText } from '../../lib/options';
 
 // ── Reading what is typed ────────────────────────────────────────────────────
 
@@ -311,7 +313,7 @@ function fakePort(over: Partial<ProformaPort> = {}) {
   // What a change saved leaves on the stand-in book, read back when the proforma is opened again.
   const saved = new Map<string, { lines: BotState['lines']; totalPaise: number }>();
   const port: ProformaPort = {
-    demo: false, today: '2026-12-22', orgName: 'Test Co', branchStateCode: '33', hsnDigits: 4, mailReady: true,
+    demo: false, newCustomerForm: false, today: '2026-12-22', orgName: 'Test Co', branchStateCode: '33', hsnDigits: 4, mailReady: true,
     exports: { lutArn: 'AD3303260456781', lutGap: null, defaultWithTax: false },
     async customers() { return [{ id: '11', name: 'Ravi Motors', legalName: RAVI.legalName, tradeName: null, gstin: RAVI.gstin, city: 'Chennai', stateCode: '33', treatment: 'registered' }]; },
     async recentCustomers() { return this.customers(); },
@@ -387,16 +389,23 @@ const SAVED_LINE = { kind: 'goods' as const, itemId: '1', name: 'Brake pad set',
 /**
  * Answers in turn, each checked against the step it was given at; the last
  * turn. Question 1, the type of invoice, is answered as `type` (B2B unless
- * said) when the answers do not start with it.
+ * said) when the answers do not start with it. The description (7) and the
+ * payment terms (10), when the answers skip them, are answered "none".
  */
 async function talk(port: ProformaPort, answers: [step: string, answer: BotAnswer][], start: BotAnswer | null = null, type: InvoiceType = 'b2b') {
   let turn: BotTurn = await proformaTurn(port, null, start);
   if (turn.state.step === 'type' && answers[0]?.[0] !== 'type') answers = [['type', { choice: `type:${type}` }], ...answers];
-  for (const [step, a] of answers) {
-    assert.equal(turn.state.step, step, `expected to be asked ${step}, was asked ${turn.state.step}: ${turn.messages.map((m) => m.text).join(' | ')}`);
+  const pass = async (a: BotAnswer) => {
     // The state goes to the browser and back as JSON: it must survive that.
     const state = BotStateSchema.parse(JSON.parse(JSON.stringify(turn.state)));
     turn = await proformaTurn(port, state, a);
+  };
+  for (const [step, a] of answers) {
+    for (const [skip, none] of [['desc', 'desc:none'], ['terms', 'terms:none']] as const) {
+      if (turn.state.step === skip && step !== skip) await pass({ choice: none });
+    }
+    assert.equal(turn.state.step, step, `expected to be asked ${step}, was asked ${turn.state.step}: ${turn.messages.map((m) => m.text).join(' | ')}`);
+    await pass(a);
   }
   return turn;
 }
@@ -406,10 +415,16 @@ test('tapping through: an existing customer, goods from the list with stock, dis
   const first = await proformaTurn(port, null, null);
   assert.equal(first.state.step, 'type', 'question 1 is the type of invoice');
   const types = first.messages.flatMap((m) => m.options ?? []).filter((o) => o.id.startsWith('type:'));
-  assert.deepEqual(types.map((o) => o.label), ['B2B', 'B2C', 'Export', 'SEZ', 'Bill of Supply']);
+  // The short forms written out beside them.
+  assert.deepEqual(types.map((o) => o.label), ['B2B (Business to business)', 'B2C (Business to consumer)', 'Export', 'SEZ (Special Economic Zone)', 'Bill of Supply']);
   const second = await proformaTurn(port, first.state, { choice: 'type:b2b' });
   assert.equal(second.state.step, 'company');
-  assert.ok(second.messages.some((m) => m.options?.some((o) => o.id === 'cust:11')), 'recent customers are offered');
+  // Question 2 asks existing or new first; an existing one is found by the first four letters, the latest billed to tap.
+  assert.deepEqual(second.messages.flatMap((m) => m.options ?? []).map((o) => o.id), ['cust:existing', 'cust:new']);
+  const third = await proformaTurn(port, second.state, { choice: 'cust:existing' });
+  assert.deepEqual([third.state.step, third.state.custMode], ['company', 'existing']);
+  assert.ok(third.messages.some((m) => /first four letters/.test(m.text)));
+  assert.ok(third.messages.some((m) => m.options?.some((o) => o.id === 'cust:11')), 'recent customers are offered');
 
   const end = await talk(port, [
     ['type', { choice: 'type:b2b' }],
@@ -443,8 +458,12 @@ test('the stock is shown for goods, and quoting more than is on hand is warned a
   t = await proformaTurn(port, t.state, { choice: 'item:1' });
   const stock = t.messages.find((m) => m.card?.type === 'stock');
   assert.deepEqual(stock?.card, { type: 'stock', name: 'Brake pad set', uqc: 'SET', onHand: 6, onOrders: 2, ratePaise: 1000_00 });
+  assert.equal(t.state.step, 'desc', 'the description, then the quantity');
+  t = await proformaTurn(port, t.state, { choice: 'desc:none' });
+  assert.equal(t.state.step, 'qty');
+  assert.ok(t.messages.some((m) => /What quantity of \*\*Brake pad set\*\*, in sets\? 6 sets in stock\./.test(m.text)), 'the unit in words');
   t = await proformaTurn(port, t.state, { text: '10' });
-  assert.ok(t.messages.some((m) => m.tone === 'warn' && /Only 6 SET in stock/.test(m.text)));
+  assert.ok(t.messages.some((m) => m.tone === 'warn' && /Only 6 sets in stock against 10 sets/.test(m.text)));
   assert.equal(t.state.step, 'discount');
 });
 
@@ -536,9 +555,9 @@ test('question 1: the five types, typed or tapped; a company named first is kept
   assert.equal(t.state.step, 'type');
   assert.ok(t.messages.some((m) => m.tone === 'warn'));
   // Each type's company question lists only the customers who take it.
-  const b2b = await talk(port, [], null, 'b2b');
+  const b2b = await talk(port, [['company', { choice: 'cust:existing' }]], null, 'b2b');
   assert.ok(b2b.messages.some((m) => m.options?.some((o) => o.id === 'cust:11')), 'Ravi Motors takes B2B');
-  const exp = await talk(port, [], null, 'export');
+  const exp = await talk(port, [['company', { choice: 'cust:existing' }]], null, 'export');
   assert.ok(!exp.messages.some((m) => m.options?.some((o) => o.id === 'cust:11')), 'Ravi Motors is not offered for an export');
 });
 
@@ -558,8 +577,9 @@ test('an export: the country, an address abroad, then under the LUT or with IGST
   ], null, 'export');
   assert.ok(t.messages.some((m) => /no IGST \(GST 18%, zero-rated\)/.test(m.text)), t.messages.map((m) => m.text).join(' | '));
   let end = t;
-  for (const a of [{ choice: 'more:no' }, { choice: 'review:ok' }, { choice: 'send:none' }]) end = await proformaTurn(port, end.state, a);
+  for (const a of [{ choice: 'more:no' }, { choice: 'terms:advance' }, { choice: 'review:ok' }, { choice: 'send:none' }]) end = await proformaTurn(port, end.state, a);
   assert.equal(end.state.step, 'done');
+  assert.equal(created[0].paymentTerms, '100% advance');
   const c = created[0].customer!;
   assert.deepEqual([c.treatment, c.country, c.stateCode, c.gstin, c.pincode], ['overseas', 'AE', '96', null, null], 'abroad: no PIN code, the place of supply 96');
   assert.deepEqual([created[0].invoiceType, created[0].exportWithTax], ['export', false]);
@@ -581,7 +601,7 @@ test('an SEZ unit needs its GSTIN, and is an SEZ unit whatever the record calls 
   assert.ok(!t.messages.some((m) => m.options?.some((o) => o.id === 'gst:none')), '"not registered" is not offered');
   t = await proformaTurn(port, t.state, { text: 'not registered' });
   assert.equal(t.state.step, 'gstin', 'refused');
-  assert.ok(t.messages.some((m) => m.tone === 'warn' && /An SEZ unit is registered for GST/.test(m.text)));
+  assert.ok(t.messages.some((m) => m.tone === 'warn' && /A unit in a Special Economic Zone is registered for GST/.test(m.text)));
   t = await proformaTurn(port, t.state, { text: KAVERI_GSTIN });
   assert.deepEqual([t.state.step, t.state.customer?.treatment, t.state.invoiceType], ['address', 'sez', 'sez']);
 });
@@ -637,7 +657,10 @@ test('a bill of supply takes only what carries no GST; a new product is asked ex
   assert.equal(t.state.step, 'product');
   assert.ok(t.messages.some((m) => m.tone === 'warn' && /Brake pad set\*\* carries GST 18%, so it can't go on a bill of supply/.test(m.text)));
   t = await proformaTurn(port, t.state, { text: 'tur dal 10 kgs' });
+  assert.equal(t.state.step, 'desc');
+  t = await proformaTurn(port, t.state, { text: 'Unpolished, 25 kg bags' });
   assert.equal(t.state.step, 'discount');
+  assert.equal(t.state.draft?.details, 'Unpolished, 25 kg bags');
   t = await proformaTurn(port, t.state, { choice: 'disc:none' });
   assert.ok(t.messages.some((m) => /no GST \(exempt\)/.test(m.text)), t.messages.map((m) => m.text).join(' | '));
   t = await proformaTurn(port, t.state, { choice: 'more:yes' });
@@ -653,10 +676,13 @@ test('a bill of supply takes only what carries no GST; a new product is asked ex
   t = await proformaTurn(port, t.state, { text: 'nil rated' });
   assert.equal(t.state.step, 'new-rate');
   t = await proformaTurn(port, t.state, { text: '40' });
+  assert.equal(t.state.step, 'desc');
+  t = await proformaTurn(port, t.state, { text: 'none' });
   assert.equal(t.state.step, 'discount');
-  for (const a of [{ choice: 'disc:none' }, { choice: 'more:no' }, { choice: 'review:ok' }, { choice: 'send:none' }]) t = await proformaTurn(port, t.state, a);
+  for (const a of [{ choice: 'disc:none' }, { choice: 'more:no' }, { text: 'net 30' }, { choice: 'review:ok' }, { choice: 'send:none' }]) t = await proformaTurn(port, t.state, a);
   assert.equal(t.state.step, 'done');
-  assert.deepEqual(created[0].lines.map((l) => [l.name, l.gstRatePct, l.taxPref ?? null]), [['Tur dal', 0, 'exempt'], ['Fresh coriander', 0, 'nil']]);
+  assert.deepEqual(created[0].lines.map((l) => [l.name, l.gstRatePct, l.taxPref ?? null, l.details]), [['Tur dal', 0, 'exempt', 'Unpolished, 25 kg bags'], ['Fresh coriander', 0, 'nil', null]]);
+  assert.equal(created[0].paymentTerms, 'net_30', '"net 30" typed is the preset');
   assert.equal(created[0].invoiceType, 'bos');
 });
 
@@ -673,13 +699,18 @@ test('a request that names the company answers question 2 once the type is given
   assert.equal(t.state.seed, null);
   assert.equal(t.state.step, 'kind');
   t = await proformaTurn(port, t.state, { text: 'oil filter x 3 10%' });
-  assert.equal(t.state.step, 'more', 'product, quantity and discount in one answer');
+  assert.equal(t.state.step, 'desc', 'product, quantity and discount in one answer: only the description asked');
+  t = await proformaTurn(port, t.state, { choice: 'desc:none' });
+  assert.equal(t.state.step, 'more');
   assert.deepEqual(t.state.lines.map((l) => [l.name, l.qty, l.discountPct]), [['Oil filter', 3, 10]]);
   t = await proformaTurn(port, t.state, { text: 'fitting labour 2 hours' });
+  t = await proformaTurn(port, t.state, { choice: 'desc:none' });
   assert.equal(t.state.step, 'discount', 'the next product named straight away, with its quantity');
   assert.deepEqual([t.state.draft?.name, t.state.draft?.qty], ['Fitting labour', 2]);
   t = await proformaTurn(port, t.state, { choice: 'disc:none' });
   t = await proformaTurn(port, t.state, { choice: 'more:no' });
+  assert.equal(t.state.step, 'terms');
+  t = await proformaTurn(port, t.state, { choice: 'terms:none' });
   assert.equal(t.state.step, 'review');
   t = await proformaTurn(port, t.state, { choice: 'review:change' });
   t = await proformaTurn(port, t.state, { choice: 'chg:line:0' });
@@ -699,7 +730,7 @@ test('a request that names the company answers question 2 once the type is given
 
 test('typed answers a question cannot use are asked again, not guessed', async () => {
   const { port } = fakePort();
-  let t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:2' }]]);
+  let t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:2' }], ['desc', { choice: 'desc:none' }]]);
   assert.equal(t.state.step, 'qty');
   t = await proformaTurn(port, t.state, { text: 'lots' });
   assert.equal(t.state.step, 'qty');
@@ -708,6 +739,12 @@ test('typed answers a question cannot use are asked again, not guessed', async (
   t = await proformaTurn(port, t.state, { text: '₹5000' });
   assert.equal(t.state.step, 'discount', 'a discount above the line is refused');
   assert.match(t.messages[0].text, /more than the line/);
+  // Payment terms typed in the business's own words are kept as they are; "none" leaves them out.
+  t = await proformaTurn(port, t.state, { choice: 'disc:none' });
+  t = await proformaTurn(port, t.state, { choice: 'more:no' });
+  assert.equal(t.state.step, 'terms');
+  t = await proformaTurn(port, t.state, { text: '60% advance, 30% against survey completion, 10% report submitted on the portal' });
+  assert.deepEqual([t.state.step, t.state.paymentTerms], ['review', '60% advance, 30% against survey completion, 10% report submitted on the portal']);
 });
 
 test('the independent check\'s cases: a casual yes, a name that starts with Client, a ₹0 item, a rate changed, a 75 asked', async () => {
@@ -744,7 +781,7 @@ test('the independent check\'s cases: a casual yes, a name that starts with Clie
   const { port: p2 } = fakePort({ async items(kind) { return [...ITEMS, free].filter((i) => i.kind === kind); }, async item(id) { return [...ITEMS, free].find((i) => i.id === id) ?? null; } });
   t = await talk(p2, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:9' }]]);
   assert.equal(t.state.step, 'new-rate', 'a ₹0 item is not quoted free');
-  t = await talk(p2, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { text: 'oil filter 4 nos @ ₹240' }]]);
+  t = await talk(p2, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { text: 'oil filter 4 nos @ ₹240' }], ['desc', { choice: 'desc:none' }]]);
   assert.deepEqual([t.state.draft?.ratePaise, t.state.draft?.qty, t.state.step], [240_00, 4, 'discount']);
 
   // "75" could be ₹75 or 75%: both offered; each works.
@@ -757,6 +794,7 @@ test('the independent check\'s cases: a casual yes, a name that starts with Clie
 
   // The rate changed from the review: the quantity stays, the ₹ discount is worked out on the new rate.
   t = await proformaTurn(p2, t.state, { choice: 'more:no' });
+  t = await proformaTurn(p2, t.state, { choice: 'terms:none' });
   t = await proformaTurn(p2, t.state, { choice: 'review:change' });
   assert.ok(t.messages.some((m) => m.options?.some((o) => o.id === 'chg:rate:0')));
   t = await proformaTurn(p2, t.state, { choice: 'chg:rate:0' });
@@ -861,6 +899,7 @@ test('the second check\'s cases: a type with whom it is for, the type changed pa
   const sw = await proformaTurn(port, m.state, { text: 'Switch type horn relay 10 nos' });
   assert.notEqual(sw.state.step, 'type', text(sw));
   m = await proformaTurn(port, m.state, { choice: 'item:1' });
+  m = await proformaTurn(port, m.state, { choice: 'desc:none' });
   assert.equal(m.state.step, 'qty');
   const typed = await proformaTurn(port, m.state, { text: 'change the invoice type' });
   assert.equal(typed.state.step, 'type');
@@ -943,13 +982,15 @@ test('a customer\'s price list prices the item and offers its discount for the q
     },
   });
   let t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:1' }]]);
-  assert.ok(t.messages.some((m) => /₹900\.00 \/ SET from Ravi Motors's price list/.test(m.text)));
+  assert.ok(t.messages.some((m) => /₹900\.00 per set from Ravi Motors's price list/.test(m.text)), texts(t));
   assert.equal(t.state.draft?.ratePaise, 900_00);
+  t = await proformaTurn(port, t.state, { choice: 'desc:none' });
   t = await proformaTurn(port, t.state, { text: '12' });
   const offer = t.messages.at(-1)!.options!;
   assert.deepEqual(offer[0], { id: 'disc:7.5', label: '7.5%', hint: "Ravi Motors's price list", primary: true });
   t = await proformaTurn(port, t.state, { choice: offer[0].id });
   t = await proformaTurn(port, t.state, { choice: 'more:no' });
+  t = await proformaTurn(port, t.state, { choice: 'terms:none' });
   t = await proformaTurn(port, t.state, { choice: 'review:ok' });
   t = await proformaTurn(port, t.state, { choice: 'send:none' });
   assert.deepEqual(created[0].lines.map((l) => [l.ratePaise, l.qty, l.discountPct]), [[900_00, 12, 7.5]]);
@@ -985,7 +1026,7 @@ test('a service is asked as a service; with none for sale in Items, that is said
   assert.equal(goods.state.step, 'product');
   assert.equal(goods.state.draft?.kind, 'goods');
   assert.match(goods.messages.at(-1)!.text, /^\*\*6\. Product\*\*\s+Which goods\? Pick from your list/);
-  assert.equal(goods.input?.placeholder, 'Product name (you can add "10 nos 5%")');
+  assert.equal(goods.input?.placeholder, 'Product name (you can add "10 numbers 5%")');
   // A new service typed: added as a service.
   t = await proformaTurn(none.port, again(t.state), { text: 'Annual maintenance' });
   assert.equal(t.state.draft?.kind, 'service', texts(t));
@@ -995,10 +1036,293 @@ test('a service is asked as a service; with none for sale in Items, that is said
 test('an item whose whole name has numbers in it is that item, not a quantity of another', async () => {
   const bag: PortItem = { id: '20', kind: 'goods', name: 'Cement 50 kg bag', sku: null, hsnSac: '2523', uqc: 'BAG', ratePaise: 400_00, gstRatePct: 28 };
   const { port } = fakePort({ async items(kind) { return [...ITEMS, bag].filter((i) => i.kind === kind); } });
-  let t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { text: 'cement 50 kg bag' }]]);
-  assert.deepEqual([t.state.draft?.itemId, t.state.draft?.qty, t.state.step], ['20', undefined, 'qty'], 'question 7 still asked');
-  t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { text: 'Cement 50 kg bag 10 nos' }]]);
+  let t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { text: 'cement 50 kg bag' }], ['desc', { choice: 'desc:none' }]]);
+  assert.deepEqual([t.state.draft?.itemId, t.state.draft?.qty, t.state.step], ['20', undefined, 'qty'], 'the quantity still asked');
+  t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { text: 'Cement 50 kg bag 10 nos' }], ['desc', { choice: 'desc:none' }]]);
   assert.deepEqual([t.state.draft?.itemId, t.state.draft?.qty, t.state.step], ['20', 10, 'discount']);
+  t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { text: 'Cement 50 kg bag 10 numbers' }], ['desc', { choice: 'desc:none' }]]);
+  assert.deepEqual([t.state.draft?.itemId, t.state.draft?.qty, t.state.step], ['20', 10, 'discount'], '"numbers", as the placeholder says it');
+});
+
+// ── The client's points of 23 December: new or existing, four letters, the form, the description, payment terms, no short forms ──
+
+test('units are said in words, never their codes; payment terms read as a person reads them', () => {
+  assert.deepEqual([uqcWords('NOS'), uqcWords('NOS', 1), uqcWords('SET'), uqcWords('SET', 1), uqcWords('MTR'), uqcWords('pcs'), uqcWords('KGS', 2)],
+    ['Numbers', 'Number', 'Sets', 'Set', 'Metres', 'Pieces', 'Kilograms']);
+  assert.equal(uqcWords('OTH'), '', 'a service\'s "others" has no word');
+  assert.equal(uqcWords('HRS'), 'HRS', 'a unit the list does not know, as written');
+  assert.deepEqual([qtyWithUnit(4, 'NOS'), qtyWithUnit(1, 'SET'), qtyWithUnit(2.5, 'MTR'), qtyWithUnit(1, 'OTH')], ['4 Numbers', '1 Set', '2.5 Metres', '1']);
+  assert.deepEqual([termsText('net_30'), termsText('due_on_receipt'), termsText('60% advance, 40% on delivery')], ['Net 30', 'Due on Receipt', '60% advance, 40% on delivery']);
+});
+
+test('question 2: existing or new; an existing customer by the first four letters; a new one on the New Customer form', async () => {
+  const MORE = [
+    { id: '11', name: 'Ravi Motors', legalName: RAVI.legalName, tradeName: null, gstin: RAVI.gstin, city: 'Chennai', stateCode: '33', treatment: 'registered' as const },
+    { id: '12', name: 'Ravindra Auto Parts', legalName: null, tradeName: null, gstin: null, city: 'Madurai', stateCode: '33', treatment: 'unregistered' as const },
+    { id: '13', name: 'M/s. Kumar Steels', legalName: null, tradeName: null, gstin: null, city: 'Salem', stateCode: '33', treatment: 'registered' as const },
+  ];
+  const { port } = fakePort({ newCustomerForm: true, async customers() { return MORE; } });
+  let t = await talk(port, []);
+  assert.equal(t.state.step, 'company');
+  assert.match(t.messages.at(-1)!.text, /^\*\*2\. Customer\*\*\s+Is this proforma for an existing customer or a new one\?/);
+  t = await proformaTurn(port, again(t.state), { text: 'existing' });
+  assert.deepEqual([t.state.step, t.state.custMode], ['company', 'existing'], 'typed, the same as tapped');
+  // Fewer than four letters: asked for four.
+  let r = await proformaTurn(port, again(t.state), { text: 'Ra' });
+  assert.ok(r.messages.some((m) => m.tone === 'warn' && /first four letters/.test(m.text)), texts(r));
+  // Four letters: every name that starts with them, and a way to a new customer.
+  r = await proformaTurn(port, again(t.state), { text: 'Ravi' });
+  assert.equal(r.state.step, 'company-pick');
+  assert.deepEqual(r.messages.at(-1)!.options!.map((o) => o.id), ['cust:11', 'cust:12', 'cust:new']);
+  assert.match(r.messages.at(-1)!.text, /These customers' names start with "Ravi"/);
+  r = await proformaTurn(port, again(r.state), { choice: 'cust:11' });
+  assert.deepEqual([r.state.customer?.id, r.state.step], ['11', 'kind']);
+  // "M/s." and a word inside the name count: "kuma" finds M/s. Kumar Steels.
+  r = await proformaTurn(port, again(t.state), { text: 'kuma' });
+  assert.deepEqual(r.messages.at(-1)!.options!.map((o) => o.id), ['cust:13', 'cust:new']);
+  // None starts so: said, with the way to a new one.
+  r = await proformaTurn(port, again(t.state), { text: 'Zebra' });
+  assert.equal(r.state.step, 'company');
+  assert.ok(r.messages.some((m) => m.tone === 'warn' && /No customer's name starts with "Zebra"/.test(m.text) && m.options?.some((o) => o.id === 'cust:new')), texts(r));
+
+  // A new one: the GST number, then the New Customer form with it, in a tab of its own.
+  t = await talk(port, [['company', { choice: 'cust:new' }]]);
+  assert.deepEqual([t.state.step, t.state.custMode], ['gstin', 'new']);
+  assert.match(t.messages.at(-1)!.text, /new customer's GST number\? Their name and address are read from it on the New Customer form/);
+  t = await proformaTurn(port, again(t.state), { text: KAVERI_GSTIN });
+  assert.equal(t.state.step, 'new-customer');
+  const open = t.messages.at(-1)!.options!.find((o) => o.id === 'newcust:open')!;
+  const url = new URL(open.href!, 'https://x.example');
+  assert.equal(url.pathname, '/sales/customers/new');
+  assert.deepEqual([url.searchParams.get('from'), url.searchParams.get('ref'), url.searchParams.get('gstin'), url.searchParams.get('treatment')], ['proforma', t.state.key, KAVERI_GSTIN, 'registered']);
+  assert.ok(t.messages.at(-1)!.options!.some((o) => o.id === 'newcust:saved'));
+  // Not saved yet: "I've saved it" finds nobody with the number, and says so.
+  let n = await proformaTurn(port, again(t.state), { choice: 'newcust:saved' });
+  assert.equal(n.state.step, 'new-customer');
+  assert.ok(n.messages.some((m) => m.tone === 'warn' && new RegExp(`No customer has the GST number ${KAVERI_GSTIN} yet`).test(m.text)));
+  // The form says it saved (the chat window sends the customer's id): carried on with them.
+  n = await proformaTurn(port, again(t.state), { choice: 'cust:11' });
+  assert.deepEqual([n.state.customer?.id, n.state.step], ['11', 'kind']);
+  // Not registered for GST: the form, as for a buyer with none (and a B2B buyer with none is B2C).
+  t = await talk(port, [['company', { choice: 'cust:new' }], ['gstin', { choice: 'gst:none' }]]);
+  assert.deepEqual([t.state.step, t.state.invoiceType], ['new-customer', 'b2c']);
+  assert.equal(new URL(t.messages.at(-1)!.options!.find((o) => o.id === 'newcust:open')!.href!, 'https://x.example').searchParams.get('gstin'), null);
+  // An export or B2C buyer has no GST number to ask: the form straight away.
+  t = await talk(port, [['company', { choice: 'cust:new' }]], null, 'export');
+  assert.equal(t.state.step, 'new-customer');
+  assert.equal(new URL(t.messages.at(-1)!.options!.find((o) => o.id === 'newcust:open')!.href!, 'https://x.example').searchParams.get('treatment'), 'overseas');
+  // A GST number pasted at question 2 that is not on file: the form, with it.
+  t = await talk(port, [['company', { text: KAVERI_GSTIN }]]);
+  assert.equal(t.state.step, 'new-customer');
+  // One that is on file: that customer.
+  t = await talk(port, [['company', { text: RAVI.gstin! }]]);
+  assert.equal(t.state.customer?.id, '11');
+
+  // On the demo, which saves nothing, a new customer's name and details are asked in the chat.
+  const { port: demoLike } = fakePort();
+  t = await talk(demoLike, [['company', { choice: 'cust:new' }]]);
+  assert.deepEqual([t.state.step, t.state.custMode], ['company', 'new']);
+  assert.match(t.messages.at(-1)!.text, /new customer's name, as it should print/);
+  t = await proformaTurn(demoLike, again(t.state), { text: 'Kaveri Spares' });
+  assert.deepEqual([t.state.step, t.state.customer?.name, t.state.customer?.id], ['gstin', 'Kaveri Spares', null]);
+});
+
+test('question 7: the description, from Items or typed, kept on the line, and changed from the review', async () => {
+  const WITH: PortItem[] = ITEMS.map((i) => (i.id === '1' ? { ...i, description: 'Front axle set of four\nCeramic, low dust' } : i));
+  const { port, created } = fakePort({ async items(k) { return WITH.filter((i) => i.kind === k); }, async item(id) { return WITH.find((i) => i.id === id) ?? null; }, async popularItems(k) { return WITH.filter((i) => i.kind === k); } });
+  let t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:1' }]]);
+  assert.equal(t.state.step, 'desc');
+  const asked = t.messages.at(-1)!;
+  assert.match(asked.text, /^\*\*7\. Description\*\*/);
+  assert.match(asked.text, /Items keeps this description:/);
+  assert.match(asked.text, /> Front axle set of four {2}\n> Ceramic, low dust/, 'each line of it shown');
+  assert.deepEqual(asked.options!.map((o) => o.id), ['desc:items', 'desc:none']);
+  assert.equal(t.input.kind, 'longtext', 'several lines can be typed');
+  t = await proformaTurn(port, again(t.state), { choice: 'desc:items' });
+  assert.deepEqual([t.state.step, t.state.draft?.details], ['qty', 'Front axle set of four\nCeramic, low dust']);
+  t = await talk(port, [
+    ['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:1' }], ['desc', { choice: 'desc:items' }],
+    ['qty', { text: '4' }], ['discount', { choice: 'disc:none' }], ['more', { choice: 'more:yes' }],
+    ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:2' }],
+  ]);
+  // An item with none in Items: typed, or none.
+  assert.deepEqual(t.messages.at(-1)!.options!.map((o) => o.id), ['desc:none']);
+  t = await proformaTurn(port, again(t.state), { text: '  Spin-on type\n\n  for 6-cylinder engines ' });
+  assert.equal(t.state.draft?.details, 'Spin-on type\nfor 6-cylinder engines', 'its lines kept, spaces tidied');
+  for (const a of [{ text: '2' }, { choice: 'disc:none' }, { choice: 'more:no' }, { choice: 'terms:none' }]) t = await proformaTurn(port, again(t.state), a);
+  assert.equal(t.state.step, 'review');
+  // Changed from the review: its description now shown, kept or typed anew; the line keeps its place.
+  t = await proformaTurn(port, again(t.state), { choice: 'review:change' });
+  assert.ok(t.messages.at(-1)!.options!.some((o) => o.id === 'chg:desc:1' && o.hint === 'Spin-on type'));
+  assert.ok(t.messages.at(-1)!.options!.some((o) => o.id === 'chg:terms'));
+  let c = await proformaTurn(port, again(t.state), { choice: 'chg:desc:1' });
+  assert.equal(c.state.step, 'desc');
+  assert.deepEqual(c.messages.at(-1)!.options!.map((o) => o.id), ['desc:same', 'desc:none']);
+  const kept = await proformaTurn(port, again(c.state), { choice: 'desc:same' });
+  assert.deepEqual([kept.state.step, kept.state.lines.map((l) => l.details)], ['review', ['Front axle set of four\nCeramic, low dust', 'Spin-on type\nfor 6-cylinder engines']]);
+  c = await proformaTurn(port, again(c.state), { text: 'Cartridge type' });
+  assert.deepEqual([c.state.step, c.state.lines.map((l) => [l.name, l.qty, l.details])], ['review', [['Brake pad set', 4, 'Front axle set of four\nCeramic, low dust'], ['Oil filter', 2, 'Cartridge type']]]);
+  // Its quantity changed: the description stays, and is not asked again.
+  c = await proformaTurn(port, again(c.state), { choice: 'review:change' });
+  c = await proformaTurn(port, again(c.state), { choice: 'chg:line:0' });
+  assert.equal(c.state.step, 'qty');
+  for (const a of [{ text: '6' }, { choice: 'disc:none' }]) c = await proformaTurn(port, again(c.state), a);
+  assert.deepEqual([c.state.step, c.state.lines[0].qty, c.state.lines[0].details], ['review', 6, 'Front axle set of four\nCeramic, low dust']);
+  for (const a of [{ choice: 'review:ok' }, { choice: 'send:none' }]) c = await proformaTurn(port, again(c.state), a);
+  assert.deepEqual(created[0].lines.map((l) => l.details), ['Front axle set of four\nCeramic, low dust', 'Cartridge type']);
+});
+
+test('question 10: the payment terms, the customer\'s own first, a preset or in the business\'s own words, changed from the review', async () => {
+  const { port, created } = fakePort({ async customer(id) { return id === '11' ? { ...structuredClone(RAVI), paymentTerms: 'net_45' } : null; } });
+  const t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:service' }], ['product', { choice: 'item:3' }], ['desc', { choice: 'desc:none' }], ['qty', { text: '1' }], ['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }]]);
+  assert.equal(t.state.step, 'terms');
+  const asked = t.messages.at(-1)!;
+  assert.match(asked.text, /^\*\*10\. Payment terms\*\*/);
+  assert.deepEqual(asked.options![0], { id: 'terms:customer', label: 'Net 45 (pay within 45 days)', hint: "Ravi Motors's usual terms", primary: true });
+  assert.ok(asked.options!.some((o) => o.id === 'terms:advance' && o.label === '100% advance'));
+  assert.ok(!asked.options!.some((o) => o.id === 'terms:net_45'), 'not offered twice');
+  let r = await proformaTurn(port, again(t.state), { choice: 'terms:customer' });
+  assert.deepEqual([r.state.step, r.state.paymentTerms], ['review', 'net_45']);
+  assert.ok(r.messages.some((m) => /Payment terms: \*\*Net 45 \(pay within 45 days\)\*\*/.test(m.text)));
+  for (const [typed, saved] of [['30 days', 'net_30'], ['Net 15', 'net_15'], ['immediate', 'due_on_receipt'], ['no payment terms', ''], ['50% advance, balance before dispatch', '50% advance, balance before dispatch']] as const) {
+    r = await proformaTurn(port, again(t.state), { text: typed });
+    assert.deepEqual([r.state.step, r.state.paymentTerms], ['review', saved], typed);
+  }
+  // From the review: changed, and not asked again when another item is added.
+  r = await proformaTurn(port, again(r.state), { choice: 'review:change' });
+  r = await proformaTurn(port, again(r.state), { choice: 'chg:terms' });
+  assert.equal(r.state.step, 'terms');
+  r = await proformaTurn(port, again(r.state), { choice: 'terms:advance' });
+  assert.deepEqual([r.state.step, r.state.paymentTerms], ['review', '100% advance']);
+  r = await proformaTurn(port, again(r.state), { choice: 'review:change' });
+  for (const a of [{ choice: 'chg:add' }, { choice: 'kind:goods' }, { choice: 'item:2' }, { choice: 'desc:none' }, { text: '1' }, { choice: 'disc:none' }, { choice: 'more:no' }]) r = await proformaTurn(port, again(r.state), a);
+  assert.equal(r.state.step, 'review', 'asked once');
+  for (const a of [{ choice: 'review:ok' }, { choice: 'send:none' }]) r = await proformaTurn(port, again(r.state), a);
+  assert.equal(created[0].paymentTerms, '100% advance');
+});
+
+test('a new customer on the form: the ways back work, the name typed reaches the form, and nothing half added is saved', async () => {
+  const { port, created } = fakePort({ newCustomerForm: true });
+  // "No, an existing customer" at the GST number question: question 2 again, as an existing customer.
+  let t = await talk(port, [['company', { choice: 'cust:new' }]]);
+  assert.equal(t.state.step, 'gstin');
+  assert.ok(t.messages.at(-1)!.options!.some((o) => o.id === 'cust:existing'));
+  let r = await proformaTurn(port, again(t.state), { choice: 'cust:existing' });
+  assert.deepEqual([r.state.step, r.state.custMode, r.state.customer], ['company', 'existing', null]);
+
+  // The type changed part way: the form again for the new type; its placeholder is never a customer.
+  t = await talk(port, [['company', { choice: 'cust:new' }]], null, 'sez');
+  r = await proformaTurn(port, again(t.state), { choice: 'chg:type' });
+  assert.equal(r.state.step, 'type');
+  r = await proformaTurn(port, again(r.state), { choice: 'type:b2c' });
+  assert.deepEqual([r.state.step, r.state.custMode], ['new-customer', 'new'], texts(r));
+  assert.ok(!texts(r).includes('the new customer**'), 'the placeholder is not named as a customer');
+  assert.equal(new URL(r.messages.at(-1)!.options!.find((o) => o.id === 'newcust:open')!.href!, 'https://x.example').searchParams.get('treatment'), 'consumer');
+  // A GST number given, then B2B → SEZ: the form again, with the number.
+  t = await talk(port, [['company', { choice: 'cust:new' }], ['gstin', { text: KAVERI_GSTIN }]]);
+  assert.equal(t.state.step, 'new-customer');
+  r = await proformaTurn(port, again(t.state), { choice: 'chg:type' });
+  r = await proformaTurn(port, again(r.state), { choice: 'type:sez' });
+  assert.equal(r.state.step, 'new-customer');
+  const sezLink = new URL(r.messages.at(-1)!.options!.find((o) => o.id === 'newcust:open')!.href!, 'https://x.example');
+  assert.deepEqual([sezLink.searchParams.get('gstin'), sezLink.searchParams.get('treatment')], [KAVERI_GSTIN, 'sez']);
+
+  // A whole name typed and not found, then "A new customer instead": the name is filled in on the form.
+  t = await talk(port, [['company', { text: 'existing' }]]);
+  r = await proformaTurn(port, again(t.state), { text: 'Lanka Tyre Traders' });
+  assert.equal(r.state.step, 'company');
+  r = await proformaTurn(port, again(r.state), { choice: 'cust:new' });
+  assert.equal(r.state.step, 'gstin');
+  r = await proformaTurn(port, again(r.state), { choice: 'gst:none' });
+  const named = new URL(r.messages.at(-1)!.options!.find((o) => o.id === 'newcust:open')!.href!, 'https://x.example');
+  assert.equal(named.searchParams.get('name'), 'Lanka Tyre Traders');
+  assert.match(r.messages.at(-1)!.text, /\*\*Lanka Tyre Traders\*\*'s details on the New Customer form/);
+  // Letters that matched others are a search, not a name for the form.
+  r = await proformaTurn(port, again(t.state), { text: 'Ravi' });
+  r = await proformaTurn(port, again(r.state), { choice: 'cust:new' });
+  assert.equal(r.state.customer?.name, 'the new customer');
+  // An export: a way back to question 1 beside the form.
+  t = await talk(port, [['company', { choice: 'cust:new' }]], null, 'export');
+  assert.ok(t.messages.at(-1)!.options!.some((o) => o.id === 'chg:type'));
+
+  // Typed while the form is open: a name not saved yet leaves the conversation waiting on the form.
+  t = await talk(port, [['company', { choice: 'cust:new' }], ['gstin', { text: KAVERI_GSTIN }]]);
+  r = await proformaTurn(port, again(t.state), { text: 'Kaveri Spares' });
+  assert.deepEqual([r.state.step, r.state.customer?.gstin], ['new-customer', KAVERI_GSTIN]);
+  assert.ok(r.messages.some((m) => m.tone === 'warn' && /Save the New Customer form first/.test(m.text)), texts(r));
+  // "ok", "done": as "I've saved the customer".
+  r = await proformaTurn(port, again(t.state), { text: 'done' });
+  assert.ok(r.messages.some((m) => new RegExp(`No customer has the GST number ${KAVERI_GSTIN} yet`).test(m.text)), texts(r));
+  // A customer on file by name: picked, as before.
+  r = await proformaTurn(port, again(t.state), { text: 'Ravi Motors' });
+  assert.equal(r.state.customer?.id, '11');
+
+  // "A different customer" from the review: existing or new asked again, never a name to add here.
+  t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:1' }], ['qty', { text: '2' }], ['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }], ['terms', { choice: 'terms:none' }]]);
+  assert.equal(t.state.step, 'review');
+  r = await proformaTurn(port, again(t.state), { choice: 'review:change' });
+  r = await proformaTurn(port, again(r.state), { choice: 'chg:customer' });
+  assert.deepEqual([r.state.step, r.state.custMode], ['company', null]);
+  assert.match(r.messages.at(-1)!.text, /existing customer or a new one/);
+  r = await proformaTurn(port, again(r.state), { choice: 'cust:new' });
+  assert.equal(r.state.step, 'gstin', 'the form path, not the name asked here');
+  // A state from before the fix, "new" with the customer cleared, is asked existing or new on the book.
+  const stale = { ...again(t.state), step: 'company' as const, customer: null, custMode: 'new' as const };
+  r = await proformaTurn(port, stale, { text: 'Some New Name Pvt Ltd' });
+  assert.notEqual(r.state.step, 'gstin');
+  assert.ok(!r.state.customer || r.state.customer.id, 'no customer added by name on the book');
+  assert.equal(created.length, 0);
+});
+
+test('typed answers to the description and payment terms: "keep it", "yes", "no" and "cancel" are not saved as the text', async () => {
+  const WITH: PortItem[] = ITEMS.map((i) => (i.id === '1' ? { ...i, description: 'Ceramic, low dust' } : i));
+  const { port } = fakePort({
+    async items(k) { return WITH.filter((i) => i.kind === k); }, async item(id) { return WITH.find((i) => i.id === id) ?? null; }, async popularItems(k) { return WITH.filter((i) => i.kind === k); },
+    async customer(id) { return id === '11' ? { ...structuredClone(RAVI), paymentTerms: 'net_45' } : null; },
+  });
+  const t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:1' }]]);
+  assert.equal(t.state.step, 'desc');
+  for (const [typed, details] of [['yes', 'Ceramic, low dust'], ['use it', 'Ceramic, low dust'], ['ok', 'Ceramic, low dust'], ['no', null], ['nothing', null], ['nope', null], ['Spin-on, for diesel', 'Spin-on, for diesel']] as const) {
+    const r = await proformaTurn(port, again(t.state), { text: typed });
+    assert.deepEqual([r.state.step, r.state.draft?.details], ['qty', details], typed);
+  }
+  // An item with no description in Items: "yes" is asked again, not saved.
+  const plain = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:2' }]]);
+  let r = await proformaTurn(port, again(plain.state), { text: 'yes' });
+  assert.deepEqual([r.state.step, r.messages.at(0)?.tone], ['desc', 'warn']);
+  r = await proformaTurn(port, again(plain.state), { text: 'cancel' });
+  assert.equal(r.state.step, 'desc');
+
+  // To the review, then the description changed: "keep it", "leave it", "same", "cancel" keep it.
+  let rv = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:1' }], ['desc', { text: 'Front axle' }], ['qty', { text: '2' }], ['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }], ['terms', { choice: 'terms:customer' }]]);
+  assert.equal(rv.state.step, 'review');
+  rv = await proformaTurn(port, again(rv.state), { choice: 'review:change' });
+  const ch = await proformaTurn(port, again(rv.state), { choice: 'chg:desc:0' });
+  for (const typed of ['keep it', 'leave it', 'same', 'cancel', 'yes']) {
+    r = await proformaTurn(port, again(ch.state), { text: typed });
+    assert.deepEqual([r.state.step, r.state.lines[0].details], ['review', 'Front axle'], typed);
+  }
+  r = await proformaTurn(port, again(ch.state), { text: 'leave it out' });
+  assert.deepEqual([r.state.step, r.state.lines[0].details], ['review', null]);
+
+  // The payment terms: "no", "nothing", "not needed" are none; "yes" and "keep it" the customer's own.
+  const tm = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:2' }], ['desc', { choice: 'desc:none' }], ['qty', { text: '1' }], ['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }]]);
+  assert.equal(tm.state.step, 'terms');
+  for (const [typed, saved] of [['no', ''], ['nothing', ''], ['not needed', ''], ['None.', ''], ['yes', 'net_45'], ['ok', 'net_45'], ['keep it', 'net_45']] as const) {
+    r = await proformaTurn(port, again(tm.state), { text: typed });
+    assert.deepEqual([r.state.step, r.state.paymentTerms], ['review', saved], typed);
+  }
+  r = await proformaTurn(port, again(tm.state), { text: 'cancel' });
+  assert.deepEqual([r.state.step, r.state.paymentTerms, r.messages.at(0)?.tone], ['terms', null, 'warn'], 'nothing to keep yet: asked again');
+  // Changed from the review: "keep them" offered first, and "cancel", "keep it", "yes" keep them.
+  let tr = await proformaTurn(port, again(tm.state), { text: '50% advance' });
+  tr = await proformaTurn(port, again(tr.state), { choice: 'review:change' });
+  tr = await proformaTurn(port, again(tr.state), { choice: 'chg:terms' });
+  assert.deepEqual(tr.messages.at(-1)!.options![0], { id: 'terms:same', label: 'Keep them as they are', hint: '50% advance', primary: true });
+  for (const a of [{ choice: 'terms:same' }, { text: 'cancel' }, { text: 'keep it' }, { text: 'yes' }]) {
+    r = await proformaTurn(port, again(tr.state), a);
+    assert.deepEqual([r.state.step, r.state.paymentTerms], ['review', '50% advance'], JSON.stringify(a));
+  }
 });
 
 test('the online demo walks the same questions on the recording, and saves and sends nothing', async () => {
@@ -1070,6 +1394,7 @@ test('the online demo: a bill of supply to an SEZ unit is labelled a bill of sup
     ['qty', { text: '10' }],
     ['discount', { choice: 'disc:none' }],
     ['more', { choice: 'more:no' }],
+    ['terms', { choice: 'terms:none' }],
   ], null, 'bos');
   const card = review.messages.find((m) => m.card?.type === 'preview')?.card;
   assert.ok(card?.type === 'preview');
@@ -1571,7 +1896,7 @@ test('the second check\'s cases for changing one: what to change said with the r
   t = await proformaTurn(disc.port, again(t.state), { choice: 'chg:line:0' });
   assert.equal(t.state.step, 'qty');
   const keepQty = t.messages.flatMap((m) => m.options ?? []).find((o) => o.id === 'qty:keep');
-  assert.equal(keepQty?.label, 'Keep 4 SET');
+  assert.equal(keepQty?.label, 'Keep 4 sets');
   t = await proformaTurn(disc.port, again(t.state), { text: '5' });
   assert.equal(t.state.step, 'discount');
   const discOptions = t.messages.flatMap((m) => m.options ?? []);
@@ -1692,8 +2017,17 @@ async function book(trx: Trx) {
   return { orgId, branchId, userId, goods };
 }
 
-/** The live port on a test's own transaction: the preview made and undone inside it, GST records and mail stood in for. */
-async function testPort(trx: Trx, b: Awaited<ReturnType<typeof book>>, mails: unknown[], role: 'admin' | 'sales' | 'staff' = 'admin') {
+/**
+ * The live port on a test's own transaction: the preview made and undone inside it, GST records and mail stood in for.
+ * A new customer is added in the chat, as the demo adds one, so the save of a new customer is tested on the real book;
+ * `form` keeps the book's own way, the New Customer form.
+ */
+async function testPort(trx: Trx, b: Awaited<ReturnType<typeof book>>, mails: unknown[], role: 'admin' | 'sales' | 'staff' = 'admin', form = false): Promise<ProformaPort> {
+  const port = await livePortOn(trx, b, mails, role);
+  return form ? port : { ...port, newCustomerForm: false };
+}
+
+async function livePortOn(trx: Trx, b: Awaited<ReturnType<typeof book>>, mails: unknown[], role: 'admin' | 'sales' | 'staff') {
   return livePort(
     { orgId: b.orgId, userId: b.userId, userName: 'Asha', role, branchId: b.branchId },
     {
@@ -1729,6 +2063,7 @@ const TO_REVIEW: [string, BotAnswer][] = [
   ['address', { choice: 'addr:ok' }],
   ['kind', { choice: 'kind:goods' }],
   ['product', { text: 'brake pad' }],
+  ['desc', { text: 'Front axle, ceramic\n  Fits   Ashok Leyland 1612  ' }],
   ['qty', { text: '10' }],
   ['discount', { text: '₹500' }],
   ['more', { choice: 'more:yes' }],
@@ -1736,9 +2071,11 @@ const TO_REVIEW: [string, BotAnswer][] = [
   ['product', { text: 'Wheel alignment' }],
   ['new-hsn', { text: '998714' }],
   ['new-rate', { text: '750' }],
+  ['desc', { text: 'Four-wheel laser alignment' }],
   ['qty', { text: '2' }],
   ['discount', { choice: 'disc:none' }],
   ['more', { choice: 'more:no' }],
+  ['terms', { text: '60% advance, 30% on delivery, 10% after installation' }],
 ];
 
 test('on the real book: the preview saves nothing, and the proforma made equals it to the paisa', async () => {
@@ -1767,6 +2104,9 @@ test('on the real book: the preview saves nothing, and the proforma made equals 
     assert.equal(p.igstPaise, 1_980_00);
     assert.equal(p.totalPaise, 12_980_00);
     assert.deepEqual(p.adds, ['Kaveri Spares as a new customer', 'Wheel alignment as a new product']);
+    // The descriptions under the names, and the payment terms in the business's own words.
+    assert.deepEqual(p.lines.map((l) => [l.name, l.details]), [['Brake pad set', 'Front axle, ceramic\nFits Ashok Leyland 1612'], ['Wheel alignment', 'Four-wheel laser alignment']]);
+    assert.equal(p.paymentTerms, '60% advance, 30% on delivery, 10% after installation');
     assert.deepEqual(await count(), before, 'the preview saved nothing, not even an audit row');
 
     let t = await proformaTurn(port, atReview.state, { choice: 'review:ok' });
@@ -1793,11 +2133,14 @@ test('on the real book: the preview saves nothing, and the proforma made equals 
       [c.display_name, c.gstin, c.pan, c.gst_treatment, c.state_code, c.billing_address, c.billing_city, c.billing_pincode, c.email, c.phone],
       ['Kaveri Spares', KAVERI_GSTIN, KAVERI_GSTIN.slice(2, 12), 'registered', '29', '9 Industrial Estate', 'Bengaluru', '560058', 'buyer@kaveri.example', '+91 98400 12345'],
     );
-    const lines = await trx.selectFrom('sales_order_lines').select(['item_id', 'qty', 'discount_pct']).where('sales_order_id', '=', so.id).orderBy('line_no').execute();
+    const lines = await trx.selectFrom('sales_order_lines').select(['item_id', 'qty', 'discount_pct', 'description']).where('sales_order_id', '=', so.id).orderBy('line_no').execute();
     assert.equal(lines[0].item_id, b.goods);
     assert.equal(Number(lines[0].discount_pct), 5, '₹500 off ₹10,000');
-    const added = await trx.selectFrom('items').select(['kind', 'name', 'hsn_sac', 'uqc', 'sale_price']).where('id', '=', lines[1].item_id!).executeTakeFirstOrThrow();
-    assert.deepEqual([added.kind, added.name, added.hsn_sac, added.uqc, Number(added.sale_price)], ['service', 'Wheel alignment', '998714', 'OTH', 750]);
+    // Saved as "Name\nDescription", which the prints split again.
+    assert.deepEqual(lines.map((l) => l.description), ['Brake pad set\nFront axle, ceramic\nFits Ashok Leyland 1612', 'Wheel alignment\nFour-wheel laser alignment']);
+    assert.equal(so.payment_terms, '60% advance, 30% on delivery, 10% after installation');
+    const added = await trx.selectFrom('items').select(['kind', 'name', 'hsn_sac', 'uqc', 'sale_price', 'description']).where('id', '=', lines[1].item_id!).executeTakeFirstOrThrow();
+    assert.deepEqual([added.kind, added.name, added.hsn_sac, added.uqc, Number(added.sale_price), added.description], ['service', 'Wheel alignment', '998714', 'OTH', 750, 'Four-wheel laser alignment']);
     const after = await count();
     assert.deepEqual([after.contacts, after.items, after.orders], [before.contacts + 1, before.items + 1, before.orders + 1]);
 
@@ -2023,7 +2366,7 @@ test('on the real book: a bill of supply, an export under the LUT and with IGST,
     } as never).executeTakeFirstOrThrow()).insertId);
     const order = (id: string) => trx.selectFrom('sales_orders').selectAll().where('id', '=', Number(id)).executeTakeFirstOrThrow();
     const customerOf = (id: number) => trx.selectFrom('contacts').selectAll().where('id', '=', id).executeTakeFirstOrThrow();
-    const finish: [string, BotAnswer][] = [['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }]];
+    const finish: [string, BotAnswer][] = [['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }], ['terms', { choice: 'terms:none' }]];
 
     // ── A bill of supply ──
     const atReview = await talk(await testPort(trx, b, []), [
@@ -2250,7 +2593,7 @@ test('on the real book: a proforma changed keeps its number, date, stage and the
 
     // Someone else who sees only their own records: nothing to change, and by its id put in by hand, refused.
     const other = Number((await trx.insertInto('users').values({ org_id: b.orgId, name: 'Other', email: `pf-edit-${b.orgId}@example.test`, role: 'sales', is_active: 1 } as never).executeTakeFirstOrThrow()).insertId);
-    const byHand: BotState = { ...doneState, step: 'send', sendBy: 'none', editOf: { salesOrderId: String(soId), salesOrderNumber: now.number, proformaNumber: pi, totalPaise: 0, fromDone: false, was: { customer: doneState.customer!, lines: doneState.lines, invoiceType: 'b2c', exportWithTax: null } } };
+    const byHand: BotState = { ...doneState, step: 'send', sendBy: 'none', editOf: { salesOrderId: String(soId), salesOrderNumber: now.number, proformaNumber: pi, totalPaise: 0, fromDone: false, was: { customer: doneState.customer!, lines: doneState.lines, invoiceType: 'b2c', exportWithTax: null, paymentTerms: null } } };
     assert.deepEqual(await withOwnerScope(other, () => port.editableProformas()), []);
     assert.equal(await withOwnerScope(other, () => port.proformaToEdit(String(soId))), null);
     await assert.rejects(withOwnerScope(other, () => port.update({ ...byHand, key: `${byHand.key}-other` })), /can't be changed any more/);

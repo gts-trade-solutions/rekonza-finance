@@ -47,6 +47,7 @@ import { ApplyDialog, RefundDialog, VoidCreditNoteDialog, type CreditNoteRef } f
 import { useAppStore } from '@/lib/store';
 import { usePermission } from '@/lib/store/hooks';
 import { localDay } from '@/lib/selectors';
+import { termsText } from '@/lib/options';
 import { useApi } from '@/lib/api/use-api';
 import { api, journal, orderFlow, salesDocuments, type AttachableType, type EditableSalesDoc } from '@/lib/api/client';
 import { GST_STATES } from '@/lib/tax/gst';
@@ -227,6 +228,9 @@ function Record({ kind, doc, printDoc, reload }: { kind: SalesDocKindZ; doc: Edi
               {doc.stage !== 'in_process' && doc.stage !== 'ready' && <DropdownMenuItem onClick={() => void stage('in_process')} data-slot="so-in-process">Mark as Work in Process</DropdownMenuItem>}
               {doc.stage !== 'ready' && <DropdownMenuItem onClick={() => { setDate(today()); setReadying(true); }} data-slot="so-ready">Mark as Ready for Delivery</DropdownMenuItem>}
             </>
+          )}
+          {kind === 'sales-order' && doc.proformaNumber && (
+            <DropdownMenuItem onClick={() => router.push(`/print/sales-order/${doc.id}?as=proforma`)} data-slot="so-proforma-print">Print Proforma Invoice ({doc.proformaNumber})</DropdownMenuItem>
           )}
           {kind === 'sales-order' && canCreate && doc.status !== 'cancelled' && doc.status !== 'draft' && (
             <DropdownMenuItem onClick={() => setExtra('to-po')} data-slot="so-to-po">Convert to Purchase Order</DropdownMenuItem>
@@ -467,7 +471,7 @@ function Details({ kind, doc, z }: { kind: SalesDocKindZ; doc: EditableSalesDoc;
     if (kind === 'estimate') f.push(['Expiry Date', zohoDay(doc.expiryDate)]);
     if (kind === 'sales-order') {
       f.push(['Expected Shipment Date', zohoDay(doc.expectedShipDate)]);
-      f.push(['Payment Terms', doc.paymentTerms ? doc.paymentTerms.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) : '-']);
+      f.push(['Payment Terms', doc.paymentTerms ? termsText(doc.paymentTerms) : '-']);
       f.push(['Delivery Method', doc.deliveryMethod ?? '-']);
       f.push(['Stage', STAGE_LABEL[doc.stage ?? 'order'] ?? '-']);
     }

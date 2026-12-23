@@ -273,6 +273,31 @@ export async function attachmentRow(ex: Executor, orgId: number, fileId: number)
   return { ...row, type: row.attached_to_type as AttachableType };
 }
 
+/** Inlined up to this size; a bigger logo is left off a shared copy rather than slowing it down. */
+const INLINE_IMAGE_BYTES = 1024 * 1024;
+
+/**
+ * The business's logo and signature, for a document opened from a link or the
+ * portal: /api/files needs a session, which neither has, so each image the
+ * organisation uploaded travels inside the document as a data: URL. Anything
+ * else (not the organisation's, not an image, too big, gone) prints without it.
+ */
+export async function inlineOrgImages<S extends { logoUrl: string | null; signatureUrl?: string | null }>(ex: Executor, orgId: number, seller: S): Promise<S> {
+  const inline = async (url: string | null | undefined) => {
+    const id = /^\/api\/files\/(\d+)$/.exec(url ?? '')?.[1];
+    if (!id) return url ?? null;
+    try {
+      const { row, bytes } = await readAttachment(ex, orgId, Number(id));
+      if (row.type !== 'organization' || !/^image\/(png|jpeg|webp)$/.test(row.content_type) || bytes.length > INLINE_IMAGE_BYTES) return null;
+      return `data:${row.content_type};base64,${Buffer.from(bytes).toString('base64')}`;
+    } catch {
+      return null;
+    }
+  };
+  const [logoUrl, signatureUrl] = await Promise.all([inline(seller.logoUrl), inline(seller.signatureUrl)]);
+  return { ...seller, logoUrl, ...(seller.signatureUrl === undefined ? {} : { signatureUrl }) };
+}
+
 export async function readAttachment(ex: Executor, orgId: number, fileId: number) {
   const row = await attachmentRow(ex, orgId, fileId);
   // A row whose bytes are gone from storage (a copied database, a lost disk) is a missing file, not a server fault.
@@ -312,6 +337,8 @@ export async function removeAttachment(trx: Trx, orgId: number, userId: number |
   if (row.type === 'organization') {
     await trx.updateTable('organizations').set({ logo_file_id: null })
       .where('id', '=', orgId).where('logo_file_id', '=', fileId).execute();
+    await trx.updateTable('organizations').set({ signature_file_id: null })
+      .where('id', '=', orgId).where('signature_file_id', '=', fileId).execute();
   }
   return row;
 }

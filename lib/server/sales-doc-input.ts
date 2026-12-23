@@ -78,7 +78,8 @@ export const CreateInput = z.discriminatedUnion('kind', [
     notes: z.string().nullish(),
     sourceEstimateId: z.union([z.string(), z.number()]).nullish(),
     voucherTypeId: z.union([z.string(), z.number()]).nullish(),
-    paymentTerms: z.string().max(30).nullish(),
+    // A preset code (net_30) or the business's own words ("60% advance, 40% on delivery"), migration 142.
+    paymentTerms: z.string().trim().max(300).nullish(),
     deliveryMethod: z.string().max(100).nullish(),
     status: z.enum(['draft', 'open']).optional(),
     reverseCharge: z.boolean().optional(),

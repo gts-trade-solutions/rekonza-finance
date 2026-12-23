@@ -22,6 +22,12 @@
 //     quantity and discount changed, Save changes: the same PI number at the
 //     new total on the card, on file and in its print; changed again and
 //     cancelled; one made already opened from the greeting's list by number;
+//   - the client's points of 23 December: question 2 asks existing or new, an
+//     existing customer is found by the first four letters, a new one is filled
+//     in on the New Customer form in a tab of its own and the chat carries on
+//     with them; each line's description (from Items, or typed over several
+//     lines) is asked, shown and printed under its name; the payment terms are
+//     asked, in the business's own words; units show in words, not codes;
 //   - a sales user makes one and invoices it, and sees only their own; a staff
 //     user may make proformas but not invoice them; a viewer sees no button and
 //     is refused by the API.
@@ -95,28 +101,46 @@ function driver(page, scope) {
     return bot.getAttribute('data-step');
   };
   const lastBot = () => bot.locator('[data-slot="proforma-bot-message"]');
-  return {
+  // The description (question 7) and the payment terms (10), where a flow is not about them:
+  // answered "none" as they come, unless d.auto is turned off to answer them by hand.
+  const skipNew = async (s) => {
+    while (d.auto && (s === 'desc' || s === 'terms')) {
+      await bot.locator(`[data-option="${s === 'desc' ? 'desc:none' : 'terms:none'}"]:not([disabled])`).last().click();
+      s = await settle();
+    }
+    return s;
+  };
+  const d = {
     bot,
+    auto: true,
     step: settle,
     async expect(label, want) {
-      const s = await settle();
+      let s = await settle();
+      if (s !== want) s = await skipNew(s);
       return ok(label, s === want, `step ${s}, wanted ${want}; last: ${(await lastBot().last().innerText()).slice(0, 160).replace(/\s+/g, ' ')}`);
     },
     async pick(id) {
       await settle();
       await bot.locator(`[data-option="${id}"]:not([disabled])`).last().click();
-      return settle();
+      return skipNew(await settle());
     },
+    /** The buttons whose answer starts so; "cust:" at question 2 taps "Existing customer" first, and lists the customers. */
     async options(prefix) {
       await settle();
-      return bot.locator(`[data-option^="${prefix}"]:not([disabled])`).evaluateAll((els) => els.map((e) => ({ id: e.getAttribute('data-option'), text: e.innerText })));
+      if (prefix === 'cust:' && d.auto && await bot.locator('[data-option="cust:existing"]:not([disabled])').count()) {
+        await bot.locator('[data-option="cust:existing"]:not([disabled])').last().click();
+        await settle();
+      }
+      const all = await bot.locator(`[data-option^="${prefix}"]:not([disabled])`).evaluateAll((els) => els.map((e) => ({ id: e.getAttribute('data-option'), text: e.innerText })));
+      return prefix === 'cust:' ? all.filter((o) => /^cust:\d+$/.test(o.id)) : all;
     },
+    /** Typed and sent with the send button (a description's box takes Enter as a new line). */
     async say(text) {
       await settle();
       const box = bot.locator('[data-slot="proforma-input"]');
       await box.fill(text);
-      await box.press('Enter');
-      return settle();
+      await bot.locator('[data-slot="proforma-send"]').click();
+      return skipNew(await settle());
     },
     /** The bot's messages since the last answer. */
     async latest() {
@@ -125,6 +149,16 @@ function driver(page, scope) {
     },
     progress: () => bot.locator('[data-slot="proforma-progress"]').innerText(),
   };
+  return d;
+}
+
+/** One answer through the assistant's API; the description and payment terms, where they come, answered "none". */
+async function apiTurn(api, state, answer) {
+  let at = (await api('POST', '/api/ai/proforma', { state, answer })).body;
+  while (at?.state?.step === 'desc' || at?.state?.step === 'terms') {
+    at = (await api('POST', '/api/ai/proforma', { state: at.state, answer: { choice: at.state.step === 'desc' ? 'desc:none' : 'terms:none' } })).body;
+  }
+  return at;
 }
 
 /** A GSTIN's check character (the GSTN's mod-36 rule). */
@@ -148,6 +182,7 @@ const firstWordUnique = recording.items.filter((i) => i.kind === 'goods' && i.st
 });
 const word = firstWordUnique.name.split(/\s+/)[0].toLowerCase();
 
+let s;
 try {
   // ── 1. Sales Orders → Proforma with AI, as the admin. ─────────────────────
   const admin = await session('arun');
@@ -157,23 +192,36 @@ try {
   await page.locator('[data-slot="doc-proforma-ai"]').click();
   const b = driver(page, '[data-slot="ai-panel"]');
   await b.expect('it opens on question 1, the type of invoice', 'type');
-  ok('question 1 of 10', /Question 1 of 10/.test(await b.progress()), await b.progress());
+  ok('question 1 of 12', /Question 1 of 12/.test(await b.progress()), await b.progress());
   if (DEMO) ok('the demo says nothing is saved', /demo: nothing is saved/.test(await b.progress()));
   const types = await b.options('type:');
-  ok('five types: B2B, B2C, Export, SEZ, Bill of Supply', types.map((t) => t.text.split('\n')[0]).join(', ') === 'B2B, B2C, Export, SEZ, Bill of Supply', types.map((t) => t.text.replace(/\s+/g, ' ')).join(' | '));
+  ok('five types, the short forms written out: B2B, B2C, Export, SEZ, Bill of Supply', types.map((t) => t.text.split('\n')[0]).join(', ') === 'B2B (Business to business), B2C (Business to consumer), Export, SEZ (Special Economic Zone), Bill of Supply', types.map((t) => t.text.replace(/\s+/g, ' ')).join(' | '));
+  // The questions not about the description and terms answer them by hand here.
+  b.auto = false;
   await b.pick('type:b2b');
-  await b.expect('B2B → question 2, the company', 'company');
-  ok('question 2 of 10', /Question 2 of 10/.test(await b.progress()), await b.progress());
-  const recent = await b.options('cust:');
+  await b.expect('B2B → question 2, the customer', 'company');
+  ok('question 2 of 12', /Question 2 of 12/.test(await b.progress()), await b.progress());
+  const choose = (await b.options('cust:e')).concat(await b.options('cust:n'));
+  ok('question 2 asks existing or new first', choose.map((o) => o.id).join(',') === 'cust:existing,cust:new' && /existing customer or a new one/.test((await b.latest()).at(-1).text), choose.map((o) => o.text.split('\n')[0]).join(', '));
+  await b.pick('cust:existing');
+  await b.expect('Existing customer → its letters asked', 'company');
+  ok('"Type the first four letters"', /first four letters/.test((await b.latest()).at(-1).text));
+  const recent = (await b.options('cust:')).filter((o) => /^cust:\d+$/.test(o.id));
   ok('recent customers are offered as buttons', recent.length >= 3, recent.map((r) => r.text.split('\n')[0]).join(', '));
+  s = await b.say('ap');
+  ok('fewer than four letters: asked for four', s === 'company' && (await b.latest()).some((m) => m.tone === 'warn' && /at least the first four letters/.test(m.text)), s);
 
   await b.say('apex motors');
   await b.expect('a customer typed in lower case is found', 'kind');
-  ok('their card shows the GSTIN on file', /29AABCA1111A1ZN/.test(await b.bot.locator('[data-slot="proforma-customer"]').last().innerText()));
+  ok('their card shows the GST number on file', /GST number\s*29AABCA1111A1ZN/.test(await b.bot.locator('[data-slot="proforma-customer"]').last().innerText()));
   await b.bot.getByRole('button', { name: 'Back one answer' }).click();
   await b.expect('Back one answer goes back to question 2', 'company');
-  await b.pick(recent.find((r) => /Apex/.test(r.text))?.id ?? recent[0].id);
-  await b.expect('picked from the buttons instead', 'kind');
+  s = await b.say('Apex');
+  ok('four letters → the customers whose names start with them', s === 'company-pick', s);
+  const starting = (await b.options('cust:')).filter((o) => /^cust:\d+$/.test(o.id));
+  ok('every one listed starts with "Apex", and a new customer is offered', starting.length >= 1 && starting.every((o) => /^apex/i.test(o.text)) && (await b.options('cust:new')).length === 1, starting.map((o) => o.text.split('\n')[0]).join(', '));
+  await b.pick(starting.find((r) => /Apex Motors/.test(r.text))?.id ?? starting[0].id);
+  await b.expect('picked from those', 'kind');
 
   await b.pick('kind:goods');
   await b.expect('goods → which product', 'product');
@@ -184,10 +232,18 @@ try {
   const stocked = popular.find((p) => byName(p.text)?.stock) ?? popular[0];
   const stockedItem = { name: stocked.text.split('\n')[0] };
   await b.pick(stocked.id);
-  await b.expect('the product → its quantity', 'qty');
+  await b.expect('the product → its description', 'desc');
   const stockCard = await b.bot.locator('[data-slot="proforma-stock"]').last().innerText();
-  const onHand = Number(stockCard.match(/(-?[\d,.]+)\s+\w+\s+in stock/i)?.[1]?.replace(/,/g, '') ?? NaN);
-  ok('question 6: the stock on hand is shown', Number.isFinite(onHand), stockCard.replace(/\s+/g, ' '));
+  const onHand = Number(stockCard.match(/(-?[\d,.]+)[^\n]*?in stock/i)?.[1]?.replace(/,/g, '') ?? NaN);
+  ok('the stock on hand is shown', Number.isFinite(onHand), stockCard.replace(/\s+/g, ' '));
+  ok('its unit in words, not a code', !/\b(NOS|PCS|SET|MTR|KGS|LTR|BOX|PAC)\b/.test(stockCard), stockCard.replace(/\s+/g, ' '));
+  const descAsked = (await b.latest()).at(-1).text;
+  ok('question 7: the description to print under its name', /^7\. Description/.test(descAsked) && /What should print under/.test(descAsked), descAsked.slice(0, 160).replace(/\s+/g, ' '));
+  ok('in a box for several lines', (await b.bot.locator('textarea[data-slot="proforma-input"]').count()) === 1);
+  const details = `Front axle, ${tag}\nCeramic, low dust`;
+  s = await b.say(details);
+  ok('the description typed → the quantity', s === 'qty', s);
+  ok('asked in words: "What quantity of …, in …"', /What quantity of .+, in [a-z]/.test((await b.latest()).at(-1).text) && !/\b(NOS|PCS|SET)\b/.test((await b.latest()).at(-1).text), (await b.latest()).at(-1).text.slice(0, 120));
   if (DEMO) ok('as recorded', onHand === byName(stocked.text)?.stock?.onHand, `${onHand}`);
   const many = (Number.isFinite(onHand) ? Math.max(0, onHand) : 5) + 7;
   await b.say(String(many));
@@ -200,7 +256,7 @@ try {
   await b.pick('more:yes');
   await b.pick('kind:service');
   const service = `Wheel alignment check ${tag}`;
-  let s = await b.say(`${service} 2 nos`);
+  s = await b.say(`${service} 2 nos`);
   if (s === 'product-pick') {
     // A run before this one added a service of a close name: it is offered, with "add as new".
     ok('a name close to one on file is offered, with "add as new"', (await b.options('newitem')).length === 1);
@@ -211,12 +267,25 @@ try {
   if (s === 'new-gst') s = await b.pick('rate:18');
   ok('the SAC code → the rate (unit OTH for a service)', s === 'new-rate', s);
   s = await b.say('750');
+  ok('a new service → its description (none in Items yet)', s === 'desc' && (await b.options('desc:items')).length === 0, s);
+  s = await b.say('Four-wheel laser alignment');
   ok('the quantity given with the name is kept: straight to the discount', s === 'discount', s);
   await b.pick('disc:none');
-  await b.pick('more:no');
-  await b.expect('no more → the review', 'review');
+  s = await b.pick('more:no');
+  ok('no more → question 10, the payment terms', s === 'terms' && /^10\. Payment terms/.test((await b.latest()).at(-1).text), s);
+  // Net 30 as its own button, or as the customer's usual terms when those are theirs.
+  const termIds = (await b.options('terms:')).map((o) => o.id);
+  ok('presets and 100% advance offered', termIds.includes('terms:advance') && (termIds.includes('terms:net_30') || termIds.includes('terms:customer')) && termIds.includes('terms:none'), termIds.join(' '));
+  const terms = '60% advance, 30% on delivery, 10% after installation';
+  s = await b.say(terms);
+  ok('the terms in the business\'s own words → the review', s === 'review', s);
+  b.auto = true;
   const preview = b.bot.locator('[data-slot="proforma-preview"]').last();
   const previewText = await preview.innerText();
+  ok('the review shows the payment terms', (await preview.locator('[data-slot="proforma-terms"]').innerText()).includes(terms));
+  ok('and each description under its name', (await preview.locator('[data-slot="proforma-line-details"]').allInnerTexts()).join(' | ') === `${details} | Four-wheel laser alignment`,
+    (await preview.locator('[data-slot="proforma-line-details"]').allInnerTexts()).join(' | '));
+  ok('quantities in words, not codes', !/\b(NOS|PCS|SET|OTH)\b/.test(previewText), previewText.slice(0, 300).replace(/\s+/g, ' '));
   ok('the preview has both lines, the new one marked', previewText.includes(stockedItem?.name ?? '') && previewText.includes(service) && /new/i.test(previewText), previewText.slice(0, 300).replace(/\s+/g, ' '));
   ok('Apex is in Karnataka: IGST', /IGST/.test(previewText));
   ok('the preview carries the type: B2B', (await preview.locator('[data-slot="proforma-type"]').innerText()) === 'B2B');
@@ -233,7 +302,7 @@ try {
   await b.expect('"Proforma with AI" pressed again shows the proforma under way, not a new one', 'review');
 
   await b.pick('review:ok');
-  await b.expect('Looks right → question 10, send', 'send');
+  await b.expect('Looks right → question 12, send', 'send');
   ok('the send buttons show the email and number on file', /\+91/.test((await b.options('send:whatsapp'))[0]?.text ?? ''));
   await b.pick('send:both');
   await b.expect('email and number on file: made at once', 'done');
@@ -261,6 +330,9 @@ try {
     const printed = await page.locator('body').innerText();
     ok('it prints as a Proforma Invoice with its number', /Proforma Invoice/i.test(printed) && printed.includes(pi), pi);
     ok('with both lines', printed.includes(stockedItem.name) && printed.includes(service));
+    ok('in the boxed format, with the payment terms and each description under its name', (await page.locator('[data-slot="proforma-words"]').count()) === 1
+      && printed.includes(terms) && printed.includes('Ceramic, low dust') && printed.includes('Four-wheel laser alignment'), printed.slice(0, 300).replace(/\s+/g, ' '));
+    ok('its quantities in words, not unit codes', !/\b\d+\s+(NOS|PCS|SET|OTH)\b/.test(printed));
     // The order, at its stage.
     const soId = open.href.match(/sales-order\/(\d+)/)[1];
     await admin.go(`/sales/sales-orders/${soId}`);
@@ -453,18 +525,31 @@ try {
     ok('B2B: taken up for question 2 as a business in India', typed?.state?.invoiceType === 'b2b' && !['country', 'type', 'company'].includes(typed.state.step) && /Race Auto Exports/.test(typed.state.customer?.name ?? typed.state.typed ?? ''), `${typed?.state?.step} ${typed?.state?.customer?.name}`);
     // An export to a new company: its country, with a way back to question 1.
     const country = (await admin.api('POST', '/api/ai/proforma', { answer: { text: 'make an export proforma for Lanka Tyre Traders' } })).body;
-    ok('an export to a new company asks the country, with a way back', country?.state?.step === 'country' && country.messages.some((m) => m.options?.some((o) => o.id === 'chg:type')), country?.state?.step);
+    if (DEMO) {
+      ok('an export to a new company asks the country, with a way back', country?.state?.step === 'country' && country.messages.some((m) => m.options?.some((o) => o.id === 'chg:type')), country?.state?.step);
+    } else {
+      // The book: not one of the customers, said, with the way to add it as new on the New Customer form.
+      ok('an export to a company not on file: said, with "A new customer instead"', country?.state?.step === 'company' && country.messages.some((m) => m.options?.some((o) => o.id === 'cust:new')), country?.state?.step);
+      const toNew = (await admin.api('POST', '/api/ai/proforma', { state: country.state, answer: { choice: 'cust:new' } })).body;
+      const formLink = toNew?.messages?.flatMap((m) => m.options ?? []).find((o) => o.id === 'newcust:open')?.href ?? '';
+      ok('→ the New Customer form with the name typed, as Overseas, and a way back to question 1', toNew?.state?.step === 'new-customer'
+        && /[?&]name=Lanka\+Tyre\+Traders/.test(formLink) && /[?&]treatment=overseas/.test(formLink) && toNew.messages.some((m) => m.options?.some((o) => o.id === 'chg:type')), formLink);
+      await admin.go(formLink);
+      await page.locator('[data-slot="contact-for-proforma"]').waitFor({ timeout: 30000 }).catch(() => {});
+      const named = await page.evaluate(() => [...document.querySelectorAll('input')].map((i) => i.value));
+      ok('the form opens with the name filled in', named.filter((v) => v === 'Lanka Tyre Traders').length >= 1, named.filter(Boolean).slice(0, 6).join(' | '));
+    }
 
     // An SEZ unit and a B2C buyer, through the API, to the review.
     // A name close to some on file: the one on file (an SEZ unit), or added as new (a B2C buyer).
     const viaApi = async (opening, answers, pickFirst = 'cust:') => {
-      let at = (await admin.api('POST', '/api/ai/proforma', { answer: { text: opening } })).body;
+      let at = await apiTurn(admin.api, undefined, { text: opening });
       for (const a of answers) {
         if (at?.state?.step === 'company-pick') {
-          const pick = at.messages.flatMap((m) => m.options ?? []).find((o) => o.id.startsWith(pickFirst));
-          at = (await admin.api('POST', '/api/ai/proforma', { state: at.state, answer: { choice: pick.id } })).body;
+          const pick = at.messages.flatMap((m) => m.options ?? []).find((o) => o.id.startsWith(pickFirst) && o.id !== 'cust:new');
+          at = await apiTurn(admin.api, at.state, { choice: pick.id });
         }
-        at = (await admin.api('POST', '/api/ai/proforma', { state: at.state, answer: a })).body;
+        at = await apiTurn(admin.api, at.state, a);
       }
       return at;
     };
@@ -473,7 +558,20 @@ try {
     const sp = previewOf(sez);
     ok('an SEZ unit (asked for in so many words): "SEZ (no IGST)", no tax', sez?.state?.invoiceType === 'sez' && sp?.typeLabel === 'SEZ (no IGST)' && sp.igstPaise === 0 && sp.cgstPaise === 0,
       `${sez?.state?.step} ${JSON.stringify(sp ?? sez?.messages?.map((m) => m.text)).slice(0, 200)}`);
-    const b2c = await viaApi(`make a B2C proforma for Walk-in Buyer ${tag}`, [{ text: '2 Beach Road, Chennai 600001' }, { text: `${word} 1 nos` }, { choice: 'disc:none' }, { choice: 'more:no' }], 'newco');
+    // A new B2C buyer: on the demo, their address here; on a book, the New Customer form (saved here through its API), then on.
+    let b2c;
+    if (DEMO) {
+      b2c = await viaApi(`make a B2C proforma for Walk-in Buyer ${tag}`, [{ text: '2 Beach Road, Chennai 600001' }, { text: `${word} 1 nos` }, { choice: 'disc:none' }, { choice: 'more:no' }], 'newco');
+    } else {
+      let at = await apiTurn(admin.api, undefined, { text: 'make a B2C proforma' });
+      at = await apiTurn(admin.api, at.state, { choice: 'cust:new' });
+      const form = at?.messages?.flatMap((m) => m.options ?? []).find((o) => o.id === 'newcust:open');
+      ok('a new B2C buyer on a book: straight to the New Customer form, as a consumer', at?.state?.step === 'new-customer' && /treatment=consumer/.test(form?.href ?? ''), `${at?.state?.step} ${form?.href}`);
+      const made = await admin.api('POST', '/api/contacts', { kind: 'customer', displayName: `Walk-in Buyer ${tag}`, gstTreatment: 'consumer', stateCode: '33', billingAddress: '2 Beach Road', billingCity: 'Chennai', billingPincode: '600001', billingState: 'Tamil Nadu', billingCountry: 'India' });
+      ok('the buyer saved', made.status === 200 || made.status === 201, `${made.status} ${JSON.stringify(made.body).slice(0, 160)}`);
+      b2c = at;
+      for (const a of [{ choice: `cust:${made.body?.id}` }, { text: `${word} 1 nos` }, { choice: 'disc:none' }, { choice: 'more:no' }]) b2c = await apiTurn(admin.api, b2c.state, a);
+    }
     const bp = previewOf(b2c);
     ok('a B2C buyer: no GSTIN asked, "B2B" not shown, CGST + SGST in Tamil Nadu', b2c?.state?.invoiceType === 'b2c' && bp?.typeLabel === 'B2C' && !bp.gstin && /CGST/.test(bp.taxLabel),
       `${b2c?.state?.step} ${JSON.stringify(bp ?? b2c?.messages?.map((m) => m.text)).slice(0, 200)}`);
@@ -548,7 +646,19 @@ try {
       await tab.goto(`${BASE}${href}`, { waitUntil: 'domcontentloaded', timeout: 180000 });
       await tab.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
       const printed = await tab.locator('body').innerText();
-      ok('its print: the same PI number at the new total', /Proforma Invoice/i.test(printed) && printed.includes(ePi) && printed.includes(newTotal.replace(/^₹/, '')), ePi);
+      // The boxed format prints whole rupees without ".00", as the business's own proforma does.
+      ok('its print: the same PI number at the new total', /Proforma Invoice/i.test(printed) && printed.includes(ePi) && printed.includes(newTotal.replace(/^₹/, '').replace(/\.00$/, '')), `${ePi} ${newTotal}`);
+      // The sales order itself prints its proforma again, from its ⋯ menu.
+      await tab.goto(`${BASE}/sales/sales-orders/${eId}`, { waitUntil: 'domcontentloaded', timeout: 180000 });
+      await tab.locator('[data-slot="doc-more"]').first().waitFor({ timeout: 60000 });
+      await tab.locator('[data-slot="doc-more"]').first().click();
+      const printItem = tab.locator('[data-slot="so-proforma-print"]');
+      await printItem.waitFor({ timeout: 10000 }).catch(() => {});
+      ok('the sales order\'s ⋯ menu has Print Proforma Invoice', (await printItem.count()) === 1 && (await printItem.innerText()).includes(ePi), await printItem.innerText().catch(() => 'none'));
+      await printItem.click().catch(() => {});
+      await tab.waitForURL(/as=proforma/, { timeout: 30000 }).catch(() => {});
+      await tab.locator('[data-slot="proforma-words"]').waitFor({ timeout: 60000 }).catch(() => {});
+      ok('→ the proforma, in the boxed format', /as=proforma/.test(tab.url()) && (await tab.locator('[data-slot="proforma-words"]').count()) === 1, tab.url());
       await tab.close();
     }
 
@@ -596,34 +706,57 @@ try {
     await be.bot.getByRole('button', { name: 'Close' }).click();
   }
 
-  // ── 2. A new company by GSTIN, typed answers. ──────────────────────────────
+  // ── 2. A new company by GSTIN, typed answers: on a book, filled in on the New Customer form. ──
   let pi2 = null;
   const company = `Kaveri Test ${tag}`;
   await admin.go('/ai');
   let b2;
-  if (await page.locator('[data-slot="ai-input"]').count()) {
+  const onAiPage = (await page.locator('[data-slot="ai-input"]').count()) > 0;
+  if (onAiPage) {
     await page.locator('[data-slot="ai-input"]').fill(`make a proforma for ${company}`);
     await page.locator('[data-slot="ai-input"]').press('Enter');
     b2 = driver(page, 'main');
-    let first = await b2.step();
+    const first = await b2.step();
     ok('a proforma asked for on the AI page opens the assistant on the type, for that company', first === 'type' && (await b2.latest()).some((m) => m.text.includes(company)), first);
-    first = await b2.say('b2b');
-    // Runs before this one added a "Kaveri Test …": offered, with "add as new".
-    if (first === 'company-pick') first = await b2.pick('newco');
-    ok('"b2b" typed → question 2 answered from the request', first === 'gstin', first);
   } else {
     await page.locator('[data-slot="ai-proforma"]').click();
     b2 = driver(page, 'main');
-    await b2.pick('type:b2b');
-    let first = await b2.say(company);
+  }
+  if (DEMO) {
+    // The demo saves nothing: a new company's details are asked in the chat.
+    let first = await b2.say('b2b');
+    if (!onAiPage) first = await b2.say(company);
     if (first === 'company-pick') first = await b2.pick('newco');
-    ok('a new company → its GSTIN', first === 'gstin', first);
+    ok('a new company → its GST number', first === 'gstin', first);
+  } else {
+    let first = await b2.say('b2b');
+    if (!onAiPage) first = await b2.say(company);
+    ok('"b2b" typed, the company named not on file: said so, with "A new customer instead"', first === 'company' && (await b2.latest()).some((m) => m.tone === 'warn' && /No customer's name starts with/.test(m.text)) && (await b2.options('cust:new')).length >= 1, first);
+    first = await b2.pick('cust:new');
+    ok('New customer → its GST number', first === 'gstin' && /New Customer form/.test((await b2.latest()).at(-1).text), first);
   }
   s = await b2.say(BAD_GSTIN);
-  ok('a GSTIN with a wrong check character is refused, asked again', s === 'gstin' && (await b2.latest()).some((m) => m.tone === 'warn' && /does not match/.test(m.text)));
+  ok('a GST number with a wrong check character is refused, asked again', s === 'gstin' && (await b2.latest()).some((m) => m.tone === 'warn' && /does not match/.test(m.text)));
   // On the demo this is a sample with a GST record; here, without a lookup key, the number alone.
   s = await b2.say(GSTIN.toLowerCase());
-  if (s === 'address') {
+  if (!DEMO) {
+    ok('a GST number not on file → the New Customer form, to fill in all their details', s === 'new-customer', s);
+    const link = b2.bot.locator('[data-option="newcust:open"]').last();
+    const href = await link.getAttribute('href');
+    ok('it opens in a tab of its own, with the GST number', (await link.getAttribute('target')) === '_blank' && href.includes(`gstin=${GSTIN}`) && href.includes('from=proforma'), href);
+    const [tab] = await Promise.all([admin.ctx.waitForEvent('page'), link.click()]);
+    await tab.waitForLoadState('domcontentloaded');
+    await tab.locator('[data-slot="contact-for-proforma"]').waitFor({ timeout: 60000 });
+    ok('the form says it is for the proforma', /carries on with them/.test(await tab.locator('[data-slot="contact-for-proforma"]').innerText()));
+    ok('with the GST number filled in', (await tab.locator('input[aria-label="GSTIN"]').inputValue()) === GSTIN);
+    await tab.locator('input[aria-label="Company Name"]').fill(company);
+    await tab.locator('[data-slot="contact-save"]').click();
+    await tab.waitForURL(/\/sales\/customers\/\d+/, { timeout: 60000 }).catch(() => {});
+    ok('saved: the form goes on to the customer', /\/sales\/customers\/\d+/.test(tab.url()), tab.url());
+    await tab.close();
+    s = await b2.step();
+    ok('back in the chat, it carried on with the customer saved', s === 'kind' && (await b2.latest()).some((m) => m.text.includes(company)), `${s}; ${(await b2.latest()).at(-1)?.text.slice(0, 120)}`);
+  } else if (s === 'address') {
     ok('the address comes from the GST record', /Peenya|Bengaluru/i.test(await b2.bot.locator('[data-slot="proforma-customer"]').last().innerText()));
     s = await b2.pick('addr:ok');
   } else {
@@ -632,9 +765,9 @@ try {
   }
   ok('→ goods or service', s === 'kind', s);
   s = await b2.say(`${word} 3 nos 10%`);
-  ok(`a product named with its quantity and discount ("${word} 3 nos 10%") is added at once`, s === 'more', s);
+  ok(`a product named with its quantity and discount ("${word} 3 nos 10%") is added once its description is answered`, s === 'more', s);
   s = await b2.say('no');
-  ok('"no" → the review', s === 'review', s);
+  ok('"no" → the review (the payment terms answered "none")', s === 'review', s);
   const gross = firstWordUnique.ratePaise * 3;
   const taxable = gross - Math.round(gross * 0.1);
   const tax = Math.round((taxable * firstWordUnique.gstRatePct) / 100);
@@ -682,9 +815,9 @@ try {
   if (!DEMO) {
     // The admin leaves a proforma open (through the assistant's API), so a sales user's list can be seen to leave it out.
     const adm = await session('arun');
-    let at = (await adm.api('POST', '/api/ai/proforma', { answer: { text: 'make a proforma for apex motors' } })).body;
+    let at = await apiTurn(adm.api, undefined, { text: 'make a proforma for apex motors' });
     for (const answer of [{ choice: 'type:b2b' }, { text: `${word} 1 nos` }, { choice: 'disc:none' }, { choice: 'more:no' }, { choice: 'review:ok' }, { choice: 'send:none' }]) {
-      at = (await adm.api('POST', '/api/ai/proforma', { state: at.state, answer })).body;
+      at = await apiTurn(adm.api, at.state, answer);
     }
     const adminOpen = at?.state?.result;
     ok('the admin has a proforma open', at?.state?.step === 'done' && !!adminOpen, at?.state?.step);

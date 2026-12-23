@@ -2621,6 +2621,7 @@ export interface Organizations {
   print_template: Json | null;
   print_upi_qr: Generated<number>;
   signatory_name: string | null;
+  signature_file_id: number | null;
   supplies: Generated<"both" | "goods" | "services">;
   tan: string | null;
   tds_rp_designation: string | null;

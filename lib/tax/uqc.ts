@@ -44,3 +44,39 @@ export function toUqc(unit: string | null | undefined): string | null {
   if (UQC_CODES.has(head)) return head;
   return UQC_CODES.has(u) ? u : UQC_WORDS[u] ?? null;
 }
+
+/** Each code in full words, as a person reads it: [one, many]. Shared by the proforma assistant and the prints. */
+const UQC_FULL: Record<string, [string, string]> = {
+  BAG: ['Bag', 'Bags'], BAL: ['Bale', 'Bales'], BDL: ['Bundle', 'Bundles'], BKL: ['Buckle', 'Buckles'],
+  BOU: ['Billion units', 'Billion units'], BOX: ['Box', 'Boxes'], BTL: ['Bottle', 'Bottles'], BUN: ['Bunch', 'Bunches'],
+  CAN: ['Can', 'Cans'], CBM: ['Cubic metre', 'Cubic metres'], CCM: ['Cubic centimetre', 'Cubic centimetres'],
+  CMS: ['Centimetre', 'Centimetres'], CTN: ['Carton', 'Cartons'], DOZ: ['Dozen', 'Dozens'], DRM: ['Drum', 'Drums'],
+  GGK: ['Great gross', 'Great gross'], GMS: ['Gram', 'Grams'], GRS: ['Gross', 'Gross'], GYD: ['Gross yard', 'Gross yards'],
+  KGS: ['Kilogram', 'Kilograms'], KLR: ['Kilolitre', 'Kilolitres'], KME: ['Kilometre', 'Kilometres'], LTR: ['Litre', 'Litres'],
+  MLT: ['Millilitre', 'Millilitres'], MTR: ['Metre', 'Metres'], MTS: ['Metric tonne', 'Metric tonnes'], NOS: ['Number', 'Numbers'],
+  PAC: ['Pack', 'Packs'], PCS: ['Piece', 'Pieces'], PRS: ['Pair', 'Pairs'], QTL: ['Quintal', 'Quintals'], ROL: ['Roll', 'Rolls'],
+  SET: ['Set', 'Sets'], SQF: ['Square foot', 'Square feet'], SQM: ['Square metre', 'Square metres'], SQY: ['Square yard', 'Square yards'],
+  TBS: ['Tablet', 'Tablets'], TGM: ['Ten grams', 'Ten grams'], THD: ['Thousand', 'Thousands'], TON: ['Tonne', 'Tonnes'],
+  TUB: ['Tube', 'Tubes'], UGS: ['US gallon', 'US gallons'], UNT: ['Unit', 'Units'], YDS: ['Yard', 'Yards'],
+};
+
+/**
+ * A unit in full words, never its code: NOS → "Numbers" (one: "Number"), MTR → "Metres", SET → "Sets".
+ * OTH ("others") has no word: ''. A unit the list does not know is given as it was written.
+ */
+export function uqcWords(unit: string | null | undefined, qty?: number | null): string {
+  const raw = (unit ?? '').trim();
+  if (!raw) return '';
+  const code = toUqc(raw) ?? raw.toUpperCase();
+  if (code === 'OTH') return '';
+  const full = UQC_FULL[code];
+  if (!full) return raw;
+  return qty === 1 ? full[0] : full[1];
+}
+
+/** A quantity with its unit in full words: "4 Numbers", "1 Set", "2.5 Metres"; a unit with no word, the number alone. */
+export function qtyWithUnit(qty: number, unit: string | null | undefined): string {
+  const words = uqcWords(unit, qty);
+  const n = qty.toLocaleString('en-IN', { maximumFractionDigits: 3 });
+  return words ? `${n} ${words}` : n;
+}

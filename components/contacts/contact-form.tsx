@@ -52,6 +52,7 @@ import {
 import { useApi } from '@/lib/api/use-api';
 import { useAppStore } from '@/lib/store';
 import { termsOptions } from '@/lib/options';
+import { PROFORMA_CHANNEL, type ProformaChannelMessage } from '@/lib/ai/proforma-bot';
 import { COUNTRIES, currencyOptions } from '@/lib/countries';
 import { GST_STATES, isValidGstin, STATE_ALPHA } from '@/lib/tax/gst';
 import { TDS_SECTIONS } from '@/lib/tax/tds';
@@ -220,13 +221,39 @@ interface PriceListRow { id: string; name: string; isActive: boolean; basis?: 'p
 
 type FormTab = 'other' | 'address' | 'persons' | 'bank' | 'custom' | 'tags' | 'remarks';
 
-export function ContactForm({ side, editing, clone, initialTab }: { side: Side; editing?: EditableContact | null; clone?: EditableContact | null; initialTab?: string | null }) {
+/** Opened from the proforma assistant: the conversation's key, and what it knows of the customer already. */
+export interface ForProforma { ref: string; gstin: string | null; treatment: string | null; name?: string | null }
+
+/**
+ * The form as the assistant starts it: the GST number (looked up as soon as the form opens) and the
+ * treatment; with no GST number, the name typed in the chat as the company's (a consumer's display name).
+ */
+function forProformaStart(p: ForProforma): FormState {
+  const f = blank();
+  const t = GST_TREATMENTS.find((x) => x.value === p.treatment && !x.hidden)?.value;
+  const g = p.gstin && /^[0-9A-Z]{15}$/.test(p.gstin) ? p.gstin : '';
+  return {
+    ...f,
+    gstTreatment: g ? (t && NEEDS_GSTIN.includes(t) ? t : 'registered') : t ?? '',
+    gstin: g,
+    stateCode: g && GST_STATES[g.slice(0, 2)] ? g.slice(0, 2) : f.stateCode,
+    pan: g ? g.slice(2, 12) : '',
+    contactType: t === 'consumer' ? 'individual' : f.contactType,
+    ...(!g && p.name ? { ...(t === 'consumer' ? {} : { legalName: p.name }), displayName: p.name } : {}),
+  };
+}
+
+export function ContactForm({ side, editing, clone, initialTab, forProforma }: {
+  side: Side; editing?: EditableContact | null; clone?: EditableContact | null; initialTab?: string | null;
+  /** Opened from the proforma assistant: it is told when the customer is saved. */
+  forProforma?: ForProforma | null;
+}) {
   const router = useRouter();
   const noun = side === 'customer' ? 'Customer' : 'Vendor';
   const base = side === 'customer' ? '/sales/customers' : '/purchases/vendors';
   const back = editing ? `${base}/${editing.id}` : clone ? `${base}/${clone.id}` : base;
   const users = useAppStore((st) => st.users);
-  const [f, setF] = useState<FormState>(() => (editing ? fromContact(editing, false) : clone ? fromContact(clone, true) : blank()));
+  const [f, setF] = useState<FormState>(() => (editing ? fromContact(editing, false) : clone ? fromContact(clone, true) : forProforma ? forProformaStart(forProforma) : blank()));
   const set = (patch: Partial<FormState>) => setF((x) => ({ ...x, ...patch }));
   const [tab, setTab] = useState<FormTab>(() => (['address', 'persons', 'bank', 'custom', 'tags', 'remarks'].includes(initialTab ?? '') ? initialTab as FormTab : 'other'));
   const [moreDetails, setMoreDetails] = useState(() => !!(editing && (editing.website || editing.department || editing.designation || editing.twitter || editing.skype || editing.facebook)));
@@ -404,7 +431,17 @@ export function ContactForm({ side, editing, clone, initialTab }: { side: Side; 
         try { await api.post('/api/portal-access', { action: 'create', contactId: id, side, emailTo: n(f.email) }); } catch (e) { after.push(`portal: ${e instanceof Error ? e.message : String(e)}`); }
       }
       if (after.length) toast.error(`The ${noun.toLowerCase()} is saved; some details were not`, { description: after.slice(0, 3).join(' · ') });
-      toast.success(editing ? `The ${noun.toLowerCase()} has been updated.` : `The ${noun.toLowerCase()} has been created.`);
+      // Opened from the proforma assistant: the chat in the other tab carries on with this customer.
+      let told = false;
+      if (forProforma && !editing && typeof BroadcastChannel !== 'undefined') {
+        const ch = new BroadcastChannel(PROFORMA_CHANNEL);
+        ch.postMessage({ type: 'customer-saved', ref: forProforma.ref, customerId: id, name: f.displayName.trim() } satisfies ProformaChannelMessage);
+        ch.close();
+        told = true;
+      }
+      toast.success(editing ? `The ${noun.toLowerCase()} has been updated.` : `The ${noun.toLowerCase()} has been created.`, told
+        ? { description: 'Go back to the proforma assistant\'s tab: it carries on with this customer.', duration: 10_000 }
+        : undefined);
       router.push(`${base}/${id}`);
     } catch (e) {
       const details = (e as { details?: Record<string, string> }).details;
@@ -482,6 +519,12 @@ export function ContactForm({ side, editing, clone, initialTab }: { side: Side; 
         <span>Prefill {noun} details from the GST portal using the {noun}&apos;s GSTIN.</span>
         <button type="button" className="font-medium text-link hover:underline" onClick={() => { setPrefillGstin(f.gstin); setPrefill(true); }}>Prefill ›</button>
       </div>
+
+      {forProforma && !editing && (
+        <p className="mb-4 rounded-md border border-primary/30 bg-primary/5 px-3 py-2 text-[13px]" data-slot="contact-for-proforma">
+          This customer is for the proforma you are making with the assistant. Fill in their details and save: the assistant, in your other tab, carries on with them.
+        </p>
+      )}
 
       <FormErrors errors={banner} onClose={() => setBanner([])} />
 

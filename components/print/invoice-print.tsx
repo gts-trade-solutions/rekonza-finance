@@ -30,6 +30,7 @@ import { DEFAULT_TEMPLATE, formatTitle, invoiceFormatOf, layoutForInvoice, type 
 import { countryName } from '@/lib/countries';
 import { LogoPrompt } from '@/components/print/logo-prompt';
 import { addressLines, SheetLang, taxRows, termsLabel, zohoWords, ZohoSheet, type Ribbon, type SheetLine, type SheetModel } from '@/components/print/zoho-sheet';
+import { splitLineText } from '@/lib/print-doc';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -296,11 +297,12 @@ export function invoiceModel(inv: InvoiceDetail, copyLabel: string | null): Shee
   const integrated = taxed && !split && (inv.tax.igstPaise > 0 || inv.supplyType === 'inter' || inv.supplyType === 'export_with_tax');
   const stateTax = stateTaxLabel(inv.placeOfSupply);
   const lines: SheetLine[] = inv.lines.map((l) => {
-    const item = l.itemName?.trim() || null;
-    const text = l.description?.trim() || null;
+    // "Name\nDetail …" (splitLineText): the first line is the name, the rest its description;
+    // an item's own description goes under its name.
+    const split = splitLineText(l.description, l.itemName);
     return {
-      name: item ?? text ?? '—',
-      description: item && text && text !== item ? text : null,
+      name: split.name || '—',
+      description: split.details,
       hsn: l.hsnSac, qty: l.qty, unit: l.uqc, ratePaise: cv(l.ratePaise), discountPct: l.discountPct,
       taxablePaise: cv(l.taxablePaise), gstRatePct: l.gstRatePct, cgstPaise: cv(l.cgstPaise), sgstPaise: cv(l.sgstPaise),
       igstPaise: cv(l.igstPaise), cessPaise: cv(l.cessPaise), amountPaise: cv(l.totalPaise),
@@ -396,6 +398,7 @@ export function invoiceModel(inv: InvoiceDetail, copyLabel: string | null): Shee
     irn: e.status === 'submitted' && e.irn ? <IrnBlock inv={inv} /> : null,
     qr: e.status === 'submitted' ? e.signedQr ?? null : null,
     signatory: inv.seller.signatoryName,
+    signatureUrl: inv.seller.signatureUrl ?? null,
     footer: tpl.footer,
   };
 }

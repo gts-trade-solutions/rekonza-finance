@@ -147,6 +147,11 @@ export function termsOptions(): ComboboxOption[] {
   return PAYMENT_TERMS.map((t) => ({ value: t.value, label: t.label }));
 }
 
+/** Payment terms as a person reads them: a preset's name ("Net 30"), or terms written in full as they are. */
+export function termsText(terms: string): string {
+  return PAYMENT_TERMS.find((t) => t.value === terms)?.label ?? (/^net_(\d+)$/.test(terms) ? `Net ${terms.slice(4)}` : terms);
+}
+
 /** Resolve a terms preset to a concrete due date. */
 export function dueDateFor(termsValue: string, invoiceDate: string): string {
   const t = PAYMENT_TERMS.find((x) => x.value === termsValue) ?? PAYMENT_TERMS[2];

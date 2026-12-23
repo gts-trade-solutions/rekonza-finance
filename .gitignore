@@ -74,3 +74,7 @@ connector/dist/
 /.next-a/
 /.next-b/
 /.build-dir
+
+# Local check builds (a normal one and the online demo's).
+/.next-ed/
+/.next-eddemo/

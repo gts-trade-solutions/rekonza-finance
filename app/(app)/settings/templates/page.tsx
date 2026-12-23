@@ -20,6 +20,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { AsyncPage, LoadingRows } from '@/components/shared/async-state';
 import { SettingsNav } from '@/components/settings/all-settings';
 import { LogoUpload } from '@/components/settings/logo-upload';
+import { SignatureUpload } from '@/components/settings/signature-upload';
 import { sampleModel, TemplateGallery, TemplatePreview } from '@/components/settings/template-gallery';
 import { pdfTemplates, type PdfTemplateSettings } from '@/lib/api/client';
 import { useApi } from '@/lib/api/use-api';
@@ -27,8 +28,8 @@ import { usePermission } from '@/lib/store/hooks';
 import { cn } from '@/lib/utils';
 import {
   accentOf, DEFAULT_FORMAT_TITLE, formatTitle, INVOICE_FORMAT_LABEL, INVOICE_FORMATS, isInvoiceFormat, isTemplateDoc,
-  layoutFor, layoutForInvoice, templateInfo, templatesOf, TEMPLATE_DOC_LABEL, TEMPLATE_DOC_SINGULAR, TEMPLATE_DOCS,
-  type InvoiceFormat, type PrintTemplate, type TemplateDoc, type TemplateKey,
+  layoutFor, layoutForInvoice, PROFORMA_FORMAT_LABEL, templateInfo, templatesOf, TEMPLATE_DOC_LABEL, TEMPLATE_DOC_SINGULAR, TEMPLATE_DOCS,
+  type InvoiceFormat, type PrintTemplate, type ProformaFormat, type TemplateDoc, type TemplateKey,
 } from '@/lib/print-template';
 import { RowActions, useConfirmDelete } from '@/components/shared/row-actions';
 
@@ -152,6 +153,10 @@ function Body({ data, doc, format, onSaved }: { data: PdfTemplateSettings; doc: 
         {invoice && (
           <FormatTitle key={format} format={format} title={title ?? ''} canEdit={canEdit} onSave={saveTitle} />
         )}
+        {doc === 'sales-order' && (
+          <ProformaFormatChoice value={t.proformaFormat ?? 'boxed'} canEdit={canEdit}
+            onChange={(v) => save({ ...t, proformaFormat: v }, `Proforma invoices now print in ${PROFORMA_FORMAT_LABEL[v]}`)} />
+        )}
         <div className="flex flex-wrap items-center gap-3 border-b px-6 py-3">
           <div className="relative w-64">
             <Search className="absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -247,6 +252,34 @@ function FormatTitle({ format, title, canEdit, onSave }: { format: InvoiceFormat
   );
 }
 
+/** Which format a sales order's proforma invoice prints in: the boxed proforma format, or the Sales Order template. */
+function ProformaFormatChoice({ value, canEdit, onChange }: { value: ProformaFormat; canEdit: boolean; onChange: (v: ProformaFormat) => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const OPTIONS: { value: ProformaFormat; label: string; hint: string }[] = [
+    { value: 'boxed', label: 'The boxed proforma format (default)', hint: 'One ruled box: the communication address, invoice type, number, date, terms of payment, PAN, REF and delivery; the customer and bank details; Sl.No, part no, HSN, description, quantity, rate and amount; the amount in words, the declaration and the signature.' },
+    { value: 'template', label: 'The Sales Order template', hint: 'The Zoho template chosen for sales orders above, titled Proforma Invoice.' },
+  ];
+  return (
+    <fieldset className="border-b bg-surface px-6 py-3" data-slot="proforma-format">
+      <legend className="sr-only">Proforma invoices print in</legend>
+      <p className="mb-2 text-[13px] font-medium">Proforma invoices print in:</p>
+      <div className="flex flex-wrap gap-x-8 gap-y-2">
+        {OPTIONS.map((o) => (
+          <label key={o.value} className={cn('flex max-w-[420px] items-start gap-2 text-[13px]', canEdit && !busy ? 'cursor-pointer' : 'opacity-70')}>
+            <input type="radio" name="proforma-format" value={o.value} checked={value === o.value} disabled={!canEdit || busy}
+              className="mt-[3px] accent-primary" data-slot={`proforma-format-${o.value}`}
+              onChange={async () => { setBusy(true); try { await onChange(o.value); } finally { setBusy(false); } }} />
+            <span>
+              <span className="block">{o.label}</span>
+              <span className="block text-[12px] leading-snug text-muted-foreground">{o.hint}</span>
+            </span>
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
 /** Where a real document of the kind can be seen in its template. */
 function previewHref(doc: TemplateDoc) {
   const LIST: Record<TemplateDoc, string> = {
@@ -295,6 +328,8 @@ function Customize({ template, layout, model, business, orgId, onClose, onSave, 
               <label className="flex items-center gap-2 text-[13px]">
                 <Switch checked={f.showSignature} onCheckedChange={(v) => setF({ ...f, showSignature: v })} /> Print the Authorized Signature line
               </label>
+              <p className="pt-1 text-[12.5px] font-medium">Signature image</p>
+              <SignatureUpload orgId={orgId} signatureFileId={business.signatureFileId ?? null} canEdit onChanged={onLogo} />
               <p className="text-[12px] text-muted-foreground">The signatory&apos;s name is set in <Link className="text-link hover:underline" href="/settings/invoice-print">Bank, UPI and Terms on PDFs</Link>.</p>
             </section>
             <section className="space-y-2">

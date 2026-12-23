@@ -15,6 +15,7 @@ import type { ProformaDemoRecording } from '../lib/server/ai/proforma-demo';
 import { isValidGstin } from '../lib/tax/gst';
 import { tradeProfile } from '../lib/server/services/trade-profile';
 import type { BotCustomer } from '../lib/ai/proforma-bot';
+import { splitLineText } from '../lib/print-doc';
 
 const OUT = join(process.cwd(), 'lib', 'server', 'ai', 'proforma-demo.json');
 
@@ -73,6 +74,7 @@ async function main() {
 
   // Its proformas still to invoice, with what is left on each line, for the demo's invoice.
   const itemKind = new Map(items.map((i) => [i.id, i.kind]));
+  const itemName = new Map(items.map((i) => [i.id, i.name]));
   const proformas: NonNullable<ProformaDemoRecording['proformas']> = [];
   // Those the book would let be changed (nothing invoiced, delivered, cancelled or on a challan).
   const changeable = new Set((await port.editableProformas()).map((p) => p.salesOrderId));
@@ -85,14 +87,20 @@ async function main() {
       .map(({ r, left }) => ({
         kind: (r.item_id && itemKind.get(String(r.item_id))) || (/^99/.test(r.hsn_sac ?? '') ? 'service' : 'goods'),
         // Kept within what a conversation's state takes (BotLineSchema), or every later turn would be refused.
-        itemId: r.item_id ? String(r.item_id) : null, name: (r.description ?? 'Item').slice(0, 200), hsnSac: r.hsn_sac, uqc: (r.uqc ?? 'NOS').slice(0, 10),
+        itemId: r.item_id ? String(r.item_id) : null,
+        // "Name\nDetails", split as the book reads it back: the name, and the description under it.
+        ...(() => {
+          const t = splitLineText(r.description ?? 'Item', r.item_id ? itemName.get(String(r.item_id)) : null);
+          return { name: (t.name || 'Item').slice(0, 200), details: t.details ? t.details.slice(0, 780) : null };
+        })(),
+        hsnSac: r.hsn_sac, uqc: (r.uqc ?? 'NOS').slice(0, 10),
         ratePaise: Math.round(Number(r.rate) * 100), gstRatePct: Number(r.gst_rate_pct), qty: left, discountPct: Number(r.discount_pct),
         discountLabel: Number(r.discount_pct) ? `${Number(r.discount_pct)}%` : null, inStock: null,
         // A line typed on the order with no item: kept as text when it is changed, as the book does.
         ...(r.item_id ? {} : { free: true }),
       } as const));
     // Its own type, which the invoice keeps: a bill of supply, an export under the LUT or with IGST.
-    const so = await db.selectFrom('sales_orders').select(['bill_of_supply', 'supply_type', 'shipping_charge', 'adjustment', 'place_of_supply'])
+    const so = await db.selectFrom('sales_orders').select(['bill_of_supply', 'supply_type', 'shipping_charge', 'adjustment', 'place_of_supply', 'payment_terms'])
       .where('id', '=', Number(p.salesOrderId)).executeTakeFirstOrThrow();
     const tax = {
       billOfSupply: Number(so.bill_of_supply) === 1,
@@ -104,7 +112,7 @@ async function main() {
     const stateCode = customers.find((c) => c.id === p.customerId)?.stateCode ?? null;
     const editable = changeable.has(p.salesOrderId) && !Number(so.shipping_charge) && !Number(so.adjustment)
       && (!so.place_of_supply || so.place_of_supply === stateCode || so.place_of_supply === '96');
-    if (lines.length && lines.length <= 50) proformas.push({ ...p, ...tax, editable, lines: lines.map((l) => ({ ...l })) });
+    if (lines.length && lines.length <= 50) proformas.push({ ...p, ...tax, editable, paymentTerms: so.payment_terms ?? '', lines: lines.map((l) => ({ ...l })) });
   }
 
   // Two sample GST records, plainly made up, so a visitor sees the address fill

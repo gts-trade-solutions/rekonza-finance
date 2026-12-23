@@ -38,14 +38,15 @@ import { formatINR } from '../../money';
 import { countryName } from '../../countries';
 import { GST_RATES, stateName, stateTaxLabel } from '../../tax/gst';
 import { checkHsnCode, type HsnDigits } from '../../tax/hsn';
-import { toUqc } from '../../tax/uqc';
+import { qtyWithUnit, toUqc, uqcWords } from '../../tax/uqc';
+import { PAYMENT_TERMS, termsText } from '../../options';
 import {
   ambiguousDiscount, asksForInvoice, asksForProforma, asksToEdit, asksToMakeProforma, clearWinner, companyFromRequest, customerChangeIn, discountPct, findEmail, findGstin, findPhone,
   findStateCode, invoiceTypeIn, isDocNumber, isRestart, looksLikeAddress, proformaQuery, looksLikeGstin, rankByName, readCountry, readDiscount, readExportTax,
   readQuantity, readRupeesPaise, readYesNo, sameDocNumber, saysOnlyInvoice, saysUnregistered, scoreName, splitProductLine, typeAnswer, typeLead, type Discount,
 } from '../../ai/proforma-parse';
 import {
-  BotLineSchema, BotStateSchema, INVOICE_TYPES, INVOICE_TYPE_HINT, INVOICE_TYPE_LABEL, TAX_PREF_LABEL, fitsType, isFinalStep, isInvoiceStep, typeOfTreatment,
+  BotLineSchema, BotStateSchema, INVOICE_TYPES, INVOICE_TYPE_FULL, INVOICE_TYPE_HINT, INVOICE_TYPE_LABEL, TAX_PREF_LABEL, fitsType, isFinalStep, isInvoiceStep, typeOfTreatment,
   type BotAnswer, type BotCustomer, type BotDraft, type BotInputKind, type BotLine, type BotLink, type BotMessage, type BotOption, type BotPreview,
   type BotProforma, type BotState, type BotStep, type BotTreatment, type BotTurn, type InvoiceType, type TaxPref,
 } from '../../ai/proforma-bot';
@@ -75,6 +76,8 @@ export interface PortItem {
   gstRatePct: number;
   /** Exempt, nil-rated or non-GST, as Items keeps it; taxable when left out. */
   taxPref?: TaxPref;
+  /** Its description in Items, offered to print under its name. */
+  description?: string | null;
 }
 
 export interface PortHsn {
@@ -135,6 +138,11 @@ export interface PortInvoiced {
 
 export interface ProformaPort {
   demo: boolean;
+  /**
+   * A new customer is filled in on the New Customer form, in a tab of its own (the book);
+   * the online demo, which saves nothing, asks their details here instead.
+   */
+  newCustomerForm: boolean;
   today: string;
   orgName: string;
   branchStateCode: string;
@@ -187,7 +195,7 @@ export interface ProformaPort {
   /** Proformas that can still be changed (nothing on them invoiced or delivered) and that this person may see, newest first. */
   editableProformas(): Promise<BotProforma[]>;
   /** One of them with its lines as the assistant holds them; null when it can't be changed any more. Throws an ApiError a person can act on. */
-  proformaToEdit(salesOrderId: string): Promise<(BotProforma & { lines: BotLine[] } & ProformaTax) | null>;
+  proformaToEdit(salesOrderId: string): Promise<(BotProforma & { lines: BotLine[]; paymentTerms?: string | null } & ProformaTax) | null>;
   /**
    * Save the changes to the proforma in state.editOf over it, as the sales
    * order's Edit does: the same order, PI number and date. The preview of a
@@ -202,8 +210,27 @@ export interface ProformaTax { billOfSupply?: boolean; exportWithTax?: boolean |
 // ── Small helpers ────────────────────────────────────────────────────────────
 
 const inr = (paise: number) => formatINR(paise);
-const qtyText = (n: number) => (Number.isInteger(n) ? n.toLocaleString('en-IN') : n.toLocaleString('en-IN', { maximumFractionDigits: 3 }));
 const bold = (s: string) => `**${s.replace(/\*/g, '')}**`;
+/** A quantity and its unit in words, as said in a sentence: "4 numbers", "1 set", "2.5 metres" (the client reads no unit codes). */
+const units = (n: number, uqc: string | null | undefined) => qtyWithUnit(n, uqc).toLowerCase();
+/** One of a unit, for a rate: "set", "metre"; a count (NOS) or no unit: "unit". */
+const perWord = (uqc: string | null | undefined) => {
+  const w = uqcWords(uqc, 1);
+  return !w || toUqc(uqc ?? '') === 'NOS' ? 'unit' : w.toLowerCase();
+};
+const ratePer = (paise: number, uqc: string | null | undefined) => `${inr(paise)} per ${perWord(uqc)}`;
+/** ", in metres": the unit a quantity is asked in, in words; nothing for a unit with none. */
+const unitIn = (uqc: string | null | undefined) => (uqcWords(uqc) ? `, in ${uqcWords(uqc).toLowerCase()}` : '');
+/** Text from the books shown as a quote, each line its own, nothing in it read as formatting. */
+const quoteLines = (text: string) => `\n\n${text.split('\n').map((l) => `> ${l.replace(/[\\`*_{}[\]()#+\-.!|<>~]/g, '\\$&')}`).join('  \n')}\n\n`;
+/** A description as typed or kept in Items: its lines kept, spaces tidied, cut to what the line holds. */
+const descText = (v: string | null | undefined) =>
+  (v ?? '').replace(/\r\n?/g, '\n').split('\n').map((l) => l.replace(/[ \t]+/g, ' ').trim()).filter(Boolean).join('\n').slice(0, 780) || null;
+/** Payment terms said back: "Net 30 (pay within 30 days)", or the business's own words. */
+const termsSaid = (t: string) => {
+  const p = PAYMENT_TERMS.find((x) => x.value === t);
+  return p ? `${p.label}${p.days > 0 ? ` (pay within ${p.days} days)` : ''}` : termsText(t);
+};
 const said = (s: string) => s.replace(/\s+/g, ' ').trim().slice(0, 200);
 /** A person-facing problem (an ApiError's 4xx), as opposed to a fault to report. */
 const personProblem = (err: unknown): string | null => {
@@ -222,7 +249,7 @@ export function freshState(): BotState {
     v: 1, key: randomBytes(12).toString('base64url'), step: 'type', invoiceType: null, exportWithTax: null, seed: null,
     customer: null, lines: [], draft: null,
     typed: null, editing: null, sendBy: null, email: null, phone: null, result: null, source: null, invoice: null,
-    editOf: null, reason: null, revision: 0,
+    editOf: null, reason: null, revision: 0, custMode: null, paymentTerms: null,
   };
 }
 
@@ -256,7 +283,7 @@ function newCustomer(name: string): BotCustomer {
 
 const customerHint = (c: PortCustomer) => [c.gstin, c.city ?? (c.stateCode ? stateName(c.stateCode) : null)].filter(Boolean).join(' · ') || undefined;
 
-const itemHint = (i: PortItem) => `${inr(i.ratePaise)} / ${i.uqc} · ${i.gstRatePct > 0 || !i.taxPref || i.taxPref === 'taxable' ? `GST ${i.gstRatePct}%` : TAX_PREF_LABEL[i.taxPref]}`;
+const itemHint = (i: PortItem) => `${ratePer(i.ratePaise, i.uqc)} · ${i.gstRatePct > 0 || !i.taxPref || i.taxPref === 'taxable' ? `GST ${i.gstRatePct}%` : TAX_PREF_LABEL[i.taxPref]}`;
 
 /** A B2B, an Export … invoice: the type as a sentence takes it. */
 const typeWords = (t: InvoiceType) => `${t === 'export' || t === 'sez' ? 'an' : 'a'} ${t === 'bos' ? 'bill of supply' : `${INVOICE_TYPE_LABEL[t]} invoice`}`;
@@ -441,7 +468,7 @@ export async function proformaTurn(port: ProformaPort, prior: BotState | null, a
 function greeting(port: ProformaPort, again: boolean) {
   const lead = again
     ? 'A new proforma, then.'
-    : `I'll make the proforma invoice with you: ten quick questions, and nothing is saved until you say so at the end.`;
+    : `I'll make the proforma invoice with you: a few quick questions, and nothing is saved until you say so at the end.`;
   return port.demo
     ? `${lead} This is the online demo, so I use the sample company's customers and items, and nothing is saved or sent.`
     : lead;
@@ -497,6 +524,8 @@ async function handle(port: ProformaPort, st: BotState, a: BotAnswer): Promise<B
       return answerCompany(port, st, choice, text);
     case 'gstin':
       return answerGstin(port, st, choice, text);
+    case 'new-customer':
+      return answerNewCustomer(port, st, choice, text);
     case 'country':
       return answerCountry(st, choice, text);
     case 'export-tax':
@@ -536,8 +565,12 @@ async function handle(port: ProformaPort, st: BotState, a: BotAnswer): Promise<B
         return finishLine(st);
       }
       return answerDiscount(st, choice, text);
+    case 'desc':
+      return answerDesc(port, st, choice, text);
     case 'more':
       return answerMore(port, st, choice, text);
+    case 'terms':
+      return answerTerms(st, choice, text);
     case 'review':
       return answerReview(port, st, choice, text);
     case 'change':
@@ -596,7 +629,7 @@ async function answerType(port: ProformaPort, st: BotState, choice: string, text
       if (type && forWhom && !typeAnswer(text) && !st.customer) st.seed = said(forWhom);
       if (!type) {
         if (saysOnlyInvoice(text)) {
-          return [{ text: `Which kind of tax invoice? ${bold('B2B')} to a buyer with a GSTIN, ${bold('B2C')} to one without, ${bold('Export')} or ${bold('SEZ')}; or a ${bold('Bill of Supply')} for exempt goods.`, tone: 'warn' }];
+          return [{ text: `Which kind of tax invoice? ${bold('B2B')} (business to business) to a buyer with a GST number, ${bold('B2C')} (business to consumer) to one without, ${bold('Export')}, or ${bold('SEZ')} (a unit in a Special Economic Zone); or a ${bold('Bill of Supply')} for exempt goods.`, tone: 'warn' }];
         }
         // A company named before the type ("Ravi Motors", a GSTIN): kept for
         // question 2, and the type asked for it.
@@ -626,12 +659,22 @@ async function answerType(port: ProformaPort, st: BotState, choice: string, text
     st.step = afterCustomer(st);
     return was === type ? [] : [{ text: `${INVOICE_TYPE_LABEL[type]} it is: ${bold(c.name)} stays the customer.` }];
   }
+  if (!c.id && port.newCustomerForm) {
+    // On the book a new customer is made on the New Customer form: started again for this
+    // type, the name typed and a GST number kept where this type has one.
+    const gstin = c.gstin;
+    startNew(port, st, c.name === NEW_ONE ? null : c.name);
+    const lead = `${INVOICE_TYPE_LABEL[type]} it is: the new customer is made on the New Customer form.`;
+    if (gstin && (type === 'b2b' || type === 'sez')) return [{ text: lead }, ...toForm(st, gstin)];
+    return [{ text: lead }];
+  }
   if (!c.id) {
     // A company being added: its details asked again, as the new type needs them.
     const fresh = startNewCustomer(st, c.name);
     return [{ text: `For ${typeWords(type)}, ${bold(c.name)}'s details are asked again.` }, ...fresh];
   }
   st.customer = null;
+  st.custMode = null;
   st.email = null;
   st.phone = null;
   st.sendBy = null;
@@ -655,7 +698,7 @@ async function pickCustomer(port: ProformaPort, st: BotState, id: string, lead?:
     ? 'Their country and address are already on file, so questions 3 and 4 are answered.'
     : c.gstin
       ? 'Their GST number and address are already on file, so questions 3 and 4 are answered.'
-      : st.invoiceType === 'b2c' ? 'No GST number on file: the proforma goes as to a buyer with no GSTIN (B2C).'
+      : st.invoiceType === 'b2c' ? 'No GST number on file: the proforma goes as to a buyer with no GST number (B2C, business to consumer).'
         : st.invoiceType === 'bos' ? 'No GST number on file.'
           : 'No GST number on file: add it on the customer\'s page for it to show on the invoice.';
   return [{
@@ -681,7 +724,64 @@ function startNewCustomer(st: BotState, name: string): BotMessage[] {
   return [];
 }
 
+/** "Saved", "done", "I've saved it": the New Customer form is saved. */
+const SAYS_SAVED = /^\s*(?:(?:i'?ve|i\s+have|have)\s+)?(?:saved|done|finished|it'?s\s+saved|saved\s+(?:it|them|the\s+customer))\s*[.!]?\s*$/i;
+
+/** The new customer's name until the New Customer form saves them, when none was typed. */
+const NEW_ONE = 'the new customer';
+
+/** "New", "a new customer"; "existing", "old customer": question 2 answered in words. */
+const SAYS_NEW = /^\s*(?:a\s+)?new(?:\s+(?:one|customer|company|client|buyer|party))?\s*[.!]?\s*$/i;
+const SAYS_EXISTING = /^\s*(?:an?\s+)?(?:existing|old|current|regular)(?:\s+(?:one|customer|company|client|buyer|party))?\s*[.!]?\s*$/i;
+
+/** Customers whose name (or legal or trade name, or any word of it) starts with the letters typed. */
+function byLetters(letters: string, list: PortCustomer[]): PortCustomer[] {
+  const l = letters.trim().toLowerCase().replace(/^m\/s\.?\s*/, '');
+  const names = (c: PortCustomer) => [c.name, c.legalName, c.tradeName].filter((n): n is string => !!n).map((n) => n.toLowerCase().replace(/^m\/s\.?\s*/, ''));
+  const first = list.filter((c) => names(c).some((n) => n.startsWith(l)));
+  const word = list.filter((c) => !first.includes(c) && names(c).some((n) => n.split(/[\s.,&()-]+/).some((w) => w.startsWith(l))));
+  return [...first, ...word];
+}
+
+/**
+ * Question 2's "New customer": on the book, the GST number (for a buyer who has
+ * one), then the New Customer form for everything else; on the demo, their name
+ * and details here.
+ */
+function startNew(port: ProformaPort, st: BotState, name?: string | null): BotMessage[] {
+  st.custMode = 'new';
+  st.typed = null;
+  st.customer = null;
+  if (!port.newCustomerForm) {
+    st.step = 'company';
+    return [];
+  }
+  // A name typed already (not found among the customers) is filled in on the form.
+  const c = (st.customer = newCustomer(name?.trim() || NEW_ONE));
+  if (st.invoiceType === 'export') {
+    Object.assign(c, { treatment: 'overseas', stateCode: '96' } satisfies Partial<BotCustomer>);
+    st.step = 'new-customer';
+  } else if (st.invoiceType === 'b2c') {
+    c.treatment = 'consumer';
+    st.step = 'new-customer';
+  } else {
+    st.step = 'gstin';
+  }
+  return [];
+}
+
 async function answerCompany(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
+  // On the book a new customer is made on the form, never by name here.
+  if (st.custMode === 'new' && port.newCustomerForm) st.custMode = null;
+  if (choice === 'cust:existing') {
+    st.custMode = 'existing';
+    st.customer = null;
+    st.typed = null;
+    st.step = 'company';
+    return [];
+  }
+  // A whole name typed and not found: filled in on the form (not the letters of a search with matches).
+  if (choice === 'cust:new') return startNew(port, st, st.step === 'company' ? st.typed : null);
   if (choice.startsWith('cust:')) return pickCustomer(port, st, choice.slice(5));
   if (choice === 'newco' && st.typed) {
     const name = st.typed;
@@ -689,6 +789,8 @@ async function answerCompany(port: ProformaPort, st: BotState, choice: string, t
     return [{ text: `${bold(st.customer!.name)} is new: I'll add them to your customers with the proforma.` }];
   }
   if (!text) return [];
+  if (st.custMode === null && SAYS_NEW.test(text)) return startNew(port, st);
+  if (st.custMode === null && SAYS_EXISTING.test(text)) return answerCompany(port, st, 'cust:existing', '');
 
   // A GSTIN pasted here, with or without the name: question 3 answered too.
   const g = findGstin(text);
@@ -696,24 +798,121 @@ async function answerCompany(port: ProformaPort, st: BotState, choice: string, t
     if (!g.valid) return [{ text: `${g.gstin} has a last character that does not match the rest: check it for a typo.`, tone: 'warn' }];
     const on = await port.customerByGstin(g.gstin);
     if (on) return pickCustomer(port, st, on.id, `${g.gstin} is already your customer.`);
+    if (port.newCustomerForm) {
+      // Not on file: the New Customer form, with the number in it.
+      startNew(port, st);
+      return toForm(st, g.gstin);
+    }
     st.customer = newCustomer(g.rest || g.gstin);
     return applyGstin(port, st, g.gstin, !g.rest);
   }
-  if (looksLikeGstin(text)) return [{ text: 'That looks like a GST number but is not one: a GSTIN is 15 characters, like 33AABCR1234A1Z5.', tone: 'warn' }];
+  if (looksLikeGstin(text)) return [{ text: 'That looks like a GST number but is not one: a GST number is 15 characters, like 33AABCR1234A1Z5.', tone: 'warn' }];
 
   // "for Ravi Motors", "customer: Ravi Motors" — but "Client Solutions" keeps its first word.
   const name = said(text.replace(/^(?:(?:for|to)\s+(?=\S)|(?:customer|company|client)\s*[:-]\s*)/i, ''));
-  if (name.length < 2) return [{ text: 'Type the company name, as it should print on the proforma.', tone: 'warn' }];
-  const ranked = rankByName(name, await port.customers(), (c) => [c.name, c.legalName, c.tradeName]);
-  const winner = clearWinner(ranked, 0.97);
+  const customers = await port.customers();
+  const nameOf = (c: PortCustomer) => [c.name, c.legalName, c.tradeName];
+  if (st.custMode === 'new') {
+    // The demo's new customer: the name, as it should print. One on file already is that one, not added twice.
+    if (name.length < 2) return [{ text: 'Type the new customer\'s name, as it should print on the proforma.', tone: 'warn' }];
+    const same = clearWinner(rankByName(name, customers, nameOf), 0.97);
+    if (same) return pickCustomer(port, st, same.id, `${bold(same.name)} is already your customer.`);
+    startNewCustomer(st, name);
+    return [{ text: `${bold(st.customer!.name)} is new: I'll add them to your customers with the proforma.` }];
+  }
+  // The whole name, typed: that customer.
+  const winner = clearWinner(rankByName(name, customers, nameOf), 0.97);
   if (winner) return pickCustomer(port, st, winner.id);
-  if (ranked.length) {
+  const letters = name.replace(/[^\p{L}\p{N}]/gu, '');
+  if (letters.length < 4) return [{ text: 'Type at least the first four letters of the customer\'s name.', tone: 'warn' }];
+  const found = byLetters(name, customers);
+  if (found.length) {
+    st.custMode = 'existing';
     st.typed = name;
     st.step = 'company-pick';
     return [];
   }
-  startNewCustomer(st, name);
-  return [{ text: `${bold(st.customer!.name)} is not in your customers yet: I'll add them with the proforma.` }];
+  // Typed straight away, not found: the demo adds it as a new customer, as before; the book asks.
+  if (st.custMode === null && !port.newCustomerForm) {
+    const ranked = rankByName(name, customers, nameOf);
+    if (ranked.length) {
+      st.typed = name;
+      st.step = 'company-pick';
+      return [];
+    }
+    startNewCustomer(st, name);
+    return [{ text: `${bold(st.customer!.name)} is not in your customers yet: I'll add them with the proforma.` }];
+  }
+  st.custMode = 'existing';
+  // Kept: a new customer from here has this name filled in on the form.
+  st.typed = name;
+  return [{
+    text: `No customer's name starts with "${name}". Check the letters, or tap ${bold('A new customer instead')}.`,
+    tone: 'warn',
+    options: [{ id: 'cust:new', label: 'A new customer instead' }],
+  }];
+}
+
+/** A GST number for a new customer, not on file: the New Customer form, with it filled in. */
+function toForm(st: BotState, gstin: string): BotMessage[] {
+  const c = st.customer!;
+  Object.assign(c, {
+    gstin, stateCode: gstin.slice(0, 2),
+    treatment: st.invoiceType === 'sez' ? 'sez' : 'registered',
+  } satisfies Partial<BotCustomer>);
+  st.step = 'new-customer';
+  return followCustomer(st, c);
+}
+
+/**
+ * The New Customer form for this conversation: the GST number and treatment filled in,
+ * and the conversation's key, so the form tells this chat when it saves.
+ */
+function newCustomerHref(st: BotState): string {
+  const c = st.customer;
+  const p = new URLSearchParams({ from: 'proforma', ref: st.key });
+  if (c?.gstin) p.set('gstin', c.gstin);
+  else if (c && c.name !== NEW_ONE) p.set('name', c.name);
+  const t = st.invoiceType;
+  p.set('treatment', c?.treatment ?? (t === 'export' ? 'overseas' : t === 'b2c' ? 'consumer' : t === 'sez' ? 'sez' : 'registered'));
+  return `/sales/customers/new?${p}`;
+}
+
+/** Waiting on the New Customer form: the customer it saved (sent from that tab), or found once saved. */
+async function answerNewCustomer(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
+  if (choice === 'cust:existing' || choice === 'cust:new') return answerCompany(port, st, choice, '');
+  if (choice.startsWith('cust:')) return pickCustomer(port, st, choice.slice(5), 'Saved on the New Customer form:');
+  const gstin = st.customer?.gstin ?? null;
+  const saved = choice === 'newcust:saved' || (!choice && (SAYS_SAVED.test(text) || readYesNo(text) === true));
+  if (saved && gstin) {
+    const on = await port.customerByGstin(gstin);
+    if (on) return pickCustomer(port, st, on.id, 'Saved on the New Customer form:');
+    return [{ text: `No customer has the GST number ${gstin} yet. Save the New Customer form first, then tap ${bold("I've saved the customer")}.`, tone: 'warn' }];
+  }
+  const customers = await port.customers();
+  const nameOf = (r: PortCustomer) => [r.name, r.legalName, r.tradeName];
+  const typedName = st.customer && st.customer.name !== NEW_ONE ? st.customer.name : null;
+  if (saved && typedName) {
+    // Saved under the name typed before the form opened.
+    const same = clearWinner(rankByName(typedName, customers, nameOf), 0.97);
+    if (same) return pickCustomer(port, st, same.id, 'Saved on the New Customer form:');
+  }
+  if (text && !saved) {
+    // A name typed while the form is open: one already saved is picked; otherwise the form is still awaited.
+    const name = said(text);
+    if (!clearWinner(rankByName(name, customers, nameOf), 0.97) && !byLetters(name, customers).length) {
+      return [{ text: `No customer's name starts with "${name}" yet. Save the New Customer form first: I'll carry on here as soon as it is saved.`, tone: 'warn' }];
+    }
+  }
+  if (saved || text) {
+    // Found by their name, as an existing customer now.
+    st.custMode = 'existing';
+    st.customer = null;
+    st.step = 'company';
+    if (text) return answerCompany(port, st, '', text);
+    return [{ text: 'Type the first four letters of the new customer\'s name to pick them.' }];
+  }
+  return [];
 }
 
 // 3. GST number ──────────────────────────────────────────────────────────────
@@ -775,26 +974,30 @@ async function applyGstin(port: ProformaPort, st: BotState, gstin: string, nameF
 }
 
 async function answerGstin(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
+  if (choice === 'cust:existing' || choice === 'cust:new') return answerCompany(port, st, choice, '');
   const c = st.customer!;
   if (choice === 'gst:none' || (text && saysUnregistered(text))) {
-    if (st.invoiceType === 'sez') return [{ text: `An SEZ unit is registered for GST: type ${c.name}'s GSTIN.`, tone: 'warn' }];
+    if (st.invoiceType === 'sez') return [{ text: `A unit in a Special Economic Zone is registered for GST: type ${c.name}'s GST number.`, tone: 'warn' }];
     Object.assign(c, { gstin: null, treatment: 'unregistered', legalName: null, tradeName: null, gstStatus: null, source: 'typed' } satisfies Partial<BotCustomer>);
-    st.step = 'address-text';
-    return [{ text: `${bold(c.name)} is not registered for GST: no GSTIN on the proforma.` }, ...followCustomer(st, c)];
+    // A new customer on the book: the New Customer form, for one with no GST number.
+    const onForm = st.custMode === 'new' && port.newCustomerForm;
+    st.step = onForm ? 'new-customer' : 'address-text';
+    return [{ text: onForm ? 'Not registered for GST: no GST number on the proforma.' : `${bold(c.name)} is not registered for GST: no GST number on the proforma.` }, ...followCustomer(st, c)];
   }
   if (!text) return [];
   const g = findGstin(text);
   if (!g) {
     return [{
       text: looksLikeGstin(text)
-        ? 'That is not a GSTIN: 15 characters, like 33AABCR1234A1Z5 (two digits, the PAN, then three more).'
-        : `Type ${c.name}'s 15-character GSTIN, or tap ${bold('Not registered for GST')}.`,
+        ? 'That is not a GST number: 15 characters, like 33AABCR1234A1Z5 (two digits, the PAN, then three more).'
+        : `Type ${c.name}'s 15-character GST number, or tap ${bold('Not registered for GST')}.`,
       tone: 'warn',
     }];
   }
   if (!g.valid) return [{ text: `${g.gstin}'s last character does not match the rest: check it for a typo.`, tone: 'warn' }];
   const on = await port.customerByGstin(g.gstin);
   if (on) return pickCustomer(port, st, on.id, `${g.gstin} belongs to ${bold(on.name)}, already your customer, so I'll use them rather than add them twice.`);
+  if (st.custMode === 'new' && port.newCustomerForm) return toForm(st, g.gstin);
   return applyGstin(port, st, g.gstin, false);
 }
 
@@ -823,7 +1026,7 @@ function answerCountry(st: BotState, choice: string, text: string): BotMessage[]
 /** An export: under the LUT, with no IGST, or with IGST paid (and claimed back). */
 function answerExportTax(port: ProformaPort, st: BotState, choice: string, text: string): BotMessage[] {
   const pick = choice === 'tax:lut' ? false : choice === 'tax:igst' ? true : text ? readExportTax(text) : null;
-  if (pick === null) return text ? [{ text: `Tap ${bold('Under the LUT, no IGST')} or ${bold('With IGST paid')}.`, tone: 'warn' }] : [];
+  if (pick === null) return text ? [{ text: `Tap ${bold('Under the Letter of Undertaking, no IGST')} or ${bold('With IGST paid')}.`, tone: 'warn' }] : [];
   const gap = port.exports.lutGap;
   st.exportWithTax = pick || !!gap;
   st.step = st.lines.length ? 'review' : 'kind';
@@ -947,7 +1150,7 @@ async function pickItem(port: ProformaPort, st: BotState, item: PortItem, extra:
   };
   st.typed = null;
   const out: BotMessage[] = [];
-  const priced = listed !== undefined && listed !== item.ratePaise ? ` ${inr(listed)} / ${item.uqc} from ${st.customer!.name}'s price list.` : '';
+  const priced = listed !== undefined && listed !== item.ratePaise ? ` ${ratePer(listed, item.uqc)} from ${st.customer!.name}'s price list.` : '';
   // 7. For goods, the stock on hand.
   if (stock) {
     out.push({
@@ -974,6 +1177,11 @@ async function carryOn(st: BotState, extra: Extra): Promise<BotMessage[]> {
     st.step = d.hsnSac === undefined ? 'new-hsn' : noRate ? 'new-gst' : !d.uqc ? 'new-unit' : 'new-rate';
     return [];
   }
+  // 7. What prints under its name: the description from Items, or one typed.
+  if (d.details === undefined) {
+    st.step = 'desc';
+    return [];
+  }
   if (!d.qty) {
     st.step = 'qty';
     return stockWarning(d);
@@ -991,7 +1199,7 @@ const discountWords = (d: Discount) =>
 function stockWarning(d: BotDraft): BotMessage[] {
   if (!d.qty || d.inStock === null || d.inStock === undefined || d.qty <= d.inStock) return [];
   return [{
-    text: `Only ${qtyText(Math.max(0, d.inStock))} ${d.uqc} in stock against ${qtyText(d.qty)}. A proforma does not move stock, so you can still quote it; the goods are needed before delivery.`,
+    text: `Only ${units(Math.max(0, d.inStock), d.uqc)} in stock against ${units(d.qty, d.uqc)}. A proforma does not move stock, so you can still quote it; the goods are needed before delivery.`,
     tone: 'warn',
   }];
 }
@@ -1107,7 +1315,7 @@ function answerGst(st: BotState, choice: string, text: string): Promise<BotMessa
 
 function answerUnit(st: BotState, choice: string, text: string): Promise<BotMessage[]> | BotMessage[] {
   const unit = choice.startsWith('unit:') ? choice.slice(5) : text ? toUqc(text) : null;
-  if (!unit) return text ? [{ text: 'That is not a GST unit. Tap one, or type one like PCS, NOS, KGS or MTR.', tone: 'warn' }] : [];
+  if (!unit) return text ? [{ text: 'That is not a unit GST knows. Tap one, or type one like pieces, numbers, kilograms or metres.', tone: 'warn' }] : [];
   st.draft!.uqc = unit;
   return carryOn(st, NONE);
 }
@@ -1128,7 +1336,7 @@ function answerQty(st: BotState, text: string): Promise<BotMessage[]> | BotMessa
   // "10", "10 nos", "2 dozen", "1 lakh", or with the discount: "10 nos 5%".
   const split = splitProductLine(text);
   const qty = split.qty ?? readQuantity(split.name || text);
-  if (!qty || qty > 1e9) return [{ text: `Type how many ${st.draft?.uqc ?? 'units'}, like 10.`, tone: 'warn' }];
+  if (!qty || qty > 1e9) return [{ text: `Type the quantity${uqcWords(st.draft?.uqc) ? `, in ${uqcWords(st.draft?.uqc).toLowerCase()}` : ''}, like 10.`, tone: 'warn' }];
   st.draft!.qty = qty;
   return carryOn(st, { qty: null, discount: split.discount, ratePaise: split.ratePaise });
 }
@@ -1178,6 +1386,7 @@ function finishLine(st: BotState): BotMessage[] {
     hsnSac: null, inStock: null, ...d,
     discountLabel: d.discountLabel && d.discountLabel !== 'No discount' ? d.discountLabel : null,
   });
+  const changed = st.editing !== null;
   if (st.editing !== null) {
     st.lines.splice(Math.min(st.editing, st.lines.length), 0, line);
     st.editing = null;
@@ -1189,7 +1398,7 @@ function finishLine(st: BotState): BotMessage[] {
   st.draft = null;
   const off = line.discountPct ? ` less ${line.discountLabel ?? `${line.discountPct}%`}` : '';
   return [{
-    text: `Added ${bold(line.name)}: ${qtyText(line.qty)} ${line.uqc} × ${inr(line.ratePaise)}${off} = ${inr(lineTaxable(line))}${taxWords(st, line)}.`,
+    text: `${changed ? 'Changed' : 'Added'} ${bold(line.name)}: ${units(line.qty, line.uqc)} × ${inr(line.ratePaise)}${off} = ${inr(lineTaxable(line))}${taxWords(st, line)}.`,
     tone: 'ok',
   }];
 }
@@ -1210,7 +1419,8 @@ async function answerMore(port: ProformaPort, st: BotState, choice: string, text
     return [];
   }
   if (yn === false) {
-    st.step = 'review';
+    // 10. The payment terms, once, before the proforma is shown.
+    st.step = st.paymentTerms === null ? 'terms' : 'review';
     return [];
   }
   if (!text) return [];
@@ -1233,11 +1443,93 @@ function answerReview(port: ProformaPort, st: BotState, choice: string, text: st
   return [];
 }
 
+// 7. Description ─────────────────────────────────────────────────────────────
+
+/** Typed for "no description". */
+const NO_DESC = /^\s*(?:no(?:ne)?|nope|nil|skip|-+|no description|none needed|not needed|leave it (?:out|blank)|nothing)\s*[.!]?\s*$/i;
+
+async function answerDesc(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
+  const d = st.draft;
+  if (!d) {
+    st.step = st.lines.length ? 'review' : 'kind';
+    return [];
+  }
+  const fromItems = async () => descText((d.itemId ? await port.item(d.itemId) : null)?.description);
+  // "Keep it", "same", "yes", "use it": what is offered first — the description it has, or the one from Items.
+  if (!choice && text && (KEEP_IT.test(text) || readYesNo(text) === true)) {
+    if (d.was && d.was.details !== undefined && d.was.details !== null) choice = 'desc:same';
+    else if (await fromItems()) choice = 'desc:items';
+    else if (d.was && d.was.details === null) choice = 'desc:none';
+    else return [{ text: `Type the description to print under ${bold(d.name ?? 'it')}, or tap ${bold('No description')}.`, tone: 'warn' }];
+  }
+  if (!choice && text && /^\s*(?:cancel|back|go back)\s*[.!]?\s*$/i.test(text)) {
+    if (d.was) choice = 'desc:same';
+    else return [{ text: `Type the description to print under ${bold(d.name ?? 'it')}, or tap ${bold('No description')}.`, tone: 'warn' }];
+  }
+  if (choice === 'desc:items') {
+    d.details = await fromItems();
+  } else if (choice === 'desc:same' && d.was) {
+    d.details = d.was.details ?? null;
+  } else if (choice === 'desc:none' || (!choice && NO_DESC.test(text))) {
+    d.details = null;
+  } else if (!choice && text) {
+    d.details = descText(text);
+  } else {
+    return [];
+  }
+  return carryOn(st, NONE);
+}
+
+// 10. Payment terms ───────────────────────────────────────────────────────────
+
+/** "Net 30", "30 days", "net30": a preset's code. */
+function presetTerms(t: string): string | null {
+  const s = t.trim().toLowerCase().replace(/\s+/g, ' ');
+  const named = PAYMENT_TERMS.find((p) => p.value === s || p.label.toLowerCase() === s);
+  if (named) return named.value;
+  const net = /^(?:net ?(\d{1,3})|(\d{1,3}) days?(?: credit)?|within (\d{1,3}) days)$/.exec(s);
+  const days = net ? Number(net[1] ?? net[2] ?? net[3]) : null;
+  if (days !== null) return PAYMENT_TERMS.find((p) => p.days === days)?.value ?? null;
+  if (/^(?:due on receipt|on receipt|immediate(?:ly)?|cash)$/.test(s)) return 'due_on_receipt';
+  return null;
+}
+
+function answerTerms(st: BotState, choice: string, text: string): BotMessage[] {
+  let terms: string | null = null;
+  if (choice === 'terms:customer') terms = st.customer?.paymentTerms ?? null;
+  else if (choice === 'terms:advance') terms = '100% advance';
+  else if (choice === 'terms:none') terms = '';
+  else if (choice === 'terms:same') terms = st.paymentTerms;
+  else if (choice.startsWith('terms:')) terms = PAYMENT_TERMS.find((p) => p.value === choice.slice(6))?.value ?? null;
+  else if (text) {
+    const own = st.customer?.paymentTerms || null;
+    const changing = st.paymentTerms !== null;
+    const unsure = `Type the payment terms, or tap one${own ? `: ${bold(termsSaid(own))} are ${st.customer!.name}'s usual terms` : ''}, or ${bold('No payment terms')}.`;
+    if (/^\s*(?:none|no(?:\s+payment)?\s+terms|skip|nil|-+|not needed|nothing|no|nope)\s*[.!]?\s*$/i.test(text)) terms = '';
+    else if (KEEP_IT.test(text) || /^\s*(?:cancel|back|go back)\s*[.!]?\s*$/i.test(text)) {
+      if (changing) terms = st.paymentTerms;
+      else if (own && KEEP_IT.test(text)) terms = own;
+      else return [{ text: unsure, tone: 'warn' }];
+    } else if (readYesNo(text) === true) {
+      if (changing) terms = st.paymentTerms;
+      else if (own) terms = own;
+      else return [{ text: unsure, tone: 'warn' }];
+    } else {
+      terms = presetTerms(text) ?? text.replace(/\s+/g, ' ').trim().slice(0, 300);
+    }
+  }
+  if (terms === null) return [];
+  st.paymentTerms = terms;
+  st.step = 'review';
+  return terms ? [{ text: `Payment terms: ${bold(termsSaid(terms))}.` }] : [{ text: 'No payment terms on this proforma.' }];
+}
+
 function answerChange(st: BotState, choice: string, text: string): BotMessage[] {
   const at = (prefix: string) => (choice.startsWith(prefix) ? Number(choice.slice(prefix.length)) : -1);
   if (choice === 'chg:customer') {
-    // The email and number were the old customer's: asked again for the new one.
+    // The email and number were the old customer's: asked again for the new one; existing or new too.
     st.customer = null;
+    st.custMode = null;
     st.email = null;
     st.phone = null;
     st.sendBy = null;
@@ -1248,6 +1540,10 @@ function answerChange(st: BotState, choice: string, text: string): BotMessage[] 
     st.step = 'kind';
     return [];
   }
+  if (choice === 'chg:terms') {
+    st.step = 'terms';
+    return [];
+  }
   if (choice === 'chg:back' || (text && readYesNo(text) === false)) {
     st.step = 'review';
     return [];
@@ -1255,19 +1551,28 @@ function answerChange(st: BotState, choice: string, text: string): BotMessage[] 
   const edit = at('chg:line:');
   if (edit >= 0 && st.lines[edit]) {
     const l = st.lines.splice(edit, 1)[0];
-    st.draft = { ...l, qty: undefined, discountPct: undefined, discountLabel: undefined, was: { qty: l.qty, discountPct: l.discountPct, discountLabel: l.discountLabel } };
+    // Its description stays (one the line never had is not asked for now).
+    st.draft = { ...l, details: l.details ?? null, qty: undefined, discountPct: undefined, discountLabel: undefined, was: { qty: l.qty, discountPct: l.discountPct, discountLabel: l.discountLabel } };
     st.editing = edit;
     st.step = 'qty';
-    return [{ text: `Changing ${bold(l.name)}: it was ${qtyText(l.qty)} ${l.uqc}${l.discountPct ? `, ${l.discountLabel ?? `${l.discountPct}%`} off` : ''}.` }];
+    return [{ text: `Changing ${bold(l.name)}: it was ${units(l.qty, l.uqc)}${l.discountPct ? `, ${l.discountLabel ?? `${l.discountPct}%`} off` : ''}.` }];
+  }
+  const desc = at('chg:desc:');
+  if (desc >= 0 && st.lines[desc]) {
+    const l = st.lines.splice(desc, 1)[0];
+    st.draft = { ...l, details: undefined, was: { qty: l.qty, discountPct: l.discountPct, discountLabel: l.discountLabel, details: l.details ?? null } };
+    st.editing = desc;
+    st.step = 'desc';
+    return [];
   }
   const rate = at('chg:rate:');
   if (rate >= 0 && st.lines[rate]) {
     const l = st.lines.splice(rate, 1)[0];
     // The quantity and discount stay; a ₹ discount is worked out again on the new rate.
-    st.draft = { ...l, ratePaise: undefined, discountPct: undefined, discountLabel: l.discountLabel ?? 'No discount' };
+    st.draft = { ...l, details: l.details ?? null, ratePaise: undefined, discountPct: undefined, discountLabel: l.discountLabel ?? 'No discount' };
     st.editing = rate;
     st.step = 'new-rate';
-    return [{ text: `Changing the rate of ${bold(l.name)}: it was ${inr(l.ratePaise)} / ${l.uqc}.` }];
+    return [{ text: `Changing the rate of ${bold(l.name)}: it was ${ratePer(l.ratePaise, l.uqc)}.` }];
   }
   const remove = at('chg:remove:');
   if (remove >= 0 && st.lines[remove]) {
@@ -1450,13 +1755,15 @@ async function openEdit(port: ProformaPort, st: BotState, salesOrderId: string):
     // Its own type: a bill of supply as saved, else what its customer takes; an export's IGST as saved.
     next.invoiceType = p.billOfSupply ? 'bos' : typeOfTreatment(c.treatment);
     next.exportWithTax = p.exportWithTax ?? null;
+    // Its payment terms as saved ('' for none): not asked again, changed from the menu.
+    next.paymentTerms = p.paymentTerms ?? '';
     of = { salesOrderId: p.salesOrderId, salesOrderNumber: p.salesOrderNumber, proformaNumber: p.proformaNumber, totalPaise: p.totalPaise };
   }
   if (!next.customer || !next.lines.length) return [];
   next.editOf = {
     ...of,
     fromDone: !!r,
-    was: { customer: structuredClone(next.customer), lines: structuredClone(next.lines), invoiceType: next.invoiceType, exportWithTax: next.exportWithTax },
+    was: { customer: structuredClone(next.customer), lines: structuredClone(next.lines), invoiceType: next.invoiceType, exportWithTax: next.exportWithTax, paymentTerms: next.paymentTerms ?? '' },
   };
   next.result = null;
   next.source = null;
@@ -1490,6 +1797,7 @@ function cancelEdit(st: BotState): BotMessage[] {
   st.lines = e.was.lines;
   st.invoiceType = e.was.invoiceType;
   st.exportWithTax = e.was.exportWithTax;
+  st.paymentTerms = e.was.paymentTerms ?? '';
   st.editOf = null;
   st.reason = null;
   st.draft = null;
@@ -1754,56 +2062,123 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
       return {
         messages: [{
           text: q(1, 'Invoice type', `Which type of invoice is this proforma for${st.seed ? ` ${bold(seeded?.name ?? st.seed)}` : ''}? The proforma is that type, and so is the tax invoice made from it.`),
-          options: INVOICE_TYPES.map((t) => ({ id: `type:${t}`, label: INVOICE_TYPE_LABEL[t], hint: INVOICE_TYPE_HINT[t], primary: t === likely })),
+          options: INVOICE_TYPES.map((t) => ({
+            id: `type:${t}`, label: INVOICE_TYPE_FULL[t] ? `${INVOICE_TYPE_LABEL[t]} (${INVOICE_TYPE_FULL[t]})` : INVOICE_TYPE_LABEL[t], hint: INVOICE_TYPE_HINT[t], primary: t === likely,
+          })),
         }],
         input: { kind: 'text', placeholder: 'B2B, B2C, Export, SEZ or Bill of Supply' },
       };
     }
     case 'company': {
-      // The customers who take this type of invoice: the latest billed first, then the rest by name.
+      const t = st.invoiceType;
+      const all = await port.customers();
+      // 2. Existing or new, asked first.
+      if (st.custMode === null || (st.custMode === 'new' && port.newCustomerForm)) {
+        return {
+          messages: [{
+            text: q(2, 'Customer', `Is this proforma for an existing customer or a new one?${all.length ? '' : ' You have no customers yet, so it is a new one.'}`),
+            options: [
+              ...(all.length ? [{ id: 'cust:existing', label: 'Existing customer', hint: 'Find them by the first four letters of the name', primary: true }] : []),
+              { id: 'cust:new', label: 'New customer', hint: port.newCustomerForm ? 'Fill in all their details on the New Customer form' : 'Their name and details, here', primary: !all.length },
+            ],
+          }],
+          input: { kind: 'text', placeholder: 'Existing or new, or type the first four letters of the name' },
+        };
+      }
+      // A new customer on the online demo: the name, then their details, here.
+      if (st.custMode === 'new' && !port.newCustomerForm) {
+        const who = t === 'b2c' ? 'buyer' : t === 'export' ? 'customer abroad' : t === 'sez' ? 'unit in the Special Economic Zone' : 'customer';
+        return {
+          messages: [{
+            text: q(2, 'New customer', `What is the new ${who}'s name, as it should print on the proforma?${t === 'b2c' || t === 'export' ? '' : ' Or paste their GST number.'}`),
+            options: [{ id: 'cust:existing', label: 'No, an existing customer' }],
+          }],
+          input: { kind: 'text', placeholder: t === 'b2c' || t === 'export' ? 'Customer name' : 'Company name or GST number' },
+        };
+      }
+      if (!all.length) {
+        return {
+          messages: [{ text: q(2, 'Customer', 'You have no customers yet: add this one as a new customer.'), options: [{ id: 'cust:new', label: 'New customer', primary: true }] }],
+          input: { kind: 'none', placeholder: '' },
+        };
+      }
+      // An existing customer: found by the first four letters of the name. Those who take this
+      // type of invoice, the latest billed first, to tap.
       const fitting = (await port.recentCustomers()).filter((r) => fits(st, r)).slice(0, 5);
       if (fitting.length < 5) {
         const shown = new Set(fitting.map((r) => r.id));
-        fitting.push(...(await port.customers()).filter((r) => fits(st, r) && !shown.has(r.id)).slice(0, 5 - fitting.length));
+        fitting.push(...all.filter((r) => fits(st, r) && !shown.has(r.id)).slice(0, 5 - fitting.length));
       }
-      const t = st.invoiceType;
-      const body = t === 'b2c' ? 'Who is this B2C proforma for? Type the buyer\'s name.'
-        : t === 'export' ? 'Which customer abroad is this export proforma for? Type the name.'
-        : t === 'sez' ? 'Which SEZ unit is this proforma for? Type the name, or paste their GST number.'
-        : t === 'bos' ? 'Which company is this bill of supply for? Type the name, or paste their GST number.'
-        : 'Which company is this B2B proforma for? Type the name, or paste their GST number.';
+      const paste = t === 'b2c' || t === 'export' ? '' : ', or paste their GST number';
       return {
         messages: [{
-          text: q(2, 'Company name', body),
-          options: fitting.map((r) => ({ id: `cust:${r.id}`, label: r.name, hint: customerHint(r) })),
+          text: q(2, 'Existing customer', `Type the first four letters of the customer's name${paste}.${fitting.length ? ' Billed lately:' : ''}`),
+          options: [
+            ...fitting.map((r) => ({ id: `cust:${r.id}`, label: r.name, hint: customerHint(r) })),
+            { id: 'cust:new', label: 'A new customer instead' },
+          ],
         }],
-        input: { kind: 'text', placeholder: t === 'b2c' || t === 'export' ? 'Customer name' : 'Company name or GSTIN' },
+        input: { kind: 'text', placeholder: 'First four letters of the name' },
       };
     }
     case 'company-pick': {
-      const ranked = rankByName(st.typed ?? '', await port.customers(), (r) => [r.name, r.legalName, r.tradeName]);
+      const all = await port.customers();
+      const typed = st.typed ?? '';
+      // The names that start with the letters typed (those who take this type of invoice first),
+      // or, for a whole name typed, the close ones.
+      const starting = st.custMode === 'existing' ? byLetters(typed, all) : [];
+      const rows = starting.length
+        ? [...starting.filter((r) => fits(st, r)), ...starting.filter((r) => !fits(st, r))].slice(0, 8)
+        : rankByName(typed, all, (r) => [r.name, r.legalName, r.tradeName]).map(({ row }) => row);
+      const more = starting.length > 8 ? ` These are 8 of the ${starting.length}: type more of the name to narrow them.` : '';
       return {
         messages: [{
-          text: `These are close to "${st.typed}" in your customers. Is it one of them?`,
+          text: starting.length
+            ? `${starting.length === 1 ? 'This customer\'s name starts' : 'These customers\' names start'} with "${typed}". Which one?${more}`
+            : `These are close to "${typed}" in your customers. Is it one of them?`,
           options: [
-            ...ranked.map(({ row }) => ({ id: `cust:${row.id}`, label: row.name, hint: customerHint(row) })),
-            { id: 'newco', label: `No, add "${st.typed}" as a new company` },
+            ...rows.map((row) => ({ id: `cust:${row.id}`, label: row.name, hint: customerHint(row) })),
+            st.custMode === 'existing' || port.newCustomerForm
+              ? { id: 'cust:new', label: 'None of these: a new customer' }
+              : { id: 'newco', label: `No, add "${typed}" as a new company` },
           ],
         }],
-        input: { kind: 'text', placeholder: 'Or type the name again' },
+        input: { kind: 'text', placeholder: 'Or type more of the name' },
       };
     }
-    case 'gstin':
+    case 'gstin': {
+      const onForm = st.custMode === 'new' && port.newCustomerForm;
       return {
         messages: [{
-          text: q(3, 'GST number', `What is ${bold(name)}'s GSTIN? I'll fill in their address from it.`),
-          // An SEZ unit always has one; a B2B buyer without one makes it B2C.
-          options: st.invoiceType === 'sez'
-            ? [{ id: 'chg:type', label: 'Not an SEZ unit: change the invoice type' }]
-            : [{ id: 'gst:none', label: st.invoiceType === 'b2b' ? 'Not registered for GST (make it B2C)' : 'Not registered for GST' }],
+          text: q(3, 'GST number', onForm
+            ? 'What is the new customer\'s GST number? Their name and address are read from it on the New Customer form.'
+            : `What is ${bold(name)}'s GST number? I'll fill in their address from it.`),
+          // A unit in a Special Economic Zone always has one; a business-to-business buyer without one makes it B2C.
+          options: [
+            ...(st.invoiceType === 'sez'
+              ? [{ id: 'chg:type', label: 'Not in a Special Economic Zone: change the invoice type' }]
+              : [{ id: 'gst:none', label: st.invoiceType === 'b2b' ? 'Not registered for GST (make it B2C, to a consumer)' : 'Not registered for GST' }]),
+            ...(onForm ? [{ id: 'cust:existing', label: 'No, an existing customer' }] : []),
+          ],
         }],
         input: { kind: 'gstin', placeholder: '15 characters, like 33AABCR1234A1Z5' },
       };
+    }
+    case 'new-customer': {
+      const g = c?.gstin ?? null;
+      return {
+        messages: [{
+          text: q(3, 'New customer', `Fill in ${g ? `the customer with GST number ${g}` : c && c.name !== NEW_ONE ? `${bold(c.name)}'s details` : 'the new customer\'s details'} on the New Customer form: it opens in a new tab${g ? ', with their name and address read from the GST number' : ''}. Save it there, and I'll carry on here with that customer.`),
+          options: [
+            { id: 'newcust:open', label: 'Open the New Customer form', href: newCustomerHref(st), primary: true },
+            { id: 'newcust:saved', label: 'I\'ve saved the customer' },
+            { id: 'cust:existing', label: 'No, an existing customer' },
+            ...(st.invoiceType === 'export' ? [{ id: 'chg:type', label: 'Not abroad: change the invoice type' }] : []),
+          ],
+        }],
+        input: { kind: 'text', placeholder: 'Or type the first four letters of the saved customer\'s name' },
+      };
+    }
     case 'country':
       return {
         messages: [{
@@ -1829,13 +2204,13 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
       }
       return {
         messages: [{
-          text: `${bold('Under the LUT or with IGST?')}  \nAn export goes under your Letter of Undertaking with no IGST, or pays IGST and claims it back.`,
+          text: `${bold('Under the Letter of Undertaking or with IGST?')}  \nAn export goes under your Letter of Undertaking (LUT) with no integrated GST (IGST), or pays IGST and claims it back.`,
           options: [
-            { id: 'tax:lut', label: 'Under the LUT, no IGST', hint: x.lutArn ? `LUT ${x.lutArn}` : undefined, primary: !x.defaultWithTax },
+            { id: 'tax:lut', label: 'Under the Letter of Undertaking, no IGST', hint: x.lutArn ? `LUT ${x.lutArn}` : undefined, primary: !x.defaultWithTax },
             { id: 'tax:igst', label: 'With IGST paid', hint: 'Claimed back as a refund', primary: x.defaultWithTax },
           ],
         }],
-        input: { kind: 'text', placeholder: 'LUT or IGST' },
+        input: { kind: 'text', placeholder: 'Letter of Undertaking or IGST' },
       };
     }
     case 'address':
@@ -1878,7 +2253,7 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
       const what = kind === 'goods' ? 'goods' : 'service';
       // Named for what it is: a service is not a product, and has no "nos" to count.
       const title = kind === 'goods' ? 'Product' : 'Service';
-      const placeholder = kind === 'goods' ? 'Product name (you can add "10 nos 5%")' : 'Service name, like "Installation charges"';
+      const placeholder = kind === 'goods' ? 'Product name (you can add "10 numbers 5%")' : 'Service name, like "Installation charges"';
       if (st.invoiceType === 'bos') {
         // A bill of supply: only what carries no GST, the most sold first.
         const popular = (await port.popularItems(kind)).filter(zeroRated);
@@ -1969,25 +2344,25 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
       return {
         messages: [{
           text: `Which unit is ${bold(d!.name ?? 'it')} sold in?`,
-          options: ['NOS', 'PCS', 'KGS', 'LTR', 'MTR', 'BOX', 'SET', 'PAC'].map((u) => ({ id: `unit:${u}`, label: u })),
+          options: ['NOS', 'PCS', 'KGS', 'LTR', 'MTR', 'BOX', 'SET', 'PAC'].map((u) => ({ id: `unit:${u}`, label: uqcWords(u) })),
         }],
-        input: { kind: 'text', placeholder: 'Unit, like PCS' },
+        input: { kind: 'text', placeholder: 'Unit, like pieces or kilograms' },
       };
     case 'new-rate':
       return {
-        messages: [{ text: `Selling rate for ${bold(d!.name ?? 'it')}, per ${d!.uqc ?? 'unit'}, before GST?` }],
+        messages: [{ text: `Selling rate for ${bold(d!.name ?? 'it')}, per ${perWord(d!.uqc)}, before GST?` }],
         input: { kind: 'number', placeholder: 'Rate in ₹, like 450' },
       };
     case 'qty': {
       const stocked = d?.kind === 'goods' && d.inStock !== null && d.inStock !== undefined;
       return {
         messages: [{
-          text: q(stocked ? '7–8' : 8, stocked ? 'Stock and quantity' : 'Quantity',
-            `How many ${d?.uqc ?? 'units'} of ${bold(d?.name ?? 'it')}?${stocked ? ` ${qtyText(d!.inStock!)} ${d!.uqc} in stock.` : ''}`),
+          text: q(8, stocked ? 'Stock and quantity' : 'Quantity',
+            `What quantity of ${bold(d?.name ?? 'it')}${unitIn(d?.uqc)}?${stocked ? ` ${units(d!.inStock!, d!.uqc)} in stock.` : ''}`),
           // A line being changed: its quantity as it was, to keep.
-          ...(d?.was ? { options: [{ id: 'qty:keep', label: `Keep ${qtyText(d.was.qty)} ${d.uqc ?? ''}`.trim(), hint: 'as it was' }] } : {}),
+          ...(d?.was ? { options: [{ id: 'qty:keep', label: `Keep ${units(d.was.qty, d.uqc)}`, hint: 'as it was' }] } : {}),
         }],
-        input: { kind: 'number', placeholder: `Quantity in ${d?.uqc ?? 'units'}` },
+        input: { kind: 'number', placeholder: `Quantity${unitIn(d?.uqc)}` },
       };
     }
     case 'discount': {
@@ -2018,6 +2393,45 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
         }],
         input: { kind: 'text', placeholder: 'Or type the next product' },
       };
+    case 'desc': {
+      const item = d?.itemId ? await port.item(d.itemId) : null;
+      const fromItems = descText(item?.description);
+      const was = d?.was && d.was.details !== undefined ? d.was.details : undefined;
+      const product = bold(d?.name ?? 'it');
+      const body = was !== undefined
+        ? (was ? `The description under ${product} now:  \n${quoteLines(was)}  \nType the new one, or keep it.` : `${product} has no description now. Type one to print under its name.`)
+        : fromItems
+          ? `What should print under ${product}? Items keeps this description:  \n${quoteLines(fromItems)}  \nUse it, or type a different one.`
+          : `What should print under ${product}: its size, model, or what the work covers? Type it, or tap ${bold('No description')}.${d?.itemId ? '' : ' It is saved with the new item in Items too.'}`;
+      return {
+        messages: [{
+          text: q(7, 'Description', body),
+          options: [
+            ...(was ? [{ id: 'desc:same', label: 'Keep it as it is', primary: true }] : []),
+            ...(fromItems && fromItems !== was ? [{ id: 'desc:items', label: 'Use the description from Items', primary: was === undefined }] : []),
+            { id: 'desc:none', label: 'No description', ...(was === null ? { hint: 'as it was' } : {}) },
+          ],
+        }],
+        input: { kind: 'longtext', placeholder: 'Description: size, model, what is included…' },
+      };
+    }
+    case 'terms': {
+      const own = c?.paymentTerms || null;
+      const options: BotOption[] = [
+        ...(st.paymentTerms ? [{ id: 'terms:same', label: 'Keep them as they are', hint: termsSaid(st.paymentTerms).slice(0, 60), primary: true }] : []),
+        ...(own && own !== st.paymentTerms ? [{ id: 'terms:customer', label: termsSaid(own), hint: `${name}'s usual terms`, primary: !st.paymentTerms }] : []),
+        ...(own === '100% advance' ? [] : [{ id: 'terms:advance', label: '100% advance', primary: !own && !st.paymentTerms }]),
+        ...PAYMENT_TERMS.filter((p) => p.value !== own).map((p) => ({ id: `terms:${p.value}`, label: p.label, ...(p.days > 0 ? { hint: `Pay within ${p.days} days` } : {}) })),
+        { id: 'terms:none', label: 'No payment terms' },
+      ];
+      return {
+        messages: [{
+          text: q(10, 'Payment terms', `What are the payment terms of this proforma? Tap one, or type your own, like "60% advance, 30% on delivery, 10% after installation".`),
+          options,
+        }],
+        input: { kind: 'text', placeholder: 'Payment terms, in your words' },
+      };
+    }
     case 'review':
       return askReview(port, st);
     case 'change':
@@ -2027,10 +2441,12 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
           options: [
             ...st.lines.flatMap((l, i) => [
               { id: `chg:line:${i}`, label: `Quantity or discount: ${l.name}` },
-              { id: `chg:rate:${i}`, label: `Rate: ${l.name}`, hint: `${inr(l.ratePaise)} / ${l.uqc}` },
+              { id: `chg:rate:${i}`, label: `Rate: ${l.name}`, hint: ratePer(l.ratePaise, l.uqc) },
+              { id: `chg:desc:${i}`, label: `Description: ${l.name}`, hint: l.details ? `${l.details.split('\n')[0].slice(0, 40)}${l.details.length > 40 ? '…' : ''}` : 'none yet' },
               { id: `chg:remove:${i}`, label: `Remove ${l.name}` },
             ]),
             { id: 'chg:add', label: 'Add another item' },
+            { id: 'chg:terms', label: 'Payment terms', hint: st.paymentTerms ? termsSaid(st.paymentTerms).slice(0, 60) : 'none' },
             { id: 'chg:customer', label: 'A different customer' },
             { id: 'chg:type', label: 'The invoice type', hint: st.invoiceType ? INVOICE_TYPE_LABEL[st.invoiceType] : undefined },
             { id: 'chg:back', label: st.editOf ? 'Nothing more: back to the proforma to save it' : 'Nothing, back to the proforma', primary: true },

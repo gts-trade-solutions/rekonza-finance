@@ -66,6 +66,8 @@ import { ownedBy } from '../own-records';
 import { lookupGstin } from '../integrations/gst/returns-service';
 import { companyLookups } from '../integrations/lookup-allowance';
 import { findEmail, whatsappDigits } from '../../ai/proforma-parse';
+import { splitLineText } from '../../print-doc';
+import { termsText } from '../../options';
 import { BotLineSchema, invoiceTypeLabel, typeOfTreatment, type BotCustomer, type BotLine, type BotPreview, type BotProforma, type BotState, type TaxPref } from '../../ai/proforma-bot';
 import { taxLabelOf, type CustomerPrices, type PortCreated, type PortCustomer, type PortInvoiced, type PortItem, type PortLookup, type PortSent, type ProformaPort } from './proforma-turn';
 
@@ -150,9 +152,9 @@ async function orderRow(ex: Executor, orgId: number, id: number) {
 /** What a proforma holds: its customer and lines, as a short hash. */
 function fingerprint(st: BotState) {
   const c = st.customer;
-  const lines = st.lines.map((l) => [l.itemId, l.itemId ? null : l.name, l.qty, l.ratePaise, l.discountPct, l.gstRatePct, l.hsnSac, l.uqc, l.taxPref ?? null, l.free ?? false]);
+  const lines = st.lines.map((l) => [l.itemId, l.itemId ? null : l.name, l.qty, l.ratePaise, l.discountPct, l.gstRatePct, l.hsnSac, l.uqc, l.taxPref ?? null, l.free ?? false, l.details ?? null]);
   return createHash('sha256').update(JSON.stringify([
-    c?.id ?? null, c?.id ? null : [c?.name, c?.gstin, c?.stateCode, c?.address, c?.country ?? null], lines, st.invoiceType, st.exportWithTax,
+    c?.id ?? null, c?.id ? null : [c?.name, c?.gstin, c?.stateCode, c?.address, c?.country ?? null], lines, st.invoiceType, st.exportWithTax, st.paymentTerms,
   ])).digest('base64url');
 }
 
@@ -196,12 +198,12 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
   const itemCache = new Map<string, PortItem[]>();
   let stockCache: Map<string, number> | null = null;
 
-  const toItem = (r: { id: number; kind: string; name: string; sku: string | null; hsn_sac: string | null; uqc: string; sale_price: unknown; gst_rate_pct: unknown; tax_pref: string | null }): PortItem => ({
+  const toItem = (r: { id: number; kind: string; name: string; sku: string | null; hsn_sac: string | null; uqc: string; sale_price: unknown; gst_rate_pct: unknown; tax_pref: string | null; description: string | null }): PortItem => ({
     id: String(r.id), kind: r.kind === 'service' ? 'service' : 'goods', name: r.name, sku: r.sku, hsnSac: r.hsn_sac,
     uqc: r.uqc, ratePaise: toPaiseFromSql(r.sale_price as string), gstRatePct: Number(r.gst_rate_pct),
-    taxPref: (r.tax_pref ?? 'taxable') as TaxPref,
+    taxPref: (r.tax_pref ?? 'taxable') as TaxPref, description: r.description,
   });
-  const itemCols = ['id', 'kind', 'name', 'sku', 'hsn_sac', 'uqc', 'sale_price', 'gst_rate_pct', 'tax_pref'] as const;
+  const itemCols = ['id', 'kind', 'name', 'sku', 'hsn_sac', 'uqc', 'sale_price', 'gst_rate_pct', 'tax_pref', 'description'] as const;
   const sellable = () => ex.selectFrom('items').select(itemCols).where('org_id', '=', orgId).where('is_archived', '=', 0)
     .where('item_type', 'in', ['sales', 'sales_and_purchases']);
 
@@ -308,6 +310,8 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       }
       const input = parseAs(ItemInput, {
         kind: l.kind, name: l.name, hsnSac: l.hsnSac, uqc: l.uqc, salePricePaise: l.ratePaise, gstRatePct: l.gstRatePct,
+        // The description asked for it, kept in Items for the next time.
+        ...(l.details ? { description: l.details } : {}),
         // Exempt, nil-rated or non-GST, as said for a bill of supply.
         ...(l.taxPref ? { taxPref: l.taxPref } : {}),
         itemType: 'sales_and_purchases',
@@ -325,14 +329,18 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       ...(c.treatment === 'overseas' && st.exportWithTax !== null ? { exportFromSource: st.exportWithTax } : {}),
       billOfSupply: st.invoiceType === 'bos',
     };
+    // The payment terms asked (question 10); '' for none. A proforma changed and not asked keeps its own.
+    const paymentTerms = st.paymentTerms === null ? undefined : st.paymentTerms.trim() || null;
     const lines = st.lines.map((l, i) => ({
       itemId: lineItemIds[i], hsnSac: l.hsnSac, qty: l.qty, uqc: l.uqc,
       ratePaise: l.ratePaise, discountPct: l.discountPct, gstRatePct: l.gstRatePct,
-      // A proforma changed keeps each line's own wording; a new one takes the item's name.
-      ...(st.editOf || l.free ? { description: l.name } : {}),
+      // The line's text: its name, and under it the description asked (lib/print-doc.ts splits
+      // the two again). A proforma changed keeps each line's own wording; a new one with no
+      // description takes the item's name.
+      ...(l.details ? { description: `${l.name}\n${l.details}` } : st.editOf || l.free ? { description: l.name } : {}),
     }));
     if (st.editOf) {
-      const so = await saveOver(trx, st, customerId, { ...taxed, lines });
+      const so = await saveOver(trx, st, customerId, { ...taxed, lines, ...(paymentTerms !== undefined ? { paymentTerms } : {}) });
       return { customerId, addedCustomer, addedItems, so };
     }
     const so = await createSalesOrder(trx, orgId, ctx.userId, {
@@ -341,6 +349,7 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       date: today,
       placeOfSupply: c.stateCode ?? undefined,
       status: 'open',
+      paymentTerms: paymentTerms ?? null,
       ...taxed,
       lines,
     });
@@ -356,7 +365,7 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
    * carried over as they are, and so is its place of supply for the same
    * customer. Its PI number, date and stage are not the edit's to touch.
    */
-  async function saveOver(trx: Trx, st: BotState, customerId: number, part: Pick<CreateSalesOrderInput, 'lines' | 'billOfSupply' | 'exportFromSource'>) {
+  async function saveOver(trx: Trx, st: BotState, customerId: number, part: Pick<CreateSalesOrderInput, 'lines' | 'billOfSupply' | 'exportFromSource' | 'paymentTerms'>) {
     const e = st.editOf!;
     if (!canEdit) throw forbidden(NO_EDIT);
     const id = Number(e.salesOrderId);
@@ -407,7 +416,7 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
 
   async function readPreview(trx: Trx, st: BotState, b: Awaited<ReturnType<typeof build>>): Promise<BotPreview> {
     const head = await trx.selectFrom('sales_orders')
-      .select(['subtotal', 'cgst', 'sgst', 'igst', 'cess', 'total', 'place_of_supply', 'supply_type', 'shipping_charge', 'adjustment', 'adjustment_label', 'bill_of_supply', 'order_date', 'proforma_date'])
+      .select(['subtotal', 'cgst', 'sgst', 'igst', 'cess', 'total', 'place_of_supply', 'supply_type', 'shipping_charge', 'adjustment', 'adjustment_label', 'bill_of_supply', 'order_date', 'proforma_date', 'payment_terms'])
       .where('id', '=', b.so.id).executeTakeFirstOrThrow();
     const lines = await trx.selectFrom('sales_order_lines')
       .select(['description', 'hsn_sac', 'qty', 'uqc', 'rate', 'discount_pct', 'gst_rate_pct', 'taxable', 'cgst', 'sgst', 'igst', 'cess', 'line_total', 'item_id'])
@@ -423,10 +432,14 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       placeOfSupply: `${head.place_of_supply} - ${stateName(head.place_of_supply)}`,
       taxLabel: taxLabelOf(supply, head.place_of_supply, Number(head.bill_of_supply) === 1),
       typeLabel: invoiceTypeLabel(Number(head.bill_of_supply) === 1 ? 'bos' : st.invoiceType ?? typeOfTreatment(c.treatment), supply),
+      paymentTerms: head.payment_terms?.trim() ? termsText(head.payment_terms.trim()) : null,
       lines: lines.map((l, i) => {
         const gross = Math.round(p(l.rate) * Number(l.qty));
+        // "Name\nDescription" as saved: the two again, as the proforma prints them.
+        const text = l.description ? splitLineText(l.description, st.lines[i]?.name) : null;
         return {
-          name: l.description ?? st.lines[i]?.name ?? '',
+          name: text?.name || st.lines[i]?.name || '',
+          details: text?.details ?? null,
           hsnSac: l.hsn_sac, qty: Number(l.qty), uqc: l.uqc ?? st.lines[i]?.uqc ?? '', ratePaise: p(l.rate),
           discountPct: Number(l.discount_pct), discountPaise: gross - p(l.taxable), taxablePaise: p(l.taxable),
           gstRatePct: Number(l.gst_rate_pct), taxPaise: p(l.cgst) + p(l.sgst) + p(l.igst) + p(l.cess), totalPaise: p(l.line_total),
@@ -552,6 +565,8 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
 
   return {
     demo: false,
+    // A new customer is filled in on the New Customer form, every detail of it, in a tab of its own.
+    newCustomerForm: true,
     today,
     orgName: org?.name ?? 'Your company',
     branchStateCode: branch.state_code,
@@ -580,7 +595,7 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
 
     async customer(id) {
       const r = await ex.selectFrom('contacts')
-        .select(['id', 'display_name', 'legal_name', 'business_trade_name', 'gstin', 'gst_treatment', 'state_code', 'country', 'billing_address', 'billing_street2', 'billing_city', 'billing_pincode', 'email', 'phone', 'mobile', 'gst_status', 'constitution', 'gst_registered_on'])
+        .select(['id', 'display_name', 'legal_name', 'business_trade_name', 'gstin', 'gst_treatment', 'state_code', 'country', 'billing_address', 'billing_street2', 'billing_city', 'billing_pincode', 'email', 'phone', 'mobile', 'gst_status', 'constitution', 'gst_registered_on', 'payment_terms'])
         .where('id', '=', Number(id)).where('org_id', '=', orgId).where('kind', 'in', ['customer', 'both']).where('is_archived', '=', 0)
         .executeTakeFirst();
       if (!r) return null;
@@ -591,6 +606,7 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
         country: r.country && /^[A-Z]{2}$/.test(r.country) ? r.country : null,
         gstStatus: r.gst_status, constitution: r.constitution,
         registeredOn: r.gst_registered_on ? String(r.gst_registered_on).slice(0, 10) : null, source: 'book',
+        ...(r.payment_terms ? { paymentTerms: r.payment_terms.slice(0, 300) } : {}),
       };
     },
 
@@ -839,7 +855,7 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       if (!r) return null;
       const pf = toProforma(r);
       if (pf.partlyInvoiced) throw conflict(`Part of ${pf.proformaNumber} is invoiced already, so it can't be changed. Delete that invoice first, or make a new proforma.`);
-      const head = await ex.selectFrom('sales_orders').select(['bill_of_supply', 'supply_type']).where('id', '=', id).where('org_id', '=', orgId).executeTakeFirstOrThrow();
+      const head = await ex.selectFrom('sales_orders').select(['bill_of_supply', 'supply_type', 'payment_terms']).where('id', '=', id).where('org_id', '=', orgId).executeTakeFirstOrThrow();
       const rows = await ex.selectFrom('sales_order_lines as l').leftJoin('items as i', 'i.id', 'l.item_id')
         .select(['l.item_id', 'l.description', 'l.hsn_sac', 'l.qty', 'l.uqc', 'l.rate', 'l.discount_pct', 'l.gst_rate_pct', 'i.kind', 'i.name', 'i.uqc as item_uqc', 'i.tax_pref'])
         .where('l.sales_order_id', '=', id).orderBy('l.line_no').execute();
@@ -850,10 +866,14 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       if (rows.length > 50) throw conflict(`${pf.proformaNumber} has ${rows.length} lines, more than the assistant takes (50). ${onOrder}`);
       const lines: BotLine[] = rows.map((l, i) => {
         const pct = Number(l.discount_pct);
+        // Its own wording, split as the proforma prints it: the item's name (a line with no item:
+        // its first line), and the text under it its description.
+        const text = splitLineText(l.description ?? l.name ?? '', l.item_id ? l.name : null);
         const line = {
           kind: l.kind === 'service' || (!l.kind && /^99/.test(l.hsn_sac ?? '')) ? 'service' as const : 'goods' as const,
           itemId: l.item_id ? String(l.item_id) : null,
-          name: (l.description ?? l.name ?? '').trim() || `Line ${i + 1}`,
+          name: text.name || `Line ${i + 1}`,
+          details: text.details,
           hsnSac: l.hsn_sac,
           uqc: l.uqc || l.item_uqc || 'NOS',
           ratePaise: toPaiseFromSql(l.rate as string),
@@ -872,7 +892,7 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       });
       const supply = head.supply_type;
       return {
-        ...pf, lines, billOfSupply: Number(head.bill_of_supply) === 1,
+        ...pf, lines, billOfSupply: Number(head.bill_of_supply) === 1, paymentTerms: head.payment_terms ?? '',
         exportWithTax: supply === 'export_with_tax' ? true : supply === 'export_lut' ? false : null,
       };
     },

@@ -61,7 +61,7 @@ export async function invoiceDetail(orgId: number, id: number) {
       'organizations.pan as org_pan', 'organizations.email as org_email',
       'organizations.phone as org_phone', 'organizations.gst_registration_type as org_registration',
       // Not required by law; what makes an invoice easy to pay.
-      'organizations.logo_file_id as org_logo_file_id', 'organizations.print_bank_account_id',
+      'organizations.logo_file_id as org_logo_file_id', 'organizations.signature_file_id as org_signature_file_id', 'organizations.print_bank_account_id',
       'organizations.upi_id as org_upi_id', 'organizations.upi_payee_name as org_upi_payee',
       'organizations.print_upi_qr as org_print_upi_qr', 'organizations.signatory_name as org_signatory', 'organizations.print_language as org_print_language', 'organizations.print_template as org_print_template',
     ])
@@ -237,6 +237,7 @@ export async function invoiceDetail(orgId: number, id: number) {
       // registration does not turn an old bill of supply into a tax invoice.
       registration: await registrationOn(db, orgId, String(inv.invoice_date).slice(0, 10)),
       logoUrl: inv.org_logo_file_id ? `/api/files/${inv.org_logo_file_id}` : null,
+      signatureUrl: inv.org_signature_file_id ? `/api/files/${inv.org_signature_file_id}` : null,
       signatoryName: inv.org_signatory,
       /** The second language the book prints invoices in, if any. */
       printLanguage: inv.org_print_language,

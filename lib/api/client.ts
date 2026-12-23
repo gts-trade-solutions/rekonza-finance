@@ -283,6 +283,8 @@ export interface InvoiceDetail {
     phone: string | null;
     registration: 'regular' | 'composition' | 'unregistered';
     logoUrl: string | null;
+    /** The signatory's signature image (Settings → PDF Templates). */
+    signatureUrl?: string | null;
     signatoryName: string | null;
     printLanguage: string | null;
     /** How the printed invoice looks (Settings → Invoice print). */
@@ -3051,11 +3053,13 @@ export interface Attachment {
 export const files = {
   list: (targetType: AttachableType, targetId: string) =>
     api.get<{ attachments: Attachment[] }>('/api/files', { targetType, targetId }),
-  upload: (targetType: AttachableType, targetId: string, file: File) => {
+  /** role: what the file is to its record — 'signature' for the organisation's signature image. */
+  upload: (targetType: AttachableType, targetId: string, file: File, role?: 'image' | 'signature') => {
     const form = new FormData();
     form.set('targetType', targetType);
     form.set('targetId', targetId);
     form.set('file', file);
+    if (role) form.set('role', role);
     return api.post<{ attachment: Attachment }>('/api/files', form);
   },
   remove: (id: string) => api.delete<{ ok: true }>(`/api/files/${id}`),
@@ -3109,6 +3113,8 @@ export interface PdfTemplateSettings {
     orgId: string; name: string; logoUrl: string | null; logoFileId: string | null;
     address: string | null; city: string | null; pincode: string | null; stateCode: string | null;
     gstin: string | null; pan: string | null; email: string | null; phone: string | null; signatoryName: string | null;
+    /** The signatory's signature image (migration 143). */
+    signatureUrl: string | null; signatureFileId: string | null;
   };
 }
 

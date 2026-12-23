@@ -549,7 +549,12 @@ export function SalesDocumentForm({ kind, editing }: {
         {isOrder && (
           <FormRowPair>
             <FormRow label="Payment Terms">
-              <Combobox options={termsOptions()} value={paymentTerms} onChange={setPaymentTerms} showAvatar={false} searchPlaceholder="Search terms" />
+              {/* A preset, or terms in the business's own words ("60% advance, 40% on delivery"). */}
+              <Combobox
+                options={[...termsOptions(), ...(paymentTerms && !termsOptions().some((o) => o.value === paymentTerms) ? [{ value: paymentTerms, label: paymentTerms }] : [])]}
+                value={paymentTerms} onChange={setPaymentTerms} showAvatar={false} searchPlaceholder="Search, or type your own terms"
+                createLabel="Use" onCreate={(q) => setPaymentTerms(q.trim().slice(0, 300))}
+              />
             </FormRow>
             <FormRow label="Delivery Method">
               <Combobox

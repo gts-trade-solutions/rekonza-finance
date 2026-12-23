@@ -18,8 +18,9 @@ import type { Executor } from '../db';
 import { asId, notFound } from '../http';
 import { toPaiseFromSql } from '../money-sql';
 import { readTemplate } from '../../print-template';
+import { termsText } from '../../options';
 import { registrationOn } from './statutory';
-import type { PrintDoc, PrintKind, PrintLine, PrintParty } from '../../print-doc';
+import type { PrintDoc, PrintKind, PrintLine, PrintParty, PrintProforma } from '../../print-doc';
 import { assertOwnedDocument } from '../own-rows';
 
 
@@ -41,7 +42,7 @@ const CHALLAN_PURPOSE: Record<string, string> = {
 
 async function sellerOf(ex: Executor, orgId: number, branchId: number, date: string) {
   const o = await ex.selectFrom('organizations')
-    .select(['name', 'legal_name', 'pan', 'email', 'phone', 'logo_file_id', 'signatory_name', 'print_language', 'print_template'])
+    .select(['name', 'legal_name', 'pan', 'email', 'phone', 'logo_file_id', 'signature_file_id', 'signatory_name', 'print_language', 'print_template'])
     .where('id', '=', orgId).executeTakeFirstOrThrow();
   const b = await ex.selectFrom('branches').select(['name', 'gstin', 'address', 'city', 'pincode', 'state_code'])
     .where('id', '=', branchId).where('org_id', '=', orgId).executeTakeFirstOrThrow();
@@ -56,10 +57,25 @@ async function sellerOf(ex: Executor, orgId: number, branchId: number, date: str
       gstin: registration === 'unregistered' ? undefined : b.gstin,
       pan: o.pan, email: o.email, phone: o.phone,
       logoUrl: o.logo_file_id ? `/api/files/${o.logo_file_id}` : null,
+      signatureUrl: o.signature_file_id ? `/api/files/${o.signature_file_id}` : null,
       signatoryName: o.signatory_name,
       printLanguage: o.print_language,
       template: readTemplate(o.print_template),
     },
+  };
+}
+
+/** The bank account the business prints on its documents (Settings → Bank, UPI and Terms on PDFs), as the invoice reads it. */
+async function printBank(ex: Executor, orgId: number): Promise<PrintProforma['bank']> {
+  const o = await ex.selectFrom('organizations').select(['print_bank_account_id', 'name', 'legal_name']).where('id', '=', orgId).executeTakeFirstOrThrow();
+  if (!o.print_bank_account_id) return null;
+  const b = await ex.selectFrom('bank_accounts').select(['bank_name', 'account_holder', 'account_number', 'ifsc', 'branch_name'])
+    .where('id', '=', o.print_bank_account_id).where('org_id', '=', orgId).executeTakeFirst();
+  // Printed only when the full number is held; four digits pay no one.
+  if (!b?.account_number) return null;
+  return {
+    bankName: b.bank_name, accountHolder: b.account_holder || o.legal_name || o.name,
+    accountNumber: b.account_number, ifsc: b.ifsc, branchName: b.branch_name,
   };
 }
 
@@ -83,18 +99,18 @@ async function partyOf(ex: Executor, orgId: number, contactId: number, label: st
 }
 
 interface TaxedLineRow {
-  description: string | null; item_name: string | null; hsn_sac: string | null; qty: string | number; uqc: string | null; rate: string;
+  description: string | null; item_name: string | null; item_sku?: string | null; hsn_sac: string | null; qty: string | number; uqc: string | null; rate: string;
   discount_pct: string | number; taxable: string; gst_rate_pct: string | number; cgst: string; sgst: string; igst: string; cess: string; line_total: string;
 }
 const taxedLine = (l: TaxedLineRow): PrintLine => ({
-  description: l.description?.trim() || l.item_name || null, hsnSac: l.hsn_sac, qty: Number(l.qty), uqc: l.uqc, ratePaise: p(l.rate),
+  description: l.description?.trim() || l.item_name || null, partNo: l.item_sku?.trim() || null, itemName: l.item_name, hsnSac: l.hsn_sac, qty: Number(l.qty), uqc: l.uqc, ratePaise: p(l.rate),
   discountPct: Number(l.discount_pct), taxablePaise: p(l.taxable), gstRatePct: Number(l.gst_rate_pct),
   cgstPaise: p(l.cgst), sgstPaise: p(l.sgst), igstPaise: p(l.igst), cessPaise: p(l.cess), totalPaise: p(l.line_total),
 });
 
 /** One line for a document that has none: a retainer, a credit against a bill. */
 const singleLine = (description: string | null, paise: number): PrintLine => ({
-  description, hsnSac: null, qty: null, uqc: null, ratePaise: null, discountPct: 0, taxablePaise: paise, gstRatePct: 0,
+  description, partNo: null, hsnSac: null, qty: null, uqc: null, ratePaise: null, discountPct: 0, taxablePaise: paise, gstRatePct: 0,
   cgstPaise: 0, sgstPaise: 0, igstPaise: 0, cessPaise: 0, totalPaise: paise,
 });
 
@@ -170,7 +186,7 @@ export async function printableDocument(
     case 'estimate': {
       const d = await ex.selectFrom('estimates').selectAll().where('id', '=', id).where('org_id', '=', orgId).executeTakeFirst();
       if (!d) throw missing();
-      const lines = await ex.selectFrom('estimate_lines as l').leftJoin('items as i', 'i.id', 'l.item_id').selectAll('l').select('i.name as item_name')
+      const lines = await ex.selectFrom('estimate_lines as l').leftJoin('items as i', 'i.id', 'l.item_id').selectAll('l').select(['i.name as item_name', 'i.sku as item_sku'])
         .where('l.estimate_id', '=', id).orderBy('l.line_no').execute();
       const date = iso(d.estimate_date)!;
       const { seller, registration } = await sellerOf(ex, orgId, d.branch_id, date);
@@ -195,7 +211,7 @@ export async function printableDocument(
     case 'sales-order': {
       const d = await ex.selectFrom('sales_orders').selectAll().where('id', '=', id).where('org_id', '=', orgId).executeTakeFirst();
       if (!d) throw missing();
-      const lines = await ex.selectFrom('sales_order_lines as l').leftJoin('items as i', 'i.id', 'l.item_id').selectAll('l').select('i.name as item_name')
+      const lines = await ex.selectFrom('sales_order_lines as l').leftJoin('items as i', 'i.id', 'l.item_id').selectAll('l').select(['i.name as item_name', 'i.sku as item_sku'])
         .where('l.sales_order_id', '=', id).orderBy('l.line_no').execute();
       const date = iso(d.order_date)!;
       const { seller, registration } = await sellerOf(ex, orgId, d.branch_id, date);
@@ -206,6 +222,7 @@ export async function printableDocument(
       if (opts.proforma) {
         if (!d.proforma_number) throw notFound('This order has no proforma invoice yet: raise one first.');
         const piDate = iso(d.proforma_date) ?? date;
+        const billOfSupply = Number(d.bill_of_supply) === 1;
         return {
           kind, id: asId(d.id), number: d.proforma_number, title: 'Proforma Invoice',
           endorsement: `Not a tax invoice. The ${Number(d.bill_of_supply) === 1 ? 'bill of supply' : 'tax invoice'} follows on delivery.`, date: piDate, status: d.status,
@@ -220,6 +237,15 @@ export async function printableDocument(
           lines: lines.map(taxedLine),
           totals: withRoundOff(withExtras(taxTotals(cols, p(d.subtotal), { cgst: p(d.cgst), sgst: p(d.sgst), igst: p(d.igst), cess: p(d.cess) }), d), p(d.total)),
           totalLabel: 'Amount payable', totalPaise: p(d.total), after: reverseChargeAfter(d, lines), allocations: null, notes: null, terms: null,
+          proforma: {
+            paymentTerms: d.payment_terms?.trim() ? termsText(d.payment_terms.trim()) : null,
+            reference: d.reference_number?.trim() || null,
+            delivery: d.delivery_method?.trim() || null,
+            supply: billOfSupply ? 'bill_of_supply'
+              : d.supply_type === 'export_lut' || d.supply_type === 'export_with_tax' || d.supply_type === 'sez' ? d.supply_type
+              : null,
+            bank: await printBank(ex, orgId),
+          },
         };
       }
       return {
@@ -243,7 +269,7 @@ export async function printableDocument(
     case 'challan': {
       const d = await ex.selectFrom('delivery_challans').selectAll().where('id', '=', id).where('org_id', '=', orgId).executeTakeFirst();
       if (!d) throw missing();
-      const lines = await ex.selectFrom('challan_lines as l').leftJoin('items as i', 'i.id', 'l.item_id').selectAll('l').select('i.name as item_name')
+      const lines = await ex.selectFrom('challan_lines as l').leftJoin('items as i', 'i.id', 'l.item_id').selectAll('l').select(['i.name as item_name', 'i.sku as item_sku'])
         .where('l.challan_id', '=', id).orderBy('l.line_no').execute();
       const date = iso(d.challan_date)!;
       const { seller } = await sellerOf(ex, orgId, d.branch_id, date);
@@ -278,7 +304,7 @@ export async function printableDocument(
           ...(order ? [{ label: 'Sales order', value: order.number }] : []),
           ...(invoiced.length ? [{ label: invoiced.length > 1 ? 'Invoices' : 'Invoice no.', value: invoiced.map((i) => i.number).join(', ') }] : []),
         ],
-        lines: lines.map((l) => singleLineWith(l.description?.trim() || l.item_name || null, l.hsn_sac, Number(l.qty), l.uqc, p(l.rate), p(l.line_total))),
+        lines: lines.map((l) => ({ ...singleLineWith(l.description?.trim() || l.item_name || null, l.hsn_sac, Number(l.qty), l.uqc, p(l.rate), p(l.line_total)), partNo: l.item_sku?.trim() || null, itemName: l.item_name })),
         ...(() => {
           // Shipping and an adjustment under the goods' value, as Zoho's challan has them.
           const extras = withExtras([], d);
@@ -293,7 +319,7 @@ export async function printableDocument(
     case 'credit-note': {
       const d = await ex.selectFrom('credit_notes').selectAll().where('id', '=', id).where('org_id', '=', orgId).executeTakeFirst();
       if (!d) throw missing();
-      const lines = await ex.selectFrom('credit_note_lines as l').leftJoin('items as i', 'i.id', 'l.item_id').selectAll('l').select('i.name as item_name')
+      const lines = await ex.selectFrom('credit_note_lines as l').leftJoin('items as i', 'i.id', 'l.item_id').selectAll('l').select(['i.name as item_name', 'i.sku as item_sku'])
         .where('l.credit_note_id', '=', id).orderBy('l.line_no').execute();
       const date = iso(d.note_date)!;
       const { seller, registration } = await sellerOf(ex, orgId, d.branch_id, date);
@@ -403,7 +429,7 @@ export async function printableDocument(
     case 'purchase-order': {
       const d = await ex.selectFrom('purchase_orders').selectAll().where('id', '=', id).where('org_id', '=', orgId).executeTakeFirst();
       if (!d) throw missing();
-      const lines = await ex.selectFrom('purchase_order_lines as l').leftJoin('items as i', 'i.id', 'l.item_id').selectAll('l').select('i.name as item_name')
+      const lines = await ex.selectFrom('purchase_order_lines as l').leftJoin('items as i', 'i.id', 'l.item_id').selectAll('l').select(['i.name as item_name', 'i.sku as item_sku'])
         .where('l.purchase_order_id', '=', id).orderBy('l.line_no').execute();
       const date = iso(d.order_date)!;
       const { seller, registration } = await sellerOf(ex, orgId, d.branch_id, date);
@@ -455,7 +481,7 @@ export async function printableDocument(
     case 'bill': {
       const d = await ex.selectFrom('bills').selectAll().where('id', '=', id).where('org_id', '=', orgId).executeTakeFirst();
       if (!d) throw missing();
-      const lines = await ex.selectFrom('bill_lines as l').leftJoin('items as i', 'i.id', 'l.item_id').selectAll('l').select('i.name as item_name')
+      const lines = await ex.selectFrom('bill_lines as l').leftJoin('items as i', 'i.id', 'l.item_id').selectAll('l').select(['i.name as item_name', 'i.sku as item_sku'])
         .where('l.bill_id', '=', id).orderBy('l.line_no').execute();
       const date = iso(d.bill_date)!;
       const { seller, registration } = await sellerOf(ex, orgId, d.branch_id, date);

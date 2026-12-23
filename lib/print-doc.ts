@@ -56,7 +56,12 @@ export interface PrintParty {
 }
 
 export interface PrintLine {
+  /** "Name", or "Name\nDetail line …": the item's name, then its description (splitLineText). */
   description: string | null;
+  /** The item's part number (its SKU), where the line is a catalogue item. */
+  partNo?: string | null;
+  /** The catalogue item's name, where the line is one (splitLineText). */
+  itemName?: string | null;
   hsnSac: string | null;
   qty: number | null;
   uqc: string | null;
@@ -89,6 +94,8 @@ export interface PrintDoc {
     tradeName: string | null;
     pan: string | null;
     logoUrl: string | null;
+    /** The authorised signatory's signature, as an image (Settings → PDF Templates, migration 143). */
+    signatureUrl: string | null;
     signatoryName: string | null;
     printLanguage: string | null;
     template: PrintTemplate;
@@ -111,4 +118,42 @@ export interface PrintDoc {
   allocations: { label: string; rows: { number: string; date: string | null; paise: number }[] } | null;
   notes: string | null;
   terms: string | null;
+  /** A sales order printed as its proforma invoice: what the client's boxed format prints besides the rest. */
+  proforma?: PrintProforma;
+}
+
+export interface PrintProforma {
+  /** "Mode/Terms of Payment": a preset as Zoho words it ("Net 30"), or the business's own words. */
+  paymentTerms: string | null;
+  /** "REF:": the order's reference number. */
+  reference: string | null;
+  /** "Delivery :": the order's delivery method. */
+  delivery: string | null;
+  /** What it supplies, when not a plain sale in India: 'bill_of_supply', 'export_lut', 'export_with_tax', 'sez'. */
+  supply: 'bill_of_supply' | 'export_lut' | 'export_with_tax' | 'sez' | null;
+  /** The bank account chosen to print (organizations.print_bank_account_id). */
+  bank: { bankName: string | null; accountHolder: string | null; accountNumber: string; ifsc: string | null; branchName: string | null } | null;
+}
+
+/**
+ * A line's text as saved: "Name", or "Name\nDetail 1\nDetail 2". The first
+ * line is the item's name; the lines after it are its description. Text with
+ * no newline is the name alone.
+ *
+ * Given the catalogue item's name, a text that does not start with it is the
+ * item's own description (what picking an item fills in): the item's name
+ * heads the line and the whole text goes under it, as the invoice has always
+ * printed it.
+ */
+export function splitLineText(text: string | null | undefined, itemName?: string | null): { name: string; details: string | null } {
+  const item = itemName?.trim() || '';
+  const lines = (text ?? '').replace(/\r\n?/g, '\n').split('\n').map((l) => l.trim());
+  const first = lines.findIndex(Boolean);
+  if (first < 0) return { name: item, details: null };
+  const name = lines[first];
+  if (item && name.toLowerCase() !== item.toLowerCase()) {
+    return { name: item, details: lines.slice(first).filter(Boolean).join('\n') };
+  }
+  const details = lines.slice(first + 1).filter(Boolean).join('\n');
+  return { name: item || name, details: details || null };
 }

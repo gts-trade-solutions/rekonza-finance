@@ -48,8 +48,14 @@ export const POST = route(async ({ orgId, user, role, req }) => {
     const a = await attachFile(trx, orgId, user.userId, {
       type: q.targetType, targetId: q.targetId, filename: file.name, bytes,
     });
-    // The company logo is a single file; a new one replaces the old.
-    if (q.targetType === 'organization') {
+    // The company logo is a single file; a new one replaces the old. So is the
+    // signatory's signature, sent with role 'signature' (migration 143): an image.
+    if (q.targetType === 'organization' && form.get('role') === 'signature') {
+      if (!/^image\/(?:png|jpeg|webp)$/i.test(a.contentType)) throw badRequest('A signature is a PNG, JPEG or WebP image.');
+      // Up to 1 MB: what the customer's shared copy carries inside the page (inlineOrgImages).
+      if (bytes.length > 1024 * 1024) throw badRequest('A signature image is up to 1 MB: a scan of about 300 × 80 pixels is plenty.');
+      await trx.updateTable('organizations').set({ signature_file_id: Number(a.id) }).where('id', '=', orgId).execute();
+    } else if (q.targetType === 'organization') {
       await trx.updateTable('organizations').set({ logo_file_id: Number(a.id) }).where('id', '=', orgId).execute();
     }
     // An item's picture, likewise: sent as its image, and an image it must be.

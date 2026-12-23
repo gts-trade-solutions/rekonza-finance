@@ -97,6 +97,17 @@ export function invoiceFormatOf(supplyType: string, supplyKind: string): Invoice
   return supplyKind === 'service' ? 'services' : 'goods';
 }
 
+/**
+ * How a sales order's proforma invoice prints: the business's own boxed
+ * format (components/print/proforma-sheet.tsx), or the Sales Order template.
+ */
+export const PROFORMA_FORMATS = ['boxed', 'template'] as const;
+export type ProformaFormat = (typeof PROFORMA_FORMATS)[number];
+
+export const PROFORMA_FORMAT_LABEL: Record<ProformaFormat, string> = {
+  boxed: 'the boxed proforma format', template: 'the Sales Order template',
+};
+
 export interface PrintTemplate {
   /** The default for any document without one of its own. */
   layout: TemplateKey;
@@ -113,10 +124,13 @@ export interface PrintTemplate {
   byFormat: Partial<Record<InvoiceFormat, TemplateKey>>;
   /** Each invoice format's title, where the business renamed it (Zoho's "Document Title"). */
   titles: Partial<Record<InvoiceFormat, string>>;
+  /** What a proforma invoice prints in: the boxed proforma format (the default), or the Sales Order template. */
+  proformaFormat: ProformaFormat;
 }
 
 export const DEFAULT_TEMPLATE: PrintTemplate = {
   layout: 'standard', accent: null, showLogo: true, showSignature: true, footer: null, byDoc: {}, added: {}, byFormat: {}, titles: {},
+  proformaFormat: 'boxed',
 };
 
 /** The layouts before the gallery: the old classic sheet reads best as Standard. */
@@ -161,6 +175,8 @@ export function readTemplate(v: unknown): PrintTemplate {
     added,
     byFormat,
     titles,
+    // Anything but the template reads as the boxed format, the default.
+    proformaFormat: raw.proformaFormat === 'template' ? 'template' : 'boxed',
   };
 }
 

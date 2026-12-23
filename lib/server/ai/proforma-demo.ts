@@ -32,6 +32,7 @@ import { gstinFacts } from '../integrations/party-lookup';
 import type { GstTreatment, Paise } from '../../types';
 import { invoiceTypeLabel, typeOfTreatment, type BotCustomer, type BotLine, type BotPreview, type BotProforma } from '../../ai/proforma-bot';
 import { indiaToday } from '../services/held-journals';
+import { termsText } from '../../options';
 import { taxLabelOf, type CustomerPrices, type PortHsn, type PortItem, type PortLookup, type ProformaPort, type ProformaTax } from './proforma-turn';
 import recordingJson from './proforma-demo.json';
 
@@ -53,6 +54,8 @@ export interface ProformaDemoRecording {
   proformas?: (BotProforma & { lines: BotLine[] } & ProformaTax & {
     /** Whether the book would let it be changed, and the demo can show it as the book would (recorded). */
     editable?: boolean;
+    /** Its payment terms as saved ('' for none), for changing it on the demo. */
+    paymentTerms?: string;
   })[];
   /** Sample GST records, for showing the address fill in from a GSTIN. */
   samples: Record<string, PortLookup>;
@@ -112,8 +115,9 @@ export function demoPort(recording: ProformaDemoRecording = rec): ProformaPort {
       placeOfSupply: `${pos} - ${stateName(pos)}`,
       taxLabel: taxLabelOf(supplyType, pos, bos),
       typeLabel: invoiceTypeLabel(bos ? 'bos' : st.invoiceType ?? typeOfTreatment(c.treatment), supplyType),
+      paymentTerms: st.paymentTerms?.trim() ? termsText(st.paymentTerms.trim()) : null,
       lines: lines.map(({ l, t, gross }) => ({
-        name: l.name, hsnSac: l.hsnSac, qty: l.qty, uqc: l.uqc, ratePaise: l.ratePaise, discountPct: l.discountPct,
+        name: l.name, details: l.details ?? null, hsnSac: l.hsnSac, qty: l.qty, uqc: l.uqc, ratePaise: l.ratePaise, discountPct: l.discountPct,
         discountPaise: gross - t.taxable, taxablePaise: t.taxable, gstRatePct: l.gstRatePct, taxPaise: t.total - t.taxable,
         totalPaise: t.total, isNew: !l.itemId && !l.free,
       })),
@@ -127,6 +131,8 @@ export function demoPort(recording: ProformaDemoRecording = rec): ProformaPort {
 
   return {
     demo: true,
+    // Nothing is saved on the demo: a new customer's details are asked here, not on the form.
+    newCustomerForm: false,
     today,
     orgName: recording.orgName,
     branchStateCode: recording.branchStateCode,

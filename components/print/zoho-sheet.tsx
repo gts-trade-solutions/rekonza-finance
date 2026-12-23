@@ -91,6 +91,8 @@ export interface SheetModel {
   irn: ReactNode;
   qr: string | null;
   signatory: string | null;
+  /** The signatory's signature, as an image (Settings → PDF Templates), printed in the signature block. */
+  signatureUrl?: string | null;
   footer: string | null;
   /** The code column's heading: "HSN" on a goods invoice, "SAC" on a service one; "HSN/SAC" when mixed. */
   hsnLabel?: string;
@@ -550,17 +552,31 @@ function Closing({ labelStyle, className, termsBold = false }: { labelStyle?: CS
   );
 }
 
+/** The signature image, where the business uploaded one. */
+function SignatureImage({ className }: { className?: string }) {
+  const { m } = useSheet();
+  if (!m.signatureUrl) return null;
+  return (
+    // eslint-disable-next-line @next/next/no-img-element -- printed as-is; next/image adds nothing on paper
+    <img src={m.signatureUrl} alt={`Signature for ${m.seller.name}`} className={cn('max-h-[40px] max-w-[150px] object-contain', className)} data-slot="sheet-signature-image" />
+  );
+}
+
 function Signature({ className, forSeller = false }: { className?: string; forSeller?: boolean }) {
   const { m, t } = useSheet();
   if (!t.showSignature) return null;
   return (
     <div className={cn('mt-10', className)} data-slot="sheet-signature">
       {forSeller && <p className="text-center">For {m.seller.name}</p>}
-      {forSeller && <div className="h-12" />}
+      {forSeller && <div className="flex h-12 items-end justify-center"><SignatureImage /></div>}
       {m.signatory && <p className={forSeller ? 'text-center font-medium' : 'font-medium'}>{m.signatory}</p>}
       <p className={forSeller ? 'text-center' : 'flex items-end gap-2'}>
         <L t="Authorized Signature" />
-        {!forSeller && <span className="inline-block w-40 border-b" style={{ borderColor: '#9b9b9b' }} />}
+        {!forSeller && (
+          <span className={cn('w-40 border-b', m.signatureUrl ? 'inline-flex items-end justify-center pb-[2px]' : 'inline-block')} style={{ borderColor: '#9b9b9b' }}>
+            <SignatureImage />
+          </span>
+        )}
       </p>
     </div>
   );
@@ -786,6 +802,7 @@ function Spreadsheet() {
             {t.showSignature && (
               <div className="flex min-h-[110px] flex-col justify-between p-2 text-center" data-slot="sheet-signature">
                 <p>For {m.seller.name}</p>
+                <div className="flex justify-center"><SignatureImage /></div>
                 <div>
                   {m.signatory && <p className="font-medium">{m.signatory}</p>}
                   <p><L t="Authorized Signature" /></p>

@@ -207,7 +207,7 @@ export function ambiguousDiscount(text: string): number | null {
   return n > 50 && n <= 100 ? n : null;
 }
 
-const UNIT_WORDS = 'nos|no|pcs|pc|pieces|piece|units|unit|qty|kg|kgs|kilo|kilos|g|gm|gms|grams|ltr|ltrs|litre|litres|l|mtr|mtrs|metre|metres|m|box|boxes|set|sets|pairs|pair|pack|packs|bags|bag|rolls|roll|hours|hrs|hour|days|day|months|month|sqft|sq ft|tonnes|tons|ton|mt|dozen|doz';
+const UNIT_WORDS = 'numbers|number|nos|no|pcs|pc|pieces|piece|units|unit|qty|kg|kgs|kilo|kilos|g|gm|gms|grams|ltr|ltrs|litre|litres|l|mtr|mtrs|metre|metres|m|box|boxes|set|sets|pairs|pair|pack|packs|bags|bag|rolls|roll|hours|hrs|hour|days|day|months|month|sqft|sq ft|tonnes|tons|ton|mt|dozen|doz';
 
 const NUM = '\\d[\\d,]*(?:\\.\\d+)?';
 const MONEY = '(?:₹|rs\\.?|inr)';

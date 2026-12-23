@@ -40,8 +40,12 @@ import { z } from 'zod';
 
 export const BOT_STEPS = [
   'type', 'company', 'company-pick', 'gstin', 'country', 'address', 'address-text', 'state', 'export-tax',
+  // A new customer, filled in on the New Customer form in a tab of its own: waited for here.
+  'new-customer',
   'kind', 'product', 'product-pick', 'new-hsn', 'new-gst', 'new-unit', 'new-rate',
-  'qty', 'discount', 'more', 'review', 'change', 'send', 'email', 'phone', 'done',
+  // The description printed under the product's name; the payment terms of the proforma.
+  'desc',
+  'qty', 'discount', 'more', 'terms', 'review', 'change', 'send', 'email', 'phone', 'done',
   // A proforma turned into the tax invoice.
   'inv-pick', 'inv-review', 'inv-send', 'inv-email', 'inv-phone', 'inv-done',
   // A proforma made already, changed: which one, and why when the company asks a reason for each change.
@@ -71,12 +75,16 @@ export type InvoiceType = (typeof INVOICE_TYPES)[number];
 export const INVOICE_TYPE_LABEL: Record<InvoiceType, string> = {
   b2b: 'B2B', b2c: 'B2C', export: 'Export', sez: 'SEZ', bos: 'Bill of Supply',
 };
+/** The short forms written out, beside them on the buttons (the client reads no short forms). */
+export const INVOICE_TYPE_FULL: Record<InvoiceType, string | null> = {
+  b2b: 'Business to business', b2c: 'Business to consumer', export: null, sez: 'Special Economic Zone', bos: null,
+};
 export const INVOICE_TYPE_HINT: Record<InvoiceType, string> = {
-  b2b: 'To a registered business, with its GSTIN',
-  b2c: 'To a buyer with no GSTIN',
-  export: 'Outside India: under the LUT or with IGST',
-  sez: 'To an SEZ unit, without IGST',
-  bos: 'Exempt or nil-rated goods: no GST',
+  b2b: 'To a business registered for GST, with its GST number',
+  b2c: 'To a buyer with no GST number',
+  export: 'Outside India: under the Letter of Undertaking, or with integrated GST paid',
+  sez: 'To a unit in a Special Economic Zone, with no integrated GST',
+  bos: 'Exempt or nil-rated goods and services: no GST',
 };
 
 /**
@@ -125,6 +133,8 @@ export const BotCustomerSchema = z.object({
   registeredOn: s(10),
   /** Where the details came from: the book, the GST system, a lookup service, the number alone, or typed. */
   source: z.enum(['book', 'gst-system', 'lookup-service', 'number', 'typed']),
+  /** Their usual payment terms, as the customer's page keeps them: a preset (net_30) or in words. */
+  paymentTerms: s(300).optional(),
 });
 export type BotCustomer = z.infer<typeof BotCustomerSchema>;
 
@@ -147,6 +157,11 @@ export const BotLineSchema = z.object({
   taxPref: z.enum(TAX_PREFS).optional(),
   /** A line with no item, as a proforma being changed has it (typed on the order form): kept as text, not added to Items. */
   free: z.boolean().optional(),
+  /**
+   * The description printed under the name (null: none). The line saves its text as
+   * "Name\nDescription" (lib/print-doc.ts splits it back for the prints).
+   */
+  details: s(780).optional(),
 });
 export type BotLine = z.infer<typeof BotLineSchema>;
 
@@ -154,7 +169,7 @@ export type BotLine = z.infer<typeof BotLineSchema>;
 export const BotDraftSchema = BotLineSchema.partial().extend({
   kind: z.enum(['goods', 'service']),
   /** A line being changed: its quantity and discount before, offered to keep. */
-  was: z.object({ qty: z.number().positive().max(1e9), discountPct: z.number().min(0).max(100), discountLabel: s(40) }).optional(),
+  was: z.object({ qty: z.number().positive().max(1e9), discountPct: z.number().min(0).max(100), discountLabel: s(40), details: s(780).optional() }).optional(),
 });
 export type BotDraft = z.infer<typeof BotDraftSchema>;
 
@@ -200,10 +215,15 @@ export const BotStateSchema = z.object({
       lines: z.array(BotLineSchema).max(50),
       invoiceType: z.enum(INVOICE_TYPES).nullable(),
       exportWithTax: z.boolean().nullable(),
+      paymentTerms: s(300).default(null),
     }),
   }).nullable().default(null),
   /** Why it is being changed, when the company keeps a reason for every change (Settings → Controls). */
   reason: s(500).default(null),
+  /** Question 2: an existing customer (found by the first letters of their name) or a new one (the New Customer form). */
+  custMode: z.enum(['existing', 'new']).nullable().default(null),
+  /** The proforma's payment terms: a preset code (net_30) or the business's own words. Null: not asked yet. */
+  paymentTerms: s(300).default(null),
   /** How many times this conversation has saved changes to its proforma: a send after each is its own. */
   revision: z.number().int().min(0).max(1000).default(0),
   /** The proforma being turned into the tax invoice. */
@@ -242,10 +262,14 @@ export interface BotOption {
   /** A second, quieter line: a GSTIN and city, a price, a stock figure. */
   hint?: string;
   primary?: boolean;
+  /** A page to open in a new tab instead of an answer (the New Customer form). */
+  href?: string;
 }
 
 export interface BotPreviewLine {
   name: string;
+  /** The description printed under the name. */
+  details?: string | null;
   hsnSac: string | null;
   qty: number;
   uqc: string;
@@ -269,6 +293,8 @@ export interface BotPreview {
   /** The type of invoice: "B2B", "Export under LUT", "Bill of Supply" … */
   typeLabel?: string;
   lines: BotPreviewLine[];
+  /** The payment terms, as the proforma prints them ("Net 30", or the business's own words); null for none. */
+  paymentTerms?: string | null;
   subtotalPaise: number;
   cgstPaise: number;
   sgstPaise: number;
@@ -346,7 +372,8 @@ export interface BotMessage {
   links?: BotLink[];
 }
 
-export type BotInputKind = 'text' | 'number' | 'gstin' | 'email' | 'phone' | 'none';
+/** longtext: several lines (a description), with Enter for a new line. */
+export type BotInputKind = 'text' | 'longtext' | 'number' | 'gstin' | 'email' | 'phone' | 'none';
 
 export interface BotTurn {
   state: BotState;
@@ -357,13 +384,21 @@ export interface BotTurn {
   demo: boolean;
 }
 
+/**
+ * The New Customer form, opened from the assistant (?from=proforma&ref=<state.key>), says on
+ * this BroadcastChannel when it saves the customer; the conversation with that key carries on
+ * with them (components/ai/proforma-bot.tsx, components/contacts/contact-form.tsx).
+ */
+export const PROFORMA_CHANNEL = 'rekonza-proforma';
+export type ProformaChannelMessage = { type: 'customer-saved'; ref: string; customerId: string; name: string };
+
 /** The questions in the client's words, numbered as the screen shows progress. */
 export const QUESTION_OF: Partial<Record<BotStep, number>> = {
-  type: 1, company: 2, 'company-pick': 2, gstin: 3, country: 3, address: 4, 'address-text': 4, state: 4, 'export-tax': 4,
-  kind: 5, product: 6, 'product-pick': 6, 'new-hsn': 6, 'new-gst': 6, 'new-unit': 6, 'new-rate': 6,
-  qty: 8, discount: 9, more: 9, review: 10, change: 10, send: 10, email: 10, phone: 10, done: 10,
+  type: 1, company: 2, 'company-pick': 2, gstin: 3, country: 3, 'new-customer': 3, address: 4, 'address-text': 4, state: 4, 'export-tax': 4,
+  kind: 5, product: 6, 'product-pick': 6, 'new-hsn': 6, 'new-gst': 6, 'new-unit': 6, 'new-rate': 6, desc: 7,
+  qty: 8, discount: 9, more: 9, terms: 10, review: 11, change: 11, send: 12, email: 12, phone: 12, done: 12,
 };
-export const QUESTION_COUNT = 10;
+export const QUESTION_COUNT = 12;
 
 /** The type of invoice as the proforma and its invoice show it: an export says how its IGST goes. */
 export function invoiceTypeLabel(type: InvoiceType | null, supplyType?: string | null): string {

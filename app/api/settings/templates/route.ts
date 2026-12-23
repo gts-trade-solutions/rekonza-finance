@@ -2,7 +2,10 @@ import { z } from 'zod';
 import { db, transaction } from '@/lib/server/db';
 import { route, body } from '@/lib/server/http';
 import { logAudit, auditMeta } from '@/lib/server/audit';
-import { formatTitle, INVOICE_FORMAT_LABEL, INVOICE_FORMATS, layoutForInvoice, readTemplate, templateInfo, TEMPLATE_DOCS, TEMPLATE_KEYS, type TemplateDoc, type TemplateKey } from '@/lib/print-template';
+import {
+  formatTitle, INVOICE_FORMAT_LABEL, INVOICE_FORMATS, layoutForInvoice, PROFORMA_FORMAT_LABEL, PROFORMA_FORMATS, readTemplate, templateInfo,
+  TEMPLATE_DOCS, TEMPLATE_KEYS, type TemplateDoc, type TemplateKey,
+} from '@/lib/print-template';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Settings → PDF Templates, as in Zoho Books: which of the twelve templates
@@ -17,7 +20,7 @@ import { formatTitle, INVOICE_FORMAT_LABEL, INVOICE_FORMATS, layoutForInvoice, r
 export const GET = route(
   async ({ orgId, branchId }) => {
     const org = await db.selectFrom('organizations')
-      .select(['name', 'legal_name', 'pan', 'email', 'phone', 'logo_file_id', 'print_template', 'signatory_name'])
+      .select(['name', 'legal_name', 'pan', 'email', 'phone', 'logo_file_id', 'signature_file_id', 'print_template', 'signatory_name'])
       .where('id', '=', orgId).executeTakeFirstOrThrow();
     // The branch the user works at, or the head office: whichever prints on their documents.
     const branch = await db.selectFrom('branches').select(['gstin', 'address', 'city', 'pincode', 'state_code'])
@@ -41,6 +44,8 @@ export const GET = route(
         email: org.email,
         phone: org.phone,
         signatoryName: org.signatory_name,
+        signatureUrl: org.signature_file_id ? `/api/files/${org.signature_file_id}` : null,
+        signatureFileId: org.signature_file_id ? String(org.signature_file_id) : null,
       },
     };
   },
@@ -60,6 +65,8 @@ const TemplateInput = z.object({
   // Goods, services and export invoices: each format's template and title.
   byFormat: z.partialRecord(z.enum(INVOICE_FORMATS), Key).default({}),
   titles: z.partialRecord(z.enum(INVOICE_FORMATS), z.string().trim().max(60)).default({}),
+  // A sales order's proforma invoice: the client's boxed format, or the Sales Order template.
+  proformaFormat: z.enum(PROFORMA_FORMATS).default('boxed'),
 });
 
 export const PUT = route(
@@ -85,6 +92,7 @@ export const PUT = route(
     if (old.showLogo !== next.showLogo) changes.push(next.showLogo ? 'logo on' : 'logo off');
     if (old.showSignature !== next.showSignature) changes.push(next.showSignature ? 'signature on' : 'signature off');
     if (old.footer !== next.footer) changes.push('footer line');
+    if (old.proformaFormat !== next.proformaFormat) changes.push(`proforma invoices: ${PROFORMA_FORMAT_LABEL[old.proformaFormat]} → ${PROFORMA_FORMAT_LABEL[next.proformaFormat]}`);
 
     await transaction(async (trx) => {
       await trx.updateTable('organizations').set({ print_template: JSON.stringify(next) }).where('id', '=', orgId).execute();

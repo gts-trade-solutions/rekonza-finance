@@ -24,6 +24,12 @@ import { EMAIL_KINDS, listTemplates, renderEmail, saveTemplate } from '../../lib
 import { wipeOrganizations } from '../../lib/server/seed/wipe';
 import { GET as shareGet } from '../../app/api/share/[token]/route';
 import { GET as portalDocGet } from '../../app/api/portal/[token]/document/[kind]/[id]/route';
+import { raiseProforma } from '../../lib/server/services/order-stages';
+import { attachFile, inlineOrgImages, removeAttachment } from '../../lib/server/files/attachments';
+import { DiskStore, setFileStore } from '../../lib/server/files/store';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 const gstinFor = (orgId: number) => `33AABCP${String(orgId % 10_000).padStart(4, '0')}P1Z4`;
 
@@ -58,6 +64,8 @@ async function withBook(fn: (trx: Trx, b: Book) => Promise<void>) {
 }
 
 const line = (rupees: number, gst = 18) => [{ description: 'Steel rods', qty: 2, ratePaise: rupees * 100, gstRatePct: gst }];
+/** The first bytes of a PNG: enough for the attachment's sniffing. */
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 const json = async (r: Response) => ({ status: r.status, body: await r.json() as Record<string, unknown> });
 
 test('each of the ten documents prints from what is stored: title, number, party, lines, tax and totals', async () => {
@@ -261,6 +269,81 @@ test('emailed, a document opens from its link and from the portal; a draft quote
   } finally {
     setMailTransport(null);
     if (orgId) await wipeOrganizations(db, [orgId]);
+  }
+});
+
+// The client's boxed proforma format (components/print/proforma-sheet.tsx) reads these off the order.
+test('a proforma carries its terms of payment, reference, delivery, supply, bank, part numbers and the signature', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'rekonza-proforma-'));
+  setFileStore(new DiskStore(dir));
+  try {
+    await withBook(async (trx, b) => {
+      const { orgId, branchId, customer, bankId, acc } = b;
+      const item = Number((await trx.insertInto('items').values({
+        org_id: orgId, kind: 'service', name: 'Market survey', sku: 'SRV-001', uqc: 'NOS', hsn_sac: '998371',
+        sale_price: '55000.0000', purchase_price: '0.0000', gst_rate_pct: 18, sale_account_id: acc[CODE.SALES],
+      } as never).executeTakeFirstOrThrow()).insertId);
+      const so = await createSalesOrder(trx, orgId, null, {
+        branchId, customerId: customer, date: '2026-12-20',
+        lines: [
+          { itemId: item, description: 'Market survey\nSite visits in 3 cities\nReport in PDF', qty: 1, ratePaise: 55_000_00, gstRatePct: 18 },
+          { description: 'Travel', qty: 2, ratePaise: 1_000_00, gstRatePct: 18 },
+        ],
+      });
+      await trx.updateTable('sales_orders').set({ payment_terms: 'net_30', reference_number: 'As per mail communication', delivery_method: 'In PDF format with our logo' })
+        .where('id', '=', so.id).execute();
+      await raiseProforma(trx, orgId, so.id, '2026-12-23');
+
+      // No bank chosen to print, no signature yet.
+      let pi = await printableDocument(trx, orgId, 'sales-order', so.id, { proforma: true });
+      assert.ok(pi.proforma, 'the proforma has its own block');
+      assert.equal(pi.proforma.paymentTerms, 'Net 30', 'a preset code reads as Zoho words it');
+      assert.equal(pi.proforma.reference, 'As per mail communication');
+      assert.equal(pi.proforma.delivery, 'In PDF format with our logo');
+      assert.equal(pi.proforma.supply, null, 'a plain sale in Tamil Nadu');
+      assert.equal(pi.proforma.bank, null);
+      assert.equal(pi.seller.signatureUrl, null);
+      assert.equal(pi.lines[0].partNo, 'SRV-001', 'the item’s SKU is its part number');
+      assert.equal(pi.lines[0].itemName, 'Market survey');
+      assert.equal(pi.lines[0].description, 'Market survey\nSite visits in 3 cities\nReport in PDF');
+      assert.equal(pi.lines[1].partNo, null, 'a line with no item has no part number');
+      assert.equal(pi.date, '2026-12-23');
+
+      // Free-text terms, the bank to print, and the signature image.
+      const sig = await attachFile(trx, orgId, null, { type: 'organization', targetId: orgId, filename: 'sign.png', bytes: PNG });
+      await trx.updateTable('organizations').set({ print_bank_account_id: bankId, signature_file_id: Number(sig.id) }).where('id', '=', orgId).execute();
+      await trx.updateTable('bank_accounts').set({ ifsc: 'HDFC0001234', branch_name: 'Anna Nagar', account_holder: null }).where('id', '=', bankId).execute();
+      await trx.updateTable('sales_orders').set({ payment_terms: '50% advance, rest on delivery', supply_type: 'export_lut' }).where('id', '=', so.id).execute();
+      pi = await printableDocument(trx, orgId, 'sales-order', so.id, { proforma: true });
+      assert.equal(pi.proforma?.paymentTerms, '50% advance, rest on delivery', 'the business’s own words, as written');
+      assert.equal(pi.proforma?.supply, 'export_lut');
+      assert.deepEqual(pi.proforma?.bank, { bankName: 'HDFC', accountHolder: 'Print Co', accountNumber: '50100012345678', ifsc: 'HDFC0001234', branchName: 'Anna Nagar' });
+      assert.equal(pi.seller.signatureUrl, `/api/files/${sig.id}`);
+
+      // The plain sales order has no proforma block, and its part numbers print too.
+      const plain = await printableDocument(trx, orgId, 'sales-order', so.id);
+      assert.equal(plain.proforma, undefined);
+      assert.equal(plain.lines[0].partNo, 'SRV-001');
+      assert.equal(plain.seller.signatureUrl, `/api/files/${sig.id}`, 'every document knows the signature');
+
+      // From a link or the portal, the signature travels inside the document.
+      const outside = await inlineOrgImages(trx, orgId, pi.seller);
+      assert.equal(outside.signatureUrl, `data:image/png;base64,${PNG.toString('base64')}`);
+      assert.equal(outside.logoUrl, null);
+      assert.equal((await inlineOrgImages(trx, orgId, { logoUrl: '/api/files/99999999' })).logoUrl, null, 'a file that is not there prints without it');
+
+      // A bill of supply, and the signature taken off.
+      await trx.updateTable('sales_orders').set({ bill_of_supply: 1, supply_type: 'intra' }).where('id', '=', so.id).execute();
+      pi = await printableDocument(trx, orgId, 'sales-order', so.id, { proforma: true });
+      assert.equal(pi.proforma?.supply, 'bill_of_supply');
+      assert.equal(pi.taxColumns, 'none');
+      await removeAttachment(trx, orgId, null, Number(sig.id));
+      const org = await trx.selectFrom('organizations').select(['signature_file_id', 'logo_file_id']).where('id', '=', orgId).executeTakeFirstOrThrow();
+      assert.equal(org.signature_file_id, null, 'removing the file takes the signature off');
+      assert.equal((await printableDocument(trx, orgId, 'sales-order', so.id, { proforma: true })).seller.signatureUrl, null);
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

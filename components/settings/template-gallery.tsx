@@ -113,7 +113,7 @@ export function sampleModel(b: PdfTemplateSettings['business'], doc: TemplateDoc
       words: foreignWords(total, 'USD'),
       notes: 'Thanks for your business.',
       terms: 'Payment by wire transfer within 45 days of the bill of lading.',
-      payment: null, extra: null, irn: null, qr: null, signatory: b.signatoryName, footer: null,
+      payment: null, extra: null, irn: null, qr: null, signatory: b.signatoryName, signatureUrl: b.signatureUrl ?? null, footer: null,
     };
   }
   return {
@@ -149,7 +149,7 @@ export function sampleModel(b: PdfTemplateSettings['business'], doc: TemplateDoc
     words: zohoWords(total),
     notes: 'Thanks for your business.',
     terms: 'Your company\'s Terms and Conditions will be displayed here. You can add it in the Invoice Preferences page under Settings.',
-    payment: null, extra: null, irn: null, qr: null, signatory: b.signatoryName, footer: null,
+    payment: null, extra: null, irn: null, qr: null, signatory: b.signatoryName, signatureUrl: b.signatureUrl ?? null, footer: null,
   };
 }
 

@@ -18,9 +18,10 @@ import { cn } from '@/lib/utils';
 import { isPrintLanguage, PRINT_LANGUAGES, type PrintLanguage } from '@/lib/print-languages';
 import { printPage } from '@/lib/output-guard';
 import { useDocumentTitle } from '@/lib/use-document-title';
-import type { PrintDoc, PrintKind, PrintParty } from '@/lib/print-doc';
+import { splitLineText, type PrintDoc, type PrintKind, type PrintParty } from '@/lib/print-doc';
 import { layoutFor } from '@/lib/print-template';
 import { addressLines, placeName, SheetLang, taxRows, zohoWords, ZohoSheet, type Ribbon, type SheetModel, type SheetParty } from '@/components/print/zoho-sheet';
+import { ProformaSheet } from '@/components/print/proforma-sheet';
 
 /** Where each kind is listed: the way back from its printed copy. */
 export const LIST_PATH: Record<PrintKind, string> = {
@@ -164,8 +165,10 @@ export function documentModel(doc: PrintDoc, copyLabel: string | null): SheetMod
     date: day(doc.date),
     taxColumns: doc.taxColumns,
     stateTax,
+    // "Name\nDetail …": the item's name, and its description under it.
     lines: doc.lines.map((l) => ({
-      name: l.description ?? '—', description: null, hsn: l.hsnSac, qty: l.qty, unit: l.uqc, ratePaise: l.ratePaise,
+      ...(() => { const t = splitLineText(l.description, l.itemName); return { name: t.name || '—', description: t.details }; })(),
+      hsn: l.hsnSac, qty: l.qty, unit: l.uqc, ratePaise: l.ratePaise,
       discountPct: l.discountPct, taxablePaise: l.taxablePaise, gstRatePct: l.gstRatePct, cgstPaise: l.cgstPaise,
       sgstPaise: l.sgstPaise, igstPaise: l.igstPaise, cessPaise: l.cessPaise, amountPaise: l.totalPaise,
     })),
@@ -189,6 +192,7 @@ export function documentModel(doc: PrintDoc, copyLabel: string | null): SheetMod
     irn: null,
     qr: null,
     signatory: doc.seller.signatoryName,
+    signatureUrl: doc.seller.signatureUrl ?? null,
     footer: doc.seller.template.footer,
   };
 }
@@ -224,6 +228,14 @@ function Allocations({ doc }: { doc: PrintDoc }) {
 /** One copy of the document. Exported for printing several at once. */
 export function DocumentSheet({ doc, copyLabel, last, ribbon }: { doc: PrintDoc; copyLabel: string | null; last: boolean; ribbon?: Ribbon | null }) {
   const t = doc.seller.template;
+  // A proforma invoice prints in the business's boxed format unless Settings → PDF Templates says the Sales Order template.
+  if (doc.proforma && t.proformaFormat !== 'template') {
+    return (
+      <div data-slot="printed-document" data-kind={doc.kind} className={cn(!last && 'break-after-page')}>
+        <ProformaSheet doc={doc} />
+      </div>
+    );
+  }
   return (
     <div data-slot="printed-document" data-kind={doc.kind} className={cn(!last && 'break-after-page')}>
       <ZohoSheet model={documentModel(doc, copyLabel)} template={t} layout={layoutFor(t, doc.kind)} ribbon={ribbon} last />

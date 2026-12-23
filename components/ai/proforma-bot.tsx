@@ -3,7 +3,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // The proforma assistant: a conversation that ends in a proforma invoice.
 //
-// It asks the client's ten questions one at a time (lib/ai/proforma-bot.ts),
+// It asks the client's questions one at a time (lib/ai/proforma-bot.ts),
 // with a button for each likely answer, and takes typed answers too. The
 // server reads each answer and asks the next question (POST /api/ai/proforma);
 // this screen holds the conversation, shows the cards — the customer the
@@ -13,6 +13,10 @@
 // It is used in the corner assistant, on the assistant's page and from the
 // sales order list, and it spends no AI credits. The same conversation turns
 // a proforma into the tax invoice: which proforma, the invoice, then send.
+//
+// A new customer is filled in on the New Customer form, in a tab of its own;
+// the form says on a BroadcastChannel when it saves, and the conversation
+// carries on with that customer. Units show in words, never their codes.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import Link from 'next/link';
@@ -23,9 +27,11 @@ import {
 import { Button } from '@/components/ui/button';
 import { api, ApiError } from '@/lib/api/client';
 import { formatINR } from '@/lib/money';
+import { uqcWords } from '@/lib/tax/uqc';
 import { cn } from '@/lib/utils';
 import {
-  INVOICE_STEP_COUNT, INVOICE_STEP_OF, QUESTION_COUNT, QUESTION_OF, isFinalStep, isInvoiceStep, type BotAnswer, type BotCard, type BotMessage, type BotTurn,
+  INVOICE_STEP_COUNT, INVOICE_STEP_OF, PROFORMA_CHANNEL, QUESTION_COUNT, QUESTION_OF, isFinalStep, isInvoiceStep,
+  type BotAnswer, type BotCard, type BotMessage, type BotTurn, type ProformaChannelMessage,
 } from '@/lib/ai/proforma-bot';
 import { Markdown } from './markdown';
 
@@ -40,6 +46,14 @@ interface Step {
 }
 
 const qty = (n: number) => (Number.isInteger(n) ? n.toLocaleString('en-IN') : n.toLocaleString('en-IN', { maximumFractionDigits: 3 }));
+/** "4 Numbers", "1 Set": a quantity with its unit in words. */
+const qtyUnit = (n: number, uqc: string) => `${qty(n)} ${uqcWords(uqc, n)}`.trim();
+/** "per set", "per metre"; a count, or no unit: "per unit". */
+const perUnit = (uqc: string) => {
+  const w = uqcWords(uqc, 1);
+  return `per ${!w || /^(nos|numbers?)$/i.test(uqc.trim()) ? 'unit' : w.toLowerCase()}`;
+};
+
 const dmy = (iso: string) => iso.slice(0, 10).split('-').reverse().join('/');
 
 export function ProformaBot({
@@ -68,7 +82,7 @@ export function ProformaBot({
   const nextId = useRef(1);
   const turnRef = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLInputElement & HTMLTextAreaElement>(null);
   const started = useRef(false);
   // Read when a turn comes back, so the latest one is called.
   const finished = useRef(onFinished);
@@ -128,6 +142,35 @@ export function ProformaBot({
     setInput('');
     void answer({ text }, text);
   };
+
+  // The New Customer form, saved in its own tab for this conversation: carried on with that customer,
+  // while question 2 is still open (waiting on the form, or a name typed meanwhile). One saved during
+  // a turn is taken up when the turn is over.
+  const latest = useRef({ turn, answer, busy });
+  latest.current = { turn, answer, busy };
+  const savedOnForm = useRef<ProformaChannelMessage | null>(null);
+  const takeSaved = useCallback(() => {
+    const m = savedOnForm.current;
+    const { turn: t, answer: say, busy: working } = latest.current;
+    if (!m || working || !t) return;
+    savedOnForm.current = null;
+    if (t.state.key !== m.ref || !['new-customer', 'company', 'company-pick'].includes(t.state.step)) return;
+    void say({ choice: `cust:${m.customerId}` }, `Saved ${m.name} on the New Customer form`);
+  }, []);
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const ch = new BroadcastChannel(PROFORMA_CHANNEL);
+    ch.onmessage = (ev: MessageEvent<ProformaChannelMessage>) => {
+      const m = ev.data;
+      if (!m || m.type !== 'customer-saved' || typeof m.ref !== 'string' || !/^\d+$/.test(String(m.customerId))) return;
+      savedOnForm.current = m;
+      takeSaved();
+    };
+    return () => ch.close();
+  }, [takeSaved]);
+  useEffect(() => {
+    if (!busy) takeSaved();
+  }, [busy, turn, takeSaved]);
 
   /** One answer back: the conversation as it stood before it, asking that question again. */
   const back = () => {
@@ -234,20 +277,42 @@ export function ProformaBot({
             }}
             className="flex items-center gap-2 rounded-md border bg-background px-3 py-1.5 focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/25"
           >
-            <input
-              ref={inputRef}
-              value={input}
-              onChange={(e) => setInput(turn.input.kind === 'gstin' ? e.target.value.toUpperCase() : e.target.value)}
-              placeholder={turn.input.placeholder}
-              type={turn.input.kind === 'email' ? 'email' : turn.input.kind === 'phone' ? 'tel' : 'text'}
-              inputMode={turn.input.kind === 'number' ? 'decimal' : turn.input.kind === 'phone' ? 'tel' : undefined}
-              maxLength={turn.input.kind === 'gstin' ? 40 : 500}
-              autoComplete="off"
-              className="h-7 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
-              aria-label="Your answer"
-              data-slot="proforma-input"
-              disabled={busy}
-            />
+            {turn.input.kind === 'longtext' ? (
+              // A description: several lines. Enter starts a new line; Ctrl+Enter or the arrow sends it.
+              <textarea
+                ref={inputRef}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                    e.preventDefault();
+                    submit();
+                  }
+                }}
+                placeholder={`${turn.input.placeholder} (Ctrl+Enter sends)`}
+                rows={3}
+                maxLength={780}
+                className="min-h-16 min-w-0 flex-1 resize-y bg-transparent py-1 text-sm outline-none placeholder:text-muted-foreground"
+                aria-label="Your answer"
+                data-slot="proforma-input"
+                disabled={busy}
+              />
+            ) : (
+              <input
+                ref={inputRef}
+                value={input}
+                onChange={(e) => setInput(turn.input.kind === 'gstin' ? e.target.value.toUpperCase() : e.target.value)}
+                placeholder={turn.input.placeholder}
+                type={turn.input.kind === 'email' ? 'email' : turn.input.kind === 'phone' ? 'tel' : 'text'}
+                inputMode={turn.input.kind === 'number' ? 'decimal' : turn.input.kind === 'phone' ? 'tel' : undefined}
+                maxLength={turn.input.kind === 'gstin' ? 40 : 500}
+                autoComplete="off"
+                className="h-7 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+                aria-label="Your answer"
+                data-slot="proforma-input"
+                disabled={busy}
+              />
+            )}
             <Button type="submit" size="icon-sm" disabled={!input.trim() || busy} aria-label="Send the answer" data-slot="proforma-send">
               <ArrowUp className="size-4" />
             </Button>
@@ -318,22 +383,30 @@ function BotBubble({ msg, live, onPick }: { msg: BotMessage; live: boolean; onPi
         )}
         {msg.options && msg.options.length > 0 && (
           <div className="flex flex-wrap gap-1.5" data-slot="proforma-options">
-            {msg.options.map((o) => (
-              <button
-                key={o.id}
-                type="button"
-                disabled={!live}
-                onClick={() => onPick(o.id, o.label)}
-                data-option={o.id}
-                className={cn(
-                  'max-w-full rounded-md border px-2.5 py-1.5 text-left text-[13px] leading-snug transition-colors disabled:cursor-default disabled:opacity-50',
-                  o.primary ? 'border-primary bg-primary text-primary-foreground hover:bg-primary/90' : 'bg-background hover:border-primary/40 hover:bg-accent/40',
-                )}
-              >
-                <span className="block">{o.label}</span>
-                {o.hint && <span className={cn('block text-[11px]', o.primary ? 'text-primary-foreground/80' : 'text-muted-foreground')}>{o.hint}</span>}
-              </button>
-            ))}
+            {msg.options.map((o) => {
+              const look = cn(
+                'max-w-full rounded-md border px-2.5 py-1.5 text-left text-[13px] leading-snug transition-colors disabled:cursor-default disabled:opacity-50',
+                o.primary ? 'border-primary bg-primary text-primary-foreground hover:bg-primary/90' : 'bg-background hover:border-primary/40 hover:bg-accent/40',
+              );
+              const body = (
+                <>
+                  <span className="flex items-center gap-1">{o.href && <ExternalLink className="size-3.5 shrink-0" />}{o.label}</span>
+                  {o.hint && <span className={cn('block text-[11px]', o.primary ? 'text-primary-foreground/80' : 'text-muted-foreground')}>{o.hint}</span>}
+                </>
+              );
+              // A page to open (the New Customer form), in a tab of its own so this conversation stays.
+              return o.href && o.href.startsWith('/') && !o.href.startsWith('//') ? (
+                live ? (
+                  <a key={o.id} href={o.href} target="_blank" rel="noopener" data-option={o.id} className={look}>{body}</a>
+                ) : (
+                  <span key={o.id} data-option={o.id} className={cn(look, 'cursor-default opacity-50')}>{body}</span>
+                )
+              ) : (
+                <button key={o.id} type="button" disabled={!live} onClick={() => onPick(o.id, o.label)} data-option={o.id} className={look}>
+                  {body}
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
@@ -350,7 +423,7 @@ function Card({ card }: { card: BotCard }) {
           <p className="font-semibold">{c.legalName && c.legalName !== c.name ? c.legalName : c.name}</p>
           {c.tradeName && c.tradeName !== c.name && c.tradeName !== c.legalName && <p className="text-xs text-muted-foreground">Trade name {c.tradeName}</p>}
           <dl className="mt-1.5 grid grid-cols-[5.5rem_1fr] gap-x-2 gap-y-0.5 text-xs">
-            <dt className="text-muted-foreground">GSTIN</dt>
+            <dt className="text-muted-foreground">GST number</dt>
             <dd className="font-mono">{c.gstin ?? 'Not registered'}</dd>
             <dt className="text-muted-foreground">Address</dt>
             <dd>{[c.address, [c.city, c.pincode].filter(Boolean).join(' ')].filter(Boolean).join(', ') || '—'}</dd>
@@ -374,12 +447,12 @@ function Card({ card }: { card: BotCard }) {
           <Package className="size-5 shrink-0 text-primary" />
           <div className="min-w-0 flex-1">
             <p>
-              <span className={cn('text-base font-semibold tabular-nums', card.onHand <= 0 && 'text-destructive')}>{qty(card.onHand)} {card.uqc}</span>{' '}
+              <span className={cn('text-base font-semibold tabular-nums', card.onHand <= 0 && 'text-destructive')}>{qtyUnit(card.onHand, card.uqc)}</span>{' '}
               <span className="text-muted-foreground">in stock</span>
             </p>
             <p className="text-xs text-muted-foreground">
               {card.onOrders > 0 ? `${qty(card.onOrders)} on open orders · ${free >= 0 ? `${qty(free)} free` : `${qty(-free)} short`} · ` : ''}
-              {formatINR(card.ratePaise)} / {card.uqc}
+              {formatINR(card.ratePaise)} {perUnit(card.uqc)}
             </p>
           </div>
         </div>
@@ -403,16 +476,17 @@ function Card({ card }: { card: BotCard }) {
             </div>
             <p className="font-semibold">{p.customerName}</p>
             <p className="text-xs text-muted-foreground">
-              {p.gstin ? `GSTIN ${p.gstin} · ` : ''}Place of supply {p.placeOfSupply} · {p.taxLabel}
+              {p.gstin ? `GST number ${p.gstin} · ` : ''}Place of supply {p.placeOfSupply} · {p.taxLabel}
             </p>
             {p.address && <p className="text-xs text-muted-foreground">{p.address}</p>}
+            {p.paymentTerms && <p className="text-xs" data-slot="proforma-terms"><span className="text-muted-foreground">Payment terms:</span> {p.paymentTerms}</p>}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b text-left text-muted-foreground">
                   <th className="px-3 py-1.5 font-medium">Item</th>
-                  <th className="px-2 py-1.5 text-right font-medium">Qty</th>
+                  <th className="px-2 py-1.5 text-right font-medium">Quantity</th>
                   <th className="px-2 py-1.5 text-right font-medium">Rate</th>
                   <th className="px-3 py-1.5 text-right font-medium">Amount</th>
                 </tr>
@@ -423,11 +497,12 @@ function Card({ card }: { card: BotCard }) {
                     <td className="px-3 py-1.5">
                       <span className="font-medium">{l.name}</span>
                       {l.isNew && <span className="ml-1 rounded bg-primary/10 px-1 text-[10px] text-primary">new</span>}
+                      {l.details && <span className="block whitespace-pre-line text-[11px]" data-slot="proforma-line-details">{l.details}</span>}
                       <span className="block text-[11px] text-muted-foreground">
                         {l.hsnSac ? `HSN/SAC ${l.hsnSac} · ` : ''}GST {l.gstRatePct}%{l.discountPaise ? ` · less ${formatINR(l.discountPaise)} (${l.discountPct}%)` : ''}
                       </span>
                     </td>
-                    <td className="px-2 py-1.5 text-right tabular-nums">{qty(l.qty)} {l.uqc}</td>
+                    <td className="px-2 py-1.5 text-right tabular-nums">{qtyUnit(l.qty, l.uqc)}</td>
                     <td className="px-2 py-1.5 text-right tabular-nums">{formatINR(l.ratePaise)}</td>
                     <td className="px-3 py-1.5 text-right tabular-nums">{formatINR(l.taxablePaise)}</td>
                   </tr>
