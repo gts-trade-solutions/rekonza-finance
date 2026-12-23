@@ -163,6 +163,8 @@ export function SalesDocumentForm({ kind, editing }: {
   const [adjustmentLabel, setAdjustmentLabel] = useState(ed?.adjustmentLabel ?? 'Adjustment');
   // "This transaction is applicable for reverse charge" (quotes and orders).
   const [reverseCharge, setReverseCharge] = useState(!!ed?.reverseCharge);
+  // A sales order as a bill of supply (exempt, nil-rated or non-GST goods): its invoice is one too.
+  const [billOfSupply, setBillOfSupply] = useState(!!ed?.billOfSupply);
   // "Create a retainer invoice for this quote automatically", and its per cent.
   const [retainerOn, setRetainerOn] = useState(false);
   const [retainerPct, setRetainerPct] = useState('50');
@@ -383,7 +385,7 @@ export function SalesDocumentForm({ kind, editing }: {
           ...(ed ? {} : { status: mode === 'draft' ? 'draft' : 'sent', retainerPct: retainerOn ? Number(retainerPct) : null }),
         }
       : isOrder
-        ? { ...common, expectedShipDate: expectedShipDate || null, paymentTerms, deliveryMethod: deliveryMethod || null, salespersonId: salespersonId || null, lines: taxedLines, reverseCharge, ...(ed ? {} : { status: mode === 'draft' ? 'draft' : 'open' }) }
+        ? { ...common, expectedShipDate: expectedShipDate || null, paymentTerms, deliveryMethod: deliveryMethod || null, salespersonId: salespersonId || null, lines: taxedLines, reverseCharge, billOfSupply, ...(ed ? {} : { status: mode === 'draft' ? 'draft' : 'open' }) }
         : isChallan
           ? { ...common, challanType, lines: kept.map((l) => ({ itemId: l.itemId, description: l.description || null, hsnSac: l.hsnSac || undefined, qty: l.qty, uqc: l.uqc || undefined, ratePaise: l.ratePaise })), ...(ed ? {} : { status: 'draft' }) }
           // A credit note: Save as Draft posts nothing; Save as Open (and Save on an open one) posts.
@@ -580,8 +582,16 @@ export function SalesDocumentForm({ kind, editing }: {
         {(isQuote || isOrder) && (
           <FormRow label="">
             <label className="flex items-center gap-2 text-[13px]" data-slot="reverse-charge">
-              <Checkbox checked={reverseCharge} onCheckedChange={(v) => setReverseCharge(v === true)} />
+              <Checkbox checked={reverseCharge} onCheckedChange={(v) => { setReverseCharge(v === true); if (v === true) setBillOfSupply(false); }} />
               This transaction is applicable for reverse charge
+            </label>
+          </FormRow>
+        )}
+        {isOrder && (
+          <FormRow label="">
+            <label className="flex items-center gap-2 text-[13px]" data-slot="bill-of-supply">
+              <Checkbox checked={billOfSupply} onCheckedChange={(v) => { setBillOfSupply(v === true); if (v === true) setReverseCharge(false); }} />
+              This is a bill of supply (exempt goods, no GST)
             </label>
           </FormRow>
         )}

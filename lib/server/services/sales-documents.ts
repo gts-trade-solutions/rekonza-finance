@@ -343,6 +343,11 @@ export interface CreateSalesOrderInput extends BaseDocInput {
   status?: 'draft' | 'open';
   /** "This transaction is applicable for reverse charge": the buyer pays the GST. */
   reverseCharge?: boolean;
+  /**
+   * A bill of supply: exempt, nil-rated or non-GST lines only, no tax. Its
+   * invoice is a bill of supply too. Left out on an edit, the order keeps what it was.
+   */
+  billOfSupply?: boolean;
 }
 
 /**
@@ -363,8 +368,20 @@ export async function createSalesOrder(
 ): Promise<CreatedDocument> {
   await checkPeople(trx, orgId, input);
   const ctx = await partyContext(trx, orgId, input.branchId, input.customerId, input.placeOfSupply, input.date, { fromSource: input.exportFromSource });
+  // An edit that does not say keeps the order's bill of supply as it was.
+  const billOfSupply = input.billOfSupply ?? (opts.replace
+    ? Number((await trx.selectFrom('sales_orders').select('bill_of_supply').where('id', '=', opts.replace.id).where('org_id', '=', orgId).executeTakeFirst())?.bill_of_supply ?? 0) === 1
+    : false);
+  if (billOfSupply && input.reverseCharge) throw badRequest('A bill of supply carries no tax, so it cannot be under reverse charge.');
   const costed = await reverseCharged(trx, orgId, input.customerId, ctx.supplyType,
     await costLines(trx, orgId, ctx.supplyType, input.lines, 'sale_price', input.date), input.reverseCharge);
+  // As on the invoice it becomes (services/sales.ts): a registered business's bill of supply has no taxed line.
+  if (billOfSupply && ctx.supplyType !== 'nil_or_exempt' && costed.lines.some((c) => c.gstRatePct > 0)) {
+    throw badRequest('A bill of supply carries no tax: every line must be exempt, nil-rated or non-GST (0%). Make it a tax invoice for taxable goods.');
+  }
+  // Nor cess, which a 0% line takes from its HSN code (Settings → HSN and SAC codes).
+  const cessed = billOfSupply && ctx.supplyType !== 'nil_or_exempt' ? costed.lines.findIndex((c) => c.cessRatePct > 0) : -1;
+  if (cessed >= 0) throw badRequest(`A bill of supply carries no tax, and line ${cessed + 1}'s HSN code ${costed.lines[cessed].hsnSac ?? ''} carries cess. Make it a tax invoice.`);
   const extras = extrasOf(input);
   const { rounded } = roundToRupee(costed.tax.taxablePaise + totalTaxPaise(costed.tax) + extras.shipping + extras.adjustment);
 
@@ -395,6 +412,7 @@ export async function createSalesOrder(
       ...zohoFields(input),
       ...extras.values,
       reverse_charge: input.reverseCharge ? 1 : 0,
+      bill_of_supply: billOfSupply ? 1 : 0,
       salesperson_id: input.salespersonId ?? null,
       payment_terms: input.paymentTerms ?? null,
       delivery_method: input.deliveryMethod?.trim() || null,

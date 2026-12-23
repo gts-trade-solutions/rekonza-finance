@@ -353,6 +353,9 @@ export async function createInvoice(
   if (input.billOfSupply && registration === 'regular' && costed.lines.some((c) => c.gstRatePct > 0)) {
     throw badRequest('A bill of supply carries no tax: every line must be exempt, nil-rated or non-GST (0%). Raise a tax invoice for taxable goods.');
   }
+  // Nor cess, which a 0% line takes from its HSN code (Settings → HSN and SAC codes).
+  const cessed = input.billOfSupply && registration === 'regular' ? costed.lines.findIndex((c) => c.cessRatePct > 0) : -1;
+  if (cessed >= 0) throw badRequest(`A bill of supply carries no tax, and line ${cessed + 1}'s HSN code ${costed.lines[cessed].hsnSac ?? ''} carries cess. Raise a tax invoice.`);
   if (input.reverseCharge) {
     if (input.billOfSupply) throw badRequest('A bill of supply carries no tax, so it cannot be under reverse charge.');
     const problem = reverseChargeProblem({ buyerGstin: customer.gstin, supplyType });

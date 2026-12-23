@@ -446,7 +446,7 @@ function Welcome({ status, onAsk, disabled, onProforma, onInvoice }: { status: A
           <span>
             <span className="block text-sm font-semibold">Make a proforma invoice</span>
             <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
-              Nine quick questions: the company, its GSTIN (the address fills in), goods or service, the product and its stock, quantity, discount, then email or WhatsApp. No credits used.
+              Ten quick questions: the invoice type (B2B, B2C, export, SEZ or bill of supply), the company, its GSTIN (the address fills in), goods or service, the product and its stock, quantity, discount, then email or WhatsApp. No credits used.
             </span>
           </span>
         </button>

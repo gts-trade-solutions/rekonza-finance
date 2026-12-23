@@ -20,15 +20,16 @@ import 'server-only';
 // the address fill in.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { computeLineTax, resolveSupplyType, stateName, stateTaxLabel, sumTax, totalTaxPaise } from '../../tax/gst';
+import { computeLineTax, exportPaysIgstByDefault, isExportSupply, lutGap, resolveSupplyType, stateName, sumTax, totalTaxPaise, type ExportProfile } from '../../tax/gst';
+import { badRequest } from '../http';
 import { roundToRupee } from '../../money';
 import type { HsnDigits } from '../../tax/hsn';
 import { searchHsnMaster } from '../../tax/hsn-master';
 import { gstinFacts } from '../integrations/party-lookup';
 import type { GstTreatment, Paise } from '../../types';
-import type { BotCustomer, BotLine, BotPreview, BotProforma } from '../../ai/proforma-bot';
+import { invoiceTypeLabel, typeOfTreatment, type BotCustomer, type BotLine, type BotPreview, type BotProforma } from '../../ai/proforma-bot';
 import { indiaToday } from '../services/held-journals';
-import type { CustomerPrices, PortHsn, PortItem, PortLookup, ProformaPort } from './proforma-turn';
+import { taxLabelOf, type CustomerPrices, type PortHsn, type PortItem, type PortLookup, type ProformaPort, type ProformaTax } from './proforma-turn';
 import recordingJson from './proforma-demo.json';
 
 export interface ProformaDemoRecording {
@@ -46,11 +47,13 @@ export interface ProformaDemoRecording {
   /** The last numbers used, so the demo's proforma (and its invoice and challan) read as the next ones. */
   lastNumbers: { so: string | null; pi: string | null; inv?: string | null; dc?: string | null };
   /** The sample company's proformas still to invoice, with their lines, for turning one into the invoice. */
-  proformas?: (BotProforma & { lines: BotLine[] })[];
+  proformas?: (BotProforma & { lines: BotLine[] } & ProformaTax)[];
   /** Sample GST records, for showing the address fill in from a GSTIN. */
   samples: Record<string, PortLookup>;
   /** The customers' price lists, by customer id (only those who have one). */
   terms?: Record<string, CustomerPrices>;
+  /** The sample company's LUT and what its exports take (Settings → Organisation). */
+  exports?: ExportProfile;
 }
 
 const rec = recordingJson as unknown as ProformaDemoRecording;
@@ -64,13 +67,24 @@ function nextNumber(last: string | null, fallback: string) {
 export function demoPort(recording: ProformaDemoRecording = rec): ProformaPort {
   const byId = new Map(recording.customers.map((c) => [c.id!, c]));
   const items = recording.items;
-  const short = (c: BotCustomer) => ({ id: c.id!, name: c.name, legalName: c.legalName, tradeName: c.tradeName, gstin: c.gstin, city: c.city, stateCode: c.stateCode });
+  const short = (c: BotCustomer) => ({ id: c.id!, name: c.name, legalName: c.legalName, tradeName: c.tradeName, gstin: c.gstin, city: c.city, stateCode: c.stateCode, treatment: c.treatment });
   const today = indiaToday();
+  const exportProfile = recording.exports ?? null;
+  const gap = lutGap(exportProfile, today);
 
   function preview(st: Parameters<ProformaPort['preview']>[0]): BotPreview {
     const c = st.customer!;
     const pos = c.stateCode ?? recording.branchStateCode;
-    const supplyType = resolveSupplyType({ branchStateCode: recording.branchStateCode, placeOfSupply: pos, customerTreatment: c.treatment as GstTreatment });
+    // As the save refuses it (services/sales-documents.ts): a bill of supply has no taxed line.
+    const bos = st.invoiceType === 'bos';
+    if (bos && st.lines.some((l) => l.gstRatePct > 0)) {
+      throw badRequest('A bill of supply carries no tax: every line must be exempt, nil-rated or non-GST (0%). Make it a tax invoice for taxable goods.');
+    }
+    // An export pays IGST as chosen, or by default; under the LUT only while one is in force.
+    const exportWithTax = isExportSupply(c.treatment, pos)
+      ? (st.exportWithTax === null ? exportPaysIgstByDefault(exportProfile, today) : st.exportWithTax || !!gap)
+      : undefined;
+    const supplyType = resolveSupplyType({ branchStateCode: recording.branchStateCode, placeOfSupply: pos, customerTreatment: c.treatment as GstTreatment, exportWithTax });
     const lines = st.lines.map((l) => {
       const t = computeLineTax({ ratePaise: l.ratePaise as Paise, qty: l.qty, discountPct: l.discountPct, gstRatePct: l.gstRatePct, supplyType });
       const gross = Math.round(l.ratePaise * l.qty);
@@ -83,7 +97,8 @@ export function demoPort(recording: ProformaDemoRecording = rec): ProformaPort {
       gstin: c.gstin,
       address: [c.address, [c.city, c.pincode].filter(Boolean).join(' ')].filter(Boolean).join(', ') || null,
       placeOfSupply: `${pos} - ${stateName(pos)}`,
-      taxLabel: supplyType === 'intra' ? `CGST + ${stateTaxLabel(pos)}` : supplyType === 'inter' || supplyType === 'export_with_tax' ? 'IGST' : 'No GST',
+      taxLabel: taxLabelOf(supplyType, pos, bos),
+      typeLabel: invoiceTypeLabel(bos ? 'bos' : st.invoiceType ?? typeOfTreatment(c.treatment), supplyType),
       lines: lines.map(({ l, t, gross }) => ({
         name: l.name, hsnSac: l.hsnSac, qty: l.qty, uqc: l.uqc, ratePaise: l.ratePaise, discountPct: l.discountPct,
         discountPaise: gross - t.taxable, taxablePaise: t.taxable, gstRatePct: l.gstRatePct, taxPaise: t.total - t.taxable,
@@ -102,11 +117,12 @@ export function demoPort(recording: ProformaDemoRecording = rec): ProformaPort {
     branchStateCode: recording.branchStateCode,
     hsnDigits: recording.hsnDigits,
     mailReady: false,
+    exports: { lutArn: exportProfile?.lutArn ?? null, lutGap: gap, defaultWithTax: exportPaysIgstByDefault(exportProfile, today) },
     async customers() {
       return recording.customers.map(short);
     },
     async recentCustomers() {
-      return recording.recent.map((id) => byId.get(id)).filter((c): c is BotCustomer => !!c).map(short).slice(0, 5);
+      return recording.recent.map((id) => byId.get(id)).filter((c): c is BotCustomer => !!c).map(short);
     },
     async customer(id) {
       const c = byId.get(id);
@@ -185,9 +201,10 @@ export function demoPort(recording: ProformaDemoRecording = rec): ProformaPort {
     },
     async invoicePreview(st) {
       const goods = st.lines.some((l) => l.kind === 'goods');
+      const p = preview(st);
       return {
-        ...preview(st),
-        title: 'Tax invoice',
+        ...p,
+        title: st.invoiceType === 'bos' ? 'Bill of supply' : 'Tax invoice',
         dueDate: null,
         adds: [],
         notes: [

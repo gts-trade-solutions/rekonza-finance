@@ -142,6 +142,16 @@ function reverseChargeAfter(d: { reverse_charge?: unknown; supply_type: string }
   return owed ? [{ label: 'Tax payable on reverse charge', paise: owed }] : [];
 }
 
+/** What a sales order supplies, when it is not a plain sale in India: an export, to an SEZ, a bill of supply. */
+const supplyFact = (supplyType: string, billOfSupply: boolean) => {
+  const value = billOfSupply ? 'Bill of supply: exempt, nil-rated or non-GST'
+    : supplyType === 'export_lut' ? 'Export under LUT, without IGST'
+    : supplyType === 'export_with_tax' ? 'Export, with IGST paid'
+    : supplyType === 'sez' ? 'To an SEZ unit, without IGST'
+    : null;
+  return value ? [{ label: 'Supply', value }] : [];
+};
+
 /** Zoho's "Reference#" among the facts beside the parties, when one was given. */
 const refFact = (r: string | null) => (r ? [{ label: 'Reference#', value: r }] : []);
 
@@ -190,19 +200,21 @@ export async function printableDocument(
       const date = iso(d.order_date)!;
       const { seller, registration } = await sellerOf(ex, orgId, d.branch_id, date);
       const { party, shipTo } = await partyOf(ex, orgId, d.customer_id, 'Bill to');
-      const cols = taxColumns(registration, d.supply_type, p(d.igst));
+      // A bill of supply has no tax columns, as its invoice has none.
+      const cols = Number(d.bill_of_supply) === 1 ? 'none' : taxColumns(registration, d.supply_type, p(d.igst));
       // The proforma: the order priced for the customer to pay against or approve. Not a tax invoice.
       if (opts.proforma) {
         if (!d.proforma_number) throw notFound('This order has no proforma invoice yet: raise one first.');
         const piDate = iso(d.proforma_date) ?? date;
         return {
           kind, id: asId(d.id), number: d.proforma_number, title: 'Proforma Invoice',
-          endorsement: 'Not a tax invoice. The tax invoice follows on delivery.', date: piDate, status: d.status,
+          endorsement: `Not a tax invoice. The ${Number(d.bill_of_supply) === 1 ? 'bill of supply' : 'tax invoice'} follows on delivery.`, date: piDate, status: d.status,
           tag: d.status === 'cancelled' ? 'Cancelled' : null, copies: ORIGINAL, seller, party, partyId: asId(d.customer_id), shipTo,
           placeOfSupply: d.place_of_supply, taxColumns: cols,
           facts: [
             { label: 'Proforma no.', value: d.proforma_number }, { label: 'Proforma date', value: day(piDate) },
             { label: 'Against order', value: d.number },
+            ...supplyFact(d.supply_type, Number(d.bill_of_supply) === 1),
             ...(d.expected_ship_date ? [{ label: 'Expected delivery', value: day(d.expected_ship_date) }] : []),
           ],
           lines: lines.map(taxedLine),
@@ -216,6 +228,7 @@ export async function printableDocument(
         placeOfSupply: d.place_of_supply, taxColumns: cols,
         facts: [
           { label: 'Order no.', value: d.number }, { label: 'Order date', value: day(date) },
+          ...supplyFact(d.supply_type, Number(d.bill_of_supply) === 1),
           ...(d.expected_ship_date ? [{ label: 'Expected shipment', value: day(d.expected_ship_date) }] : []),
           ...refFact(d.reference_number),
           ...(d.delivery_method ? [{ label: 'Delivery method', value: d.delivery_method }] : []),

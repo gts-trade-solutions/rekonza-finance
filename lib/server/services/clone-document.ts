@@ -49,6 +49,8 @@ export async function cloneDocument(trx: Trx, orgId: number, userId: number | nu
     const lines = await trx.selectFrom('sales_order_lines').selectAll().where('sales_order_id', '=', id).orderBy('line_no').execute();
     return createSalesOrder(trx, orgId, userId, {
       branchId: d.branch_id, customerId: d.customer_id, date, lines: lines.map(asInput), placeOfSupply: d.place_of_supply,
+      // A bill of supply's copy is one too (migration 141).
+      billOfSupply: Number(d.bill_of_supply) === 1,
     });
   }
   const d = await trx.selectFrom('purchase_orders').selectAll().where('id', '=', id).where('org_id', '=', orgId).executeTakeFirst();

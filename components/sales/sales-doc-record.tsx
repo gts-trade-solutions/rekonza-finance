@@ -480,6 +480,7 @@ function Details({ kind, doc, z }: { kind: SalesDocKindZ; doc: EditableSalesDoc;
     if (kind === 'estimate' && doc.projectName) f.push(['Project Name', doc.projectName]);
     if (doc.placeOfSupply) f.push(['Place of Supply', GST_STATES[doc.placeOfSupply] ?? doc.placeOfSupply]);
     if (kind === 'estimate' || kind === 'sales-order') f.push(['Reverse Charge', doc.reverseCharge ? 'Yes' : 'No']);
+    if (kind === 'sales-order' && doc.billOfSupply) f.push(['Bill of Supply', 'Yes: no GST']);
     return f;
   }, [kind, doc, info]);
   const links: { label: string; items: { id: string; number: string; href: string }[] }[] = [

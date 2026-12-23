@@ -1314,6 +1314,8 @@ export interface EditableSalesDoc {
   shippingChargePaise?: number; adjustmentPaise?: number; adjustmentLabel?: string | null;
   /** Reverse charge (quotes and orders): the buyer pays the GST. */
   reverseCharge?: boolean;
+  /** A sales order made as a bill of supply: no GST, and its invoice a bill of supply too. */
+  billOfSupply?: boolean;
   retainerPct?: number | null;
   lines: {
     lineId?: string; accountId?: string | null;

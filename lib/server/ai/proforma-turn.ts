@@ -4,10 +4,11 @@ import 'server-only';
 // The proforma assistant: one answer in, the next question out.
 //
 // The client asked for a chatbot that makes a proforma invoice by asking, in
-// this order: the company's name, its GST number, the address the GSTIN
-// gives, goods or a service, the product (from the list or a new one), for
-// goods the stock on hand, the quantity, the discount, and whether to send it
-// by email or WhatsApp. This file is that conversation. Each turn reads the
+// this order: the type of invoice (B2B, B2C, export, SEZ or bill of supply),
+// the company's name, its GST number (for an export, its country), the
+// address the GSTIN gives, goods or a service, the product (from the list or
+// a new one), for goods the stock on hand, the quantity, the discount, and
+// whether to send it by email or WhatsApp. This file is that conversation. Each turn reads the
 // answer — a button pressed or something typed (lib/ai/proforma-parse.ts) —
 // moves the state on (lib/ai/proforma-bot.ts) and asks the next question,
 // with buttons for the likely answers.
@@ -28,17 +29,19 @@ import 'server-only';
 
 import { randomBytes } from 'node:crypto';
 import { formatINR } from '../../money';
-import { GST_RATES, stateName } from '../../tax/gst';
+import { countryName } from '../../countries';
+import { GST_RATES, stateName, stateTaxLabel } from '../../tax/gst';
 import { checkHsnCode, type HsnDigits } from '../../tax/hsn';
 import { toUqc } from '../../tax/uqc';
 import {
   ambiguousDiscount, asksForInvoice, asksForProforma, asksToMakeProforma, clearWinner, companyFromRequest, discountPct, findEmail, findGstin, findPhone,
-  findStateCode, isDocNumber, isRestart, looksLikeAddress, proformaQuery, looksLikeGstin, rankByName, readDiscount, readQuantity, readRupeesPaise, readYesNo, sameDocNumber, saysUnregistered,
-  scoreName, splitProductLine, type Discount,
+  findStateCode, invoiceTypeIn, isDocNumber, isRestart, looksLikeAddress, proformaQuery, looksLikeGstin, rankByName, readCountry, readDiscount, readExportTax,
+  readQuantity, readRupeesPaise, readYesNo, sameDocNumber, saysOnlyInvoice, saysUnregistered, scoreName, splitProductLine, typeAnswer, typeLead, type Discount,
 } from '../../ai/proforma-parse';
 import {
-  BotLineSchema, BotStateSchema, isFinalStep, isInvoiceStep, type BotAnswer, type BotCustomer, type BotDraft, type BotInputKind, type BotLine,
-  type BotLink, type BotMessage, type BotOption, type BotPreview, type BotProforma, type BotState, type BotTurn,
+  BotLineSchema, BotStateSchema, INVOICE_TYPES, INVOICE_TYPE_HINT, INVOICE_TYPE_LABEL, TAX_PREF_LABEL, fitsType, isFinalStep, isInvoiceStep, typeOfTreatment,
+  type BotAnswer, type BotCustomer, type BotDraft, type BotInputKind, type BotLine, type BotLink, type BotMessage, type BotOption, type BotPreview,
+  type BotProforma, type BotState, type BotStep, type BotTreatment, type BotTurn, type InvoiceType, type TaxPref,
 } from '../../ai/proforma-bot';
 
 // ── What the assistant reads and writes through ──────────────────────────────
@@ -51,6 +54,8 @@ export interface PortCustomer {
   gstin: string | null;
   city: string | null;
   stateCode: string | null;
+  /** Their GST treatment, which decides the type of invoice they take. */
+  treatment: BotTreatment;
 }
 
 export interface PortItem {
@@ -62,6 +67,8 @@ export interface PortItem {
   uqc: string;
   ratePaise: number;
   gstRatePct: number;
+  /** Exempt, nil-rated or non-GST, as Items keeps it; taxable when left out. */
+  taxPref?: TaxPref;
 }
 
 export interface PortHsn {
@@ -126,7 +133,10 @@ export interface ProformaPort {
   hsnDigits: HsnDigits;
   /** Email can go from the app itself (SMTP is set up). */
   mailReady: boolean;
+  /** Exports today: the LUT, why one can't be used (null when it can), and what an export takes when nobody chooses. */
+  exports: { lutArn: string | null; lutGap: string | null; defaultWithTax: boolean };
   customers(): Promise<PortCustomer[]>;
+  /** Those billed or quoted most recently, most recent first (up to a dozen). */
   recentCustomers(): Promise<PortCustomer[]>;
   customer(id: string): Promise<BotCustomer | null>;
   customerByGstin(gstin: string): Promise<PortCustomer | null>;
@@ -152,13 +162,16 @@ export interface ProformaPort {
   /** Proformas still to invoice (and that this person may see), newest first. */
   openProformas(): Promise<BotProforma[]>;
   /** One of them; on the demo with its lines, which the invoice is worked out from. */
-  proforma(salesOrderId: string): Promise<(BotProforma & { lines?: BotLine[] }) | null>;
+  proforma(salesOrderId: string): Promise<(BotProforma & { lines?: BotLine[] } & ProformaTax) | null>;
   /** The invoice exactly as it would be made, without making it. Throws an ApiError a person can act on. */
   invoicePreview(state: BotState): Promise<BotPreview>;
   /** Make it: the order marked Ready for delivery, its invoice and the challan for its goods. */
   makeInvoice(state: BotState): Promise<PortInvoiced>;
   sendInvoice(state: BotState, made: PortInvoiced): Promise<PortSent>;
 }
+
+/** A proforma's own type, which its invoice keeps: a bill of supply; an export under the LUT (false) or with IGST (true). */
+export interface ProformaTax { billOfSupply?: boolean; exportWithTax?: boolean | null }
 
 // ── Small helpers ────────────────────────────────────────────────────────────
 
@@ -180,12 +193,25 @@ const fit = (v: string | null | undefined, max: number) => (v ? v.replace(/\s+/g
 
 export function freshState(): BotState {
   return {
-    v: 1, key: randomBytes(12).toString('base64url'), step: 'company', customer: null, lines: [], draft: null,
+    v: 1, key: randomBytes(12).toString('base64url'), step: 'type', invoiceType: null, exportWithTax: null, seed: null,
+    customer: null, lines: [], draft: null,
     typed: null, editing: null, sendBy: null, email: null, phone: null, result: null, source: null, invoice: null,
   };
 }
 
 const dmy = (iso: string) => iso.slice(0, 10).split('-').reverse().join('/');
+
+/** How a proforma or its invoice is taxed, for the preview card. */
+export function taxLabelOf(supplyType: string, placeOfSupply: string, billOfSupply: boolean): string {
+  if (billOfSupply) return 'No GST (bill of supply)';
+  switch (supplyType) {
+    case 'intra': return `CGST + ${stateTaxLabel(placeOfSupply)}`;
+    case 'inter': case 'export_with_tax': return 'IGST';
+    case 'export_lut': return 'No IGST (export under LUT)';
+    case 'sez': return 'No IGST (supply to an SEZ unit)';
+    default: return 'No GST';
+  }
+}
 
 /** Said when someone who may make proformas may not raise the invoice. */
 const NO_INVOICE_RIGHT = "Turning a proforma into the tax invoice needs the right to edit sales, the same right the sales order's Ready for delivery button needs. Ask your admin for it; you can still make proformas.";
@@ -200,7 +226,49 @@ function newCustomer(name: string): BotCustomer {
 
 const customerHint = (c: PortCustomer) => [c.gstin, c.city ?? (c.stateCode ? stateName(c.stateCode) : null)].filter(Boolean).join(' · ') || undefined;
 
-const itemHint = (i: PortItem) => `${inr(i.ratePaise)} / ${i.uqc} · GST ${i.gstRatePct}%`;
+const itemHint = (i: PortItem) => `${inr(i.ratePaise)} / ${i.uqc} · ${i.gstRatePct > 0 || !i.taxPref || i.taxPref === 'taxable' ? `GST ${i.gstRatePct}%` : TAX_PREF_LABEL[i.taxPref]}`;
+
+/** A B2B, an Export … invoice: the type as a sentence takes it. */
+const typeWords = (t: InvoiceType) => `${t === 'export' || t === 'sez' ? 'an' : 'a'} ${t === 'bos' ? 'bill of supply' : `${INVOICE_TYPE_LABEL[t]} invoice`}`;
+
+/** What a customer is for GST, as said when their type of invoice is not the one chosen. */
+function treatmentWords(c: { treatment: BotTreatment; gstin: string | null }) {
+  switch (c.treatment) {
+    case 'unregistered': case 'consumer': return 'not registered for GST';
+    case 'overseas': return 'outside India';
+    case 'sez': return 'an SEZ unit';
+    case 'sez_developer': return 'an SEZ developer';
+    case 'registered_composition': return 'a composition dealer';
+    case 'deemed_export': return 'a deemed-export buyer';
+    case 'uin': return 'a UN body or embassy (UIN)';
+    case 'tax_deductor': return 'a tax deductor';
+    default: return c.gstin ? `a registered business (${c.gstin})` : 'a registered business';
+  }
+}
+
+/** Whether a customer fits the type chosen; none chosen yet fits any. */
+const fits = (st: BotState, c: { treatment: BotTreatment }) => !st.invoiceType || fitsType(st.invoiceType, c.treatment);
+
+/**
+ * A customer whose GST treatment takes another type of invoice than the one
+ * chosen (a B2C picked, a registered business named): the type follows the
+ * customer, as the books will file it, and the person is told.
+ */
+function followCustomer(st: BotState, c: { name: string; treatment: BotTreatment; gstin: string | null }): BotMessage[] {
+  if (!st.invoiceType || fitsType(st.invoiceType, c.treatment)) return [];
+  const was = st.invoiceType;
+  st.invoiceType = typeOfTreatment(c.treatment);
+  st.exportWithTax = null;
+  // An SEZ developer, unlike an SEZ unit, is billed with GST (resolveSupplyType).
+  const why = c.treatment === 'sez_developer' ? ' Rekonza bills an SEZ developer with GST, as a B2B customer.' : '';
+  return [{
+    text: `${bold(c.name)} is ${treatmentWords(c)}, so this is ${typeWords(st.invoiceType)} rather than ${typeWords(was)}.${why}`,
+    tone: 'warn',
+  }];
+}
+
+/** A bill of supply takes only what carries no GST. */
+const zeroRated = (i: { gstRatePct: number }) => i.gstRatePct === 0;
 
 /** What a line comes to before GST, for the summary as the line is added. */
 function lineTaxable(l: { ratePaise: number; qty: number; discountPct: number }) {
@@ -231,8 +299,14 @@ export async function proformaTurn(port: ProformaPort, prior: BotState | null, a
   // after one is finished, or naming another proforma part way through one; or
   // the button that turns to invoicing; or "invoice for Kumar Steels" once an
   // invoice is made.
+  // At the first question, "tax invoice for an SEZ unit" answers it: an SEZ invoice, not one to invoice.
+  // And there, asked which type of invoice, "GST invoice for Apex Motors" names the company: only a
+  // proforma named ("convert PI/26-27/0003", "invoice from the proforma") turns to invoicing.
+  const typeNamed = !!wantsInvoice && (
+    ((!prior || prior.step === 'type') && !!wantsInvoice.query && !!typeAnswer(wantsInvoice.query))
+    || (prior?.step === 'type' && !isDocNumber(wantsInvoice.query) && !/\b(proforma|convert|turn)\b/i.test(text)));
   const startInvoice = !invoiceIt && (answer?.choice === 'mode:invoice'
-    || (!!wantsInvoice && (!prior || isFinalStep(prior.step) || prior.step === 'company' || prior.step === 'company-pick' || (inInvoicing && !!wantsInvoice.query)))
+    || (!!wantsInvoice && !typeNamed && (!prior || isFinalStep(prior.step) || prior.step === 'type' || prior.step === 'company' || prior.step === 'company-pick' || (inInvoicing && !!wantsInvoice.query)))
     || (prior?.step === 'inv-done' && !!text && !isRestart(text) && !asksForProforma(text) && !!companyFromRequest(text)));
   // A new proforma: asked for once one is finished ("a proforma for Kumar Steels"),
   // or in so many words part way through an invoice ("make a proforma for …").
@@ -255,9 +329,16 @@ export async function proformaTurn(port: ProformaPort, prior: BotState | null, a
   } else if (restart) {
     st = freshState();
     say.push({ text: greeting(port, !!prior), options: port.canInvoice ? [{ id: 'mode:invoice', label: 'Or turn a proforma into the tax invoice' }] : undefined });
-    // "Make a proforma for Ravi Motors": question 1 is answered already.
-    const seed = text && !isRestart(text) ? companyFromRequest(text) ?? (asksForProforma(text) ? null : text) : null;
-    if (seed) say.push(...(await handle(port, st, { text: seed })));
+    if (text && !isRestart(text)) {
+      // "An export proforma for Gulf Fleet": question 1 answered already, and
+      // the company kept for question 2. "A proforma for Ravi Motors": the
+      // type is asked first, then Ravi Motors taken up.
+      const company = companyFromRequest(text);
+      const named = invoiceTypeIn(text);
+      if (named) say.push(...(await handle(port, st, { choice: `type:${named}` })));
+      const seed = company ?? (named || asksForProforma(text) ? null : text);
+      if (seed) say.push(...(await handle(port, st, { text: seed })));
+    }
   } else {
     // Neither a start nor a restart: there is a conversation to carry on.
     const was = prior!;
@@ -288,7 +369,7 @@ export async function proformaTurn(port: ProformaPort, prior: BotState | null, a
 function greeting(port: ProformaPort, again: boolean) {
   const lead = again
     ? 'A new proforma, then.'
-    : `I'll make the proforma invoice with you: nine quick questions, and nothing is saved until you say so at the end.`;
+    : `I'll make the proforma invoice with you: ten quick questions, and nothing is saved until you say so at the end.`;
   return port.demo
     ? `${lead} This is the online demo, so I use the sample company's customers and items, and nothing is saved or sent.`
     : lead;
@@ -305,12 +386,31 @@ async function handle(port: ProformaPort, st: BotState, a: BotAnswer): Promise<B
   const text = a.text?.trim() ?? '';
   const choice = a.choice ?? '';
   if (!text && !choice) return [];
+  // "Change the invoice type", offered wherever it may help: back to question 1.
+  // (Not part way through changing a line, whose line is held in the draft.)
+  // Typed, only in so many words: "change the invoice type", "change type", "wrong invoice type"
+  // ("change the tyre type" or "Switch type horn relay" is an answer to the question asked).
+  const toType = choice === 'chg:type' || (!choice && TO_TYPE.test(text));
+  if (toType && st.editing === null && !isInvoiceStep(st.step) && !isFinalStep(st.step) && st.step !== 'type') {
+    // A line part way through being added is not kept: said, so it is added again after.
+    const aside = st.draft?.name ? [{ text: `${bold(st.draft.name)} was not added yet: add it again once the type is chosen.`, tone: 'warn' as const }] : [];
+    st.draft = null;
+    st.typed = null;
+    st.step = 'type';
+    return aside;
+  }
   switch (st.step) {
+    case 'type':
+      return answerType(port, st, choice, text);
     case 'company':
     case 'company-pick':
       return answerCompany(port, st, choice, text);
     case 'gstin':
       return answerGstin(port, st, choice, text);
+    case 'country':
+      return answerCountry(st, choice, text);
+    case 'export-tax':
+      return answerExportTax(port, st, choice, text);
     case 'address':
       return answerAddress(st, choice, text);
     case 'address-text':
@@ -361,7 +461,76 @@ async function handle(port: ProformaPort, st: BotState, a: BotAnswer): Promise<B
   }
 }
 
-// 1. Company name ─────────────────────────────────────────────────────────────
+// 1. Type of invoice ─────────────────────────────────────────────────────────
+
+const TO_TYPE = /^\s*(please\s+)?((change|switch)\s+(the\s+)?(invoice\s+)?type(\s+of\s+(the\s+)?invoice)?|(wrong|different|another)\s+(invoice\s+type|type\s+of\s+invoice))\s*[.!]?\s*$/i;
+
+/** A company being added has all its type needs: its address, and for one abroad its country. */
+const settledNew = (c: BotCustomer) => !!c.address && !!c.stateCode && (c.treatment !== 'overseas' || !!c.country);
+
+async function answerType(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
+  let type: InvoiceType | null = choice.startsWith('type:') && (INVOICE_TYPES as readonly string[]).includes(choice.slice(5)) ? (choice.slice(5) as InvoiceType) : null;
+  if (!type && text) {
+    const n = text.trim().match(/^([1-5])\.?$/);
+    if (n) type = INVOICE_TYPES[Number(n[1]) - 1];
+    else {
+      // A customer on file named in full is a name, whatever words it has ("Exports International").
+      const onFile = !st.customer && !!clearWinner(rankByName(text, await port.customers(), (r) => [r.name, r.legalName, r.tradeName]), 0.97);
+      // "B2B invoice for Apex Motors", "B2B for Apex Motors", "export customer Gulf Fleet": the type,
+      // and the company kept for question 2 ("export to Dubai" names a country, not a company).
+      const company = onFile ? null : companyFromRequest(text);
+      const before = company ? invoiceTypeIn(text) : null;
+      const lead = onFile || before ? null : typeLead(text);
+      const forWhom = before ? company : lead && !readCountry(lead.rest) ? lead.rest : null;
+      // Otherwise a type only when nothing else is said: "Race Auto Exports Pvt Ltd" is a company.
+      type = onFile ? null : before ?? typeAnswer(text) ?? lead?.type ?? null;
+      if (type && forWhom && !typeAnswer(text) && !st.customer) st.seed = said(forWhom);
+      if (!type) {
+        if (saysOnlyInvoice(text)) {
+          return [{ text: `Which kind of tax invoice? ${bold('B2B')} to a buyer with a GSTIN, ${bold('B2C')} to one without, ${bold('Export')} or ${bold('SEZ')}; or a ${bold('Bill of Supply')} for exempt goods.`, tone: 'warn' }];
+        }
+        // A company named before the type ("Ravi Motors", a GSTIN): kept for
+        // question 2, and the type asked for it.
+        if (!st.customer && said(text).length >= 2 && readYesNo(text) === null) {
+          st.seed = said(company ?? text);
+          return [];
+        }
+        return [{ text: `Tap one of the five types, or type it: B2B, B2C, Export, SEZ or Bill of Supply.`, tone: 'warn' }];
+      }
+    }
+  }
+  if (!type) return [];
+  const was = st.invoiceType;
+  st.invoiceType = type;
+  if (was !== type) st.exportWithTax = null;
+  const c = st.customer;
+  if (!c) {
+    st.step = 'company';
+    if (!st.seed) return [];
+    const seed = st.seed;
+    st.seed = null;
+    return answerCompany(port, st, '', seed);
+  }
+  // Changed from the review: the customer stays if they take this type. A company
+  // half added (its treatment so far only the default) is asked for what this type needs.
+  if (fitsType(type, c.treatment) && (c.id || settledNew(c))) {
+    st.step = afterCustomer(st);
+    return was === type ? [] : [{ text: `${INVOICE_TYPE_LABEL[type]} it is: ${bold(c.name)} stays the customer.` }];
+  }
+  if (!c.id) {
+    // A company being added: its details asked again, as the new type needs them.
+    const fresh = startNewCustomer(st, c.name);
+    return [{ text: `For ${typeWords(type)}, ${bold(c.name)}'s details are asked again.` }, ...fresh];
+  }
+  st.customer = null;
+  st.email = null;
+  st.phone = null;
+  st.sendBy = null;
+  st.step = 'company';
+  return [{ text: `${bold(c.name)} is ${treatmentWords(c)}, so they can't take ${typeWords(type)}. Which customer is it for?`, tone: 'warn' }];
+}
+
+// 2. Company name ─────────────────────────────────────────────────────────────
 
 async function pickCustomer(port: ProformaPort, st: BotState, id: string, lead?: string): Promise<BotMessage[]> {
   const c = await port.customer(id);
@@ -371,27 +540,48 @@ async function pickCustomer(port: ProformaPort, st: BotState, id: string, lead?:
   }
   st.customer = c;
   st.typed = null;
+  const switched = followCustomer(st, c);
   st.step = afterCustomer(st);
-  const note = c.gstin
-    ? 'Their GST number and address are already on file, so questions 2 and 3 are answered.'
-    : 'No GST number on file: the proforma goes as to an unregistered buyer.';
+  const note = c.treatment === 'overseas'
+    ? 'Their country and address are already on file, so questions 3 and 4 are answered.'
+    : c.gstin
+      ? 'Their GST number and address are already on file, so questions 3 and 4 are answered.'
+      : st.invoiceType === 'b2c' ? 'No GST number on file: the proforma goes as to a buyer with no GSTIN (B2C).'
+        : st.invoiceType === 'bos' ? 'No GST number on file.'
+          : 'No GST number on file: add it on the customer\'s page for it to show on the invoice.';
   return [{
     text: `${lead ? `${lead} ` : ''}${bold(c.name)} it is.`,
     card: { type: 'customer', customer: c, stateName: c.stateCode ? stateName(c.stateCode) : '—', note },
-  }];
+  }, ...switched];
+}
+
+/** A company not on file, to be added with the proforma: what the type of invoice needs asked next. */
+function startNewCustomer(st: BotState, name: string): BotMessage[] {
+  const c = (st.customer = newCustomer(name));
+  st.typed = null;
+  if (st.invoiceType === 'export') {
+    // Outside India: no GSTIN, the place of supply Foreign Country (96), and the country asked.
+    Object.assign(c, { treatment: 'overseas', stateCode: '96' } satisfies Partial<BotCustomer>);
+    st.step = 'country';
+  } else if (st.invoiceType === 'b2c') {
+    // No GSTIN: the address, and from it the state.
+    st.step = 'address-text';
+  } else {
+    st.step = 'gstin';
+  }
+  return [];
 }
 
 async function answerCompany(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
   if (choice.startsWith('cust:')) return pickCustomer(port, st, choice.slice(5));
   if (choice === 'newco' && st.typed) {
-    st.customer = newCustomer(st.typed);
-    st.typed = null;
-    st.step = 'gstin';
-    return [{ text: `${bold(st.customer.name)} is new: I'll add them to your customers with the proforma.` }];
+    const name = st.typed;
+    startNewCustomer(st, name);
+    return [{ text: `${bold(st.customer!.name)} is new: I'll add them to your customers with the proforma.` }];
   }
   if (!text) return [];
 
-  // A GSTIN pasted here, with or without the name: question 2 answered too.
+  // A GSTIN pasted here, with or without the name: question 3 answered too.
   const g = findGstin(text);
   if (g) {
     if (!g.valid) return [{ text: `${g.gstin} has a last character that does not match the rest: check it for a typo.`, tone: 'warn' }];
@@ -413,13 +603,11 @@ async function answerCompany(port: ProformaPort, st: BotState, choice: string, t
     st.step = 'company-pick';
     return [];
   }
-  st.customer = newCustomer(name);
-  st.typed = null;
-  st.step = 'gstin';
-  return [{ text: `${bold(name)} is not in your customers yet: I'll add them with the proforma.` }];
+  startNewCustomer(st, name);
+  return [{ text: `${bold(st.customer!.name)} is not in your customers yet: I'll add them with the proforma.` }];
 }
 
-// 2. GST number ──────────────────────────────────────────────────────────────
+// 3. GST number ──────────────────────────────────────────────────────────────
 
 async function applyGstin(port: ProformaPort, st: BotState, gstin: string, nameFromRecord: boolean): Promise<BotMessage[]> {
   const c = st.customer!;
@@ -456,6 +644,10 @@ async function applyGstin(port: ProformaPort, st: BotState, gstin: string, nameF
   st.typed = null;
 
   const out: BotMessage[] = [];
+  // An SEZ invoice was asked for: the unit is an SEZ unit whatever the record's
+  // wording. Otherwise a GSTIN means a business in India, and the type follows it.
+  if (st.invoiceType === 'sez' && c.treatment !== 'sez' && c.treatment !== 'sez_developer') c.treatment = 'sez';
+  out.push(...followCustomer(st, c));
   if (d.status && !/^active$/i.test(d.status)) {
     out.push({ text: `The GST records show this registration as ${bold(d.status)}. Check with ${c.name} before you bill them on it.`, tone: 'warn' });
   }
@@ -476,9 +668,10 @@ async function applyGstin(port: ProformaPort, st: BotState, gstin: string, nameF
 async function answerGstin(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
   const c = st.customer!;
   if (choice === 'gst:none' || (text && saysUnregistered(text))) {
+    if (st.invoiceType === 'sez') return [{ text: `An SEZ unit is registered for GST: type ${c.name}'s GSTIN.`, tone: 'warn' }];
     Object.assign(c, { gstin: null, treatment: 'unregistered', legalName: null, tradeName: null, gstStatus: null, source: 'typed' } satisfies Partial<BotCustomer>);
     st.step = 'address-text';
-    return [{ text: `${bold(c.name)} is not registered for GST: no GSTIN on the proforma.` }];
+    return [{ text: `${bold(c.name)} is not registered for GST: no GSTIN on the proforma.` }, ...followCustomer(st, c)];
   }
   if (!text) return [];
   const g = findGstin(text);
@@ -496,10 +689,40 @@ async function answerGstin(port: ProformaPort, st: BotState, choice: string, tex
   return applyGstin(port, st, g.gstin, false);
 }
 
-/** Where the conversation goes once the customer is settled: the items, or back to the proforma when it has some. */
-const afterCustomer = (st: BotState) => (st.lines.length ? 'review' : 'kind');
+/**
+ * Where the conversation goes once the customer is settled: for an export,
+ * LUT or IGST; then the items, or back to the proforma when it has some.
+ */
+const afterCustomer = (st: BotState): BotStep =>
+  st.invoiceType === 'export' && st.exportWithTax === null ? 'export-tax' : st.lines.length ? 'review' : 'kind';
 
-// 3. Address ─────────────────────────────────────────────────────────────────
+/** For an export, the country in place of the GST number. */
+function answerCountry(st: BotState, choice: string, text: string): BotMessage[] {
+  const c = st.customer!;
+  const code = choice.startsWith('country:') ? choice.slice(8) : text ? readCountry(text) : null;
+  if (text && !code && /^\s*(india|in|bharat)\s*$/i.test(text)) {
+    return [{ text: `An export goes to a customer outside India. For one in India, tap ${bold('Not abroad: change the invoice type')}.`, tone: 'warn' }];
+  }
+  if (!code || !/^[A-Z]{2}$/.test(code) || code === 'IN') {
+    return text ? [{ text: `I don't know that country. Type its name, like United Arab Emirates, Sri Lanka or USA.`, tone: 'warn' }] : [];
+  }
+  Object.assign(c, { country: code, stateCode: '96', treatment: 'overseas', gstin: null } satisfies Partial<BotCustomer>);
+  st.step = 'address-text';
+  return [{ text: `${bold(countryName(code))}: the place of supply is outside India (96).` }];
+}
+
+/** An export: under the LUT, with no IGST, or with IGST paid (and claimed back). */
+function answerExportTax(port: ProformaPort, st: BotState, choice: string, text: string): BotMessage[] {
+  const pick = choice === 'tax:lut' ? false : choice === 'tax:igst' ? true : text ? readExportTax(text) : null;
+  if (pick === null) return text ? [{ text: `Tap ${bold('Under the LUT, no IGST')} or ${bold('With IGST paid')}.`, tone: 'warn' }] : [];
+  const gap = port.exports.lutGap;
+  st.exportWithTax = pick || !!gap;
+  st.step = st.lines.length ? 'review' : 'kind';
+  if (!pick && gap) return [{ text: `${gap.replace(/\.$/, '')}, so this export pays IGST.`, tone: 'warn' }];
+  return [{ text: st.exportWithTax ? 'With IGST paid: it is claimed back as a refund once the goods leave.' : `Under the LUT${port.exports.lutArn ? ` ${port.exports.lutArn}` : ''}: no IGST.` }];
+}
+
+// 4. Address ─────────────────────────────────────────────────────────────────
 
 function answerAddress(st: BotState, choice: string, text: string): BotMessage[] {
   const yn = text ? readYesNo(text) : null;
@@ -525,14 +748,16 @@ function answerAddressText(st: BotState, choice: string, text: string): BotMessa
     return [];
   }
   if (!text) return [];
-  if (text.length < 5 || readYesNo(text) !== null) return [{ text: `Type the street, city and PIN code, as it should print, or tap ${bold('Skip the address')}.`, tone: 'warn' }];
+  const abroad = c.treatment === 'overseas';
+  if (text.length < 5 || readYesNo(text) !== null) return [{ text: `Type the street, city and ${abroad ? 'postcode' : 'PIN code'}, as it should print, or tap ${bold('Skip the address')}.`, tone: 'warn' }];
   c.address = text.slice(0, 500);
-  c.pincode = text.match(/\b[1-9]\d{2}\s?\d{3}\b/)?.[0].replace(/\s/, '') ?? c.pincode;
+  // An Indian PIN code, for a customer in India; abroad, the place of supply stays outside India.
+  if (!abroad) c.pincode = text.match(/\b[1-9]\d{2}\s?\d{3}\b/)?.[0].replace(/\s/, '') ?? c.pincode;
   if (c.source === 'gst-system' || c.source === 'lookup-service') c.source = 'typed';
   // A GSTIN decides the state; without one, the address does, if it names one.
-  if (!c.gstin) c.stateCode = findStateCode(text) ?? c.stateCode;
+  if (!c.gstin && !abroad) c.stateCode = findStateCode(text) ?? c.stateCode;
   st.step = c.stateCode ? afterCustomer(st) : 'state';
-  return c.stateCode && !c.gstin ? [{ text: `Place of supply: ${bold(stateName(c.stateCode))}.` }] : [];
+  return c.stateCode && !c.gstin && !abroad ? [{ text: `Place of supply: ${bold(stateName(c.stateCode))}.` }] : [];
 }
 
 function answerState(port: ProformaPort, st: BotState, choice: string, text: string): BotMessage[] {
@@ -543,7 +768,7 @@ function answerState(port: ProformaPort, st: BotState, choice: string, text: str
   return [{ text: `Place of supply: ${bold(stateName(code))}.` }];
 }
 
-// 4. Goods or service ────────────────────────────────────────────────────────
+// 5. Goods or service ────────────────────────────────────────────────────────
 
 async function answerKind(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
   let kind: 'goods' | 'service' | null = choice === 'kind:goods' ? 'goods' : choice === 'kind:service' ? 'service' : null;
@@ -587,9 +812,19 @@ function wholeName(text: string, list: PortItem[]): PortItem | null {
 type Extra = { qty: number | null; discount: Discount | null; ratePaise?: number | null };
 const NONE: Extra = { qty: null, discount: null, ratePaise: null };
 
-// 5. Product ─────────────────────────────────────────────────────────────────
+// 6. Product ─────────────────────────────────────────────────────────────────
 
 async function pickItem(port: ProformaPort, st: BotState, item: PortItem, extra: Extra = NONE): Promise<BotMessage[]> {
+  if (st.invoiceType === 'bos' && !zeroRated(item)) {
+    // A bill of supply carries no GST: a taxed product goes on a tax invoice.
+    st.draft = { kind: item.kind };
+    st.typed = null;
+    st.step = 'product';
+    return [{
+      text: `${bold(item.name)} carries GST ${item.gstRatePct}%, so it can't go on a bill of supply. Pick an exempt, nil-rated or non-GST product, or change the invoice type.`,
+      tone: 'warn',
+    }];
+  }
   const stock = item.kind === 'goods' ? await port.stock(item.id) : null;
   // The customer's own price list prices it, as the sales order form does.
   const terms = st.customer?.id ? await port.customerPrices(st.customer.id) : null;
@@ -599,11 +834,12 @@ async function pickItem(port: ProformaPort, st: BotState, item: PortItem, extra:
     kind: item.kind, itemId: item.id, name: item.name, hsnSac: item.hsnSac, uqc: item.uqc,
     // No price on file (₹0): asked, not quoted free.
     ratePaise: rate > 0 ? rate : undefined, gstRatePct: item.gstRatePct, inStock: stock?.onHand ?? null,
+    ...(item.taxPref ? { taxPref: item.taxPref } : {}),
   };
   st.typed = null;
   const out: BotMessage[] = [];
   const priced = listed !== undefined && listed !== item.ratePaise ? ` ${inr(listed)} / ${item.uqc} from ${st.customer!.name}'s price list.` : '';
-  // 6. For goods, the stock on hand.
+  // 7. For goods, the stock on hand.
   if (stock) {
     out.push({
       text: `${bold(item.name)}: here is the stock.${priced}`,
@@ -622,8 +858,10 @@ async function carryOn(st: BotState, extra: Extra): Promise<BotMessage[]> {
   if (extra.ratePaise) d.ratePaise = extra.ratePaise;
   if (extra.qty) d.qty = extra.qty;
   if (extra.discount) d.discountLabel = discountWords(extra.discount);
-  if (d.ratePaise === undefined || d.gstRatePct === undefined || !d.uqc) {
-    st.step = d.hsnSac === undefined ? 'new-hsn' : d.gstRatePct === undefined ? 'new-gst' : !d.uqc ? 'new-unit' : 'new-rate';
+  // A new product on a bill of supply: exempt, nil-rated or non-GST, asked in place of its GST rate.
+  const noRate = d.gstRatePct === undefined || (st.invoiceType === 'bos' && !d.itemId && !d.taxPref);
+  if (d.ratePaise === undefined || noRate || !d.uqc) {
+    st.step = d.hsnSac === undefined ? 'new-hsn' : noRate ? 'new-gst' : !d.uqc ? 'new-unit' : 'new-rate';
     return [];
   }
   if (!d.qty) {
@@ -714,8 +952,16 @@ async function answerHsn(port: ProformaPort, st: BotState, choice: string, text:
     const check = checkHsnCode(code, { digits: port.hsnDigits, kind: d.kind });
     if (!check.ok) return [{ text: check.problem ?? `${code} is not an HSN or SAC code.`, tone: 'warn' }];
     const hit = (await port.hsn(code, d.kind)).find((h) => h.code === code);
-    if (hit?.ratePct !== null && hit?.ratePct !== undefined && d.gstRatePct === undefined) d.gstRatePct = hit.ratePct;
+    const listed = hit?.ratePct ?? null;
     if (hit?.uqc && d.kind === 'goods' && !d.uqc) d.uqc = toUqc(hit.uqc) ?? undefined;
+    if (st.invoiceType === 'bos') {
+      // On a bill of supply the rate is nil; asked as exempt, nil-rated or non-GST.
+      d.hsnSac = code;
+      st.typed = null;
+      const warned = listed ? [{ text: `The HSN list gives ${code} GST at ${listed}%. A bill of supply is only for exempt, nil-rated or non-GST goods and services: check this one is.`, tone: 'warn' as const }] : [];
+      return carryOn(st, NONE).then((m) => [...warned, ...m]);
+    }
+    if (listed !== null && d.gstRatePct === undefined) d.gstRatePct = listed;
   }
   d.hsnSac = code;
   st.typed = null;
@@ -723,6 +969,22 @@ async function answerHsn(port: ProformaPort, st: BotState, choice: string, text:
 }
 
 function answerGst(st: BotState, choice: string, text: string): Promise<BotMessage[]> | BotMessage[] {
+  if (st.invoiceType === 'bos') {
+    const t = text.toLowerCase();
+    const pref: TaxPref | null = choice.startsWith('pref:') && ['exempt', 'nil', 'non_gst'].includes(choice.slice(5)) ? (choice.slice(5) as TaxPref)
+      : !text ? null
+      : /non[\s-]?gst|outside gst|not under gst|no gst/.test(t) ? 'non_gst'
+      : /\bnil\b|nil[\s-]?rated|\b0\s*%?$|zero/.test(t) ? 'nil'
+      : /exempt/.test(t) ? 'exempt' : null;
+    if (!pref) {
+      return text || choice
+        ? [{ text: `A bill of supply carries no GST: tap ${bold('Exempt')}, ${bold('Nil-rated')} or ${bold('Non-GST')}. For a taxed product, change the invoice type.`, tone: 'warn' }]
+        : [];
+    }
+    st.draft!.gstRatePct = 0;
+    st.draft!.taxPref = pref;
+    return carryOn(st, NONE);
+  }
   const raw = choice.startsWith('rate:') ? Number(choice.slice(5)) : text ? Number((text.match(/\d+(\.\d+)?/) ?? [''])[0]) : NaN;
   if (!Number.isFinite(raw) || !(GST_RATES as readonly number[]).includes(raw)) {
     return text || choice ? [{ text: `GST rates are ${GST_RATES.join('%, ')}%. Tap one.`, tone: 'warn' }] : [];
@@ -747,7 +1009,7 @@ function answerRate(st: BotState, text: string): Promise<BotMessage[]> | BotMess
   return carryOn(st, NONE).then((m) => [...out, ...m]);
 }
 
-// 7. Quantity ────────────────────────────────────────────────────────────────
+// 8. Quantity ────────────────────────────────────────────────────────────────
 
 function answerQty(st: BotState, text: string): Promise<BotMessage[]> | BotMessage[] {
   if (!text) return [];
@@ -759,7 +1021,7 @@ function answerQty(st: BotState, text: string): Promise<BotMessage[]> | BotMessa
   return carryOn(st, { qty: null, discount: split.discount, ratePaise: split.ratePaise });
 }
 
-// 8. Discount ────────────────────────────────────────────────────────────────
+// 9. Discount ────────────────────────────────────────────────────────────────
 
 function answerDiscount(st: BotState, choice: string, text: string): BotMessage[] {
   const d = st.draft!;
@@ -815,9 +1077,18 @@ function finishLine(st: BotState): BotMessage[] {
   st.draft = null;
   const off = line.discountPct ? ` less ${line.discountLabel ?? `${line.discountPct}%`}` : '';
   return [{
-    text: `Added ${bold(line.name)}: ${qtyText(line.qty)} ${line.uqc} × ${inr(line.ratePaise)}${off} = ${inr(lineTaxable(line))} + GST ${line.gstRatePct}%.`,
+    text: `Added ${bold(line.name)}: ${qtyText(line.qty)} ${line.uqc} × ${inr(line.ratePaise)}${off} = ${inr(lineTaxable(line))}${taxWords(st, line)}.`,
     tone: 'ok',
   }];
+}
+
+/** The tax on a line as it is added: GST at its rate, none on a bill of supply, none on an export under the LUT or to an SEZ unit. */
+function taxWords(st: BotState, line: BotLine): string {
+  if (st.invoiceType === 'bos' || line.gstRatePct === 0) {
+    return line.taxPref && line.taxPref !== 'taxable' ? `, no GST (${TAX_PREF_LABEL[line.taxPref].toLowerCase()})` : line.gstRatePct === 0 ? ', no GST' : ` + GST ${line.gstRatePct}%`;
+  }
+  if ((st.invoiceType === 'export' && st.exportWithTax === false) || st.customer?.treatment === 'sez') return `, no IGST (GST ${line.gstRatePct}%, zero-rated)`;
+  return ` + GST ${line.gstRatePct}%`;
 }
 
 async function answerMore(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
@@ -892,7 +1163,7 @@ function answerChange(st: BotState, choice: string, text: string): BotMessage[] 
   return [];
 }
 
-// 9. Send ────────────────────────────────────────────────────────────────────
+// 10. Send ───────────────────────────────────────────────────────────────────
 
 async function answerSend(port: ProformaPort, st: BotState, choice: string, text: string): Promise<BotMessage[]> {
   let how = choice.startsWith('send:') ? (choice.slice(5) as BotState['sendBy']) : null;
@@ -1035,6 +1306,11 @@ async function chooseProforma(port: ProformaPort, st: BotState, salesOrderId: st
     st.phone = null;
   }
   if (p.lines) st.lines = p.lines;
+  // Another proforma than the one this conversation made: its type is its own, not the conversation's.
+  if (p.salesOrderId !== st.result?.salesOrderId) {
+    st.invoiceType = p.billOfSupply ? 'bos' : null;
+    st.exportWithTax = p.exportWithTax ?? null;
+  }
   st.source = { salesOrderId: p.salesOrderId, salesOrderNumber: p.salesOrderNumber, proformaNumber: p.proformaNumber, customerName: p.customerName, totalPaise: p.totalPaise };
   st.invoice = null;
   st.sendBy = null;
@@ -1172,14 +1448,37 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
   const name = c?.name ?? 'the customer';
   const d = st.draft;
   switch (st.step) {
-    case 'company': {
-      const recent = await port.recentCustomers();
+    case 'type': {
+      // A company named at the start: the type it takes is the likely one.
+      const seeded = st.seed ? clearWinner(rankByName(st.seed, await port.customers(), (r) => [r.name, r.legalName, r.tradeName]), 0.97) : null;
+      const likely: InvoiceType | null = seeded ? typeOfTreatment(seeded.treatment) : null;
       return {
         messages: [{
-          text: q(1, 'Company name', 'Which company is this proforma for? Type the name, or paste their GST number.'),
-          options: recent.map((r) => ({ id: `cust:${r.id}`, label: r.name, hint: customerHint(r) })),
+          text: q(1, 'Invoice type', `Which type of invoice is this proforma for${st.seed ? ` ${bold(seeded?.name ?? st.seed)}` : ''}? The proforma is that type, and so is the tax invoice made from it.`),
+          options: INVOICE_TYPES.map((t) => ({ id: `type:${t}`, label: INVOICE_TYPE_LABEL[t], hint: INVOICE_TYPE_HINT[t], primary: t === likely })),
         }],
-        input: { kind: 'text', placeholder: 'Company name or GSTIN' },
+        input: { kind: 'text', placeholder: 'B2B, B2C, Export, SEZ or Bill of Supply' },
+      };
+    }
+    case 'company': {
+      // The customers who take this type of invoice: the latest billed first, then the rest by name.
+      const fitting = (await port.recentCustomers()).filter((r) => fits(st, r)).slice(0, 5);
+      if (fitting.length < 5) {
+        const shown = new Set(fitting.map((r) => r.id));
+        fitting.push(...(await port.customers()).filter((r) => fits(st, r) && !shown.has(r.id)).slice(0, 5 - fitting.length));
+      }
+      const t = st.invoiceType;
+      const body = t === 'b2c' ? 'Who is this B2C proforma for? Type the buyer\'s name.'
+        : t === 'export' ? 'Which customer abroad is this export proforma for? Type the name.'
+        : t === 'sez' ? 'Which SEZ unit is this proforma for? Type the name, or paste their GST number.'
+        : t === 'bos' ? 'Which company is this bill of supply for? Type the name, or paste their GST number.'
+        : 'Which company is this B2B proforma for? Type the name, or paste their GST number.';
+      return {
+        messages: [{
+          text: q(2, 'Company name', body),
+          options: fitting.map((r) => ({ id: `cust:${r.id}`, label: r.name, hint: customerHint(r) })),
+        }],
+        input: { kind: 'text', placeholder: t === 'b2c' || t === 'export' ? 'Customer name' : 'Company name or GSTIN' },
       };
     }
     case 'company-pick': {
@@ -1198,15 +1497,52 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
     case 'gstin':
       return {
         messages: [{
-          text: q(2, 'GST number', `What is ${bold(name)}'s GSTIN? I'll fill in their address from it.`),
-          options: [{ id: 'gst:none', label: 'Not registered for GST' }],
+          text: q(3, 'GST number', `What is ${bold(name)}'s GSTIN? I'll fill in their address from it.`),
+          // An SEZ unit always has one; a B2B buyer without one makes it B2C.
+          options: st.invoiceType === 'sez'
+            ? [{ id: 'chg:type', label: 'Not an SEZ unit: change the invoice type' }]
+            : [{ id: 'gst:none', label: st.invoiceType === 'b2b' ? 'Not registered for GST (make it B2C)' : 'Not registered for GST' }],
         }],
         input: { kind: 'gstin', placeholder: '15 characters, like 33AABCR1234A1Z5' },
       };
+    case 'country':
+      return {
+        messages: [{
+          text: q(3, 'Country', `Which country is ${bold(name)} in? An export has no GST number: the place of supply is outside India.`),
+          options: [
+            ...['AE', 'US', 'GB', 'SG', 'SA', 'LK'].map((code) => ({ id: `country:${code}`, label: countryName(code) })),
+            { id: 'chg:type', label: 'Not abroad: change the invoice type' },
+          ],
+        }],
+        input: { kind: 'text', placeholder: 'Country, like United Arab Emirates' },
+      };
+    case 'export-tax': {
+      const x = port.exports;
+      if (x.lutGap) {
+        // No LUT in force today: an export pays IGST, and there is nothing to choose.
+        st.exportWithTax = true;
+        st.step = st.lines.length ? 'review' : 'kind';
+        const next = await ask(port, st);
+        return {
+          ...next,
+          messages: [{ text: `${x.lutGap.replace(/\.$/, '')}, so this export pays IGST (claimed back as a refund). To export under a LUT, add it in Settings → Organisation.`, tone: 'warn' }, ...next.messages],
+        };
+      }
+      return {
+        messages: [{
+          text: `${bold('Under the LUT or with IGST?')}  \nAn export goes under your Letter of Undertaking with no IGST, or pays IGST and claims it back.`,
+          options: [
+            { id: 'tax:lut', label: 'Under the LUT, no IGST', hint: x.lutArn ? `LUT ${x.lutArn}` : undefined, primary: !x.defaultWithTax },
+            { id: 'tax:igst', label: 'With IGST paid', hint: 'Claimed back as a refund', primary: x.defaultWithTax },
+          ],
+        }],
+        input: { kind: 'text', placeholder: 'LUT or IGST' },
+      };
+    }
     case 'address':
       return {
         messages: [{
-          text: q(3, 'Address', `From the GST records for ${c!.gstin}. Use this address?`),
+          text: q(4, 'Address', `From the GST records for ${c!.gstin}. Use this address?`),
           card: { type: 'customer', customer: c!, stateName: stateName(c!.stateCode ?? ''), note: lookupNote(c!) },
           options: [{ id: 'addr:ok', label: 'Use this address', primary: true }, { id: 'addr:edit', label: 'Type a different address' }],
         }],
@@ -1215,10 +1551,12 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
     case 'address-text':
       return {
         messages: [{
-          text: q(3, 'Address', `Type ${bold(name)}'s billing address: street, city and PIN code${c?.gstin ? '' : ', and the state'}.`),
+          text: q(4, 'Address', c?.treatment === 'overseas'
+            ? `Type ${bold(name)}'s billing address in ${countryName(c.country) || 'their country'}: street, city and postcode.`
+            : `Type ${bold(name)}'s billing address: street, city and PIN code${c?.gstin ? '' : ', and the state'}.`),
           options: [{ id: 'addr:skip', label: 'Skip the address' }],
         }],
-        input: { kind: 'text', placeholder: 'Street, city, PIN code' },
+        input: { kind: 'text', placeholder: c?.treatment === 'overseas' ? 'Street, city, postcode' : 'Street, city, PIN code' },
       };
     case 'state':
       return {
@@ -1231,17 +1569,33 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
     case 'kind':
       return {
         messages: [{
-          text: q(4, 'Goods or service', `Is the ${st.lines.length ? 'next' : 'first'} item goods or a service?`),
+          text: q(5, 'Goods or service', `Is the ${st.lines.length ? 'next' : 'first'} item goods or a service?`),
           options: [{ id: 'kind:goods', label: 'Goods' }, { id: 'kind:service', label: 'Service' }],
         }],
         input: { kind: 'text', placeholder: 'Or type the product name' },
       };
     case 'product': {
       const kind = d?.kind ?? 'goods';
+      const what = kind === 'goods' ? 'goods' : 'service';
+      if (st.invoiceType === 'bos') {
+        // A bill of supply: only what carries no GST, the most sold first.
+        const popular = (await port.popularItems(kind)).filter(zeroRated);
+        const shown = new Set(popular.map((i) => i.id));
+        const list = [...popular, ...(await port.items(kind)).filter((i) => zeroRated(i) && !shown.has(i.id))].slice(0, 8);
+        return {
+          messages: [{
+            text: q(6, 'Product', list.length
+              ? `Which exempt, nil-rated or non-GST ${what}? A bill of supply takes only those. Pick from your list, or type a new one and I'll add it to your Items.`
+              : `None of your ${what === 'goods' ? 'goods' : 'services'} is exempt, nil-rated or non-GST yet. Type a new one and I'll add it to your Items as one.`),
+            options: [...list.map((i) => ({ id: `item:${i.id}`, label: i.name, hint: itemHint(i) })), { id: 'chg:type', label: 'Change the invoice type' }],
+          }],
+          input: { kind: 'text', placeholder: 'Product name (you can add "10 nos 5%")' },
+        };
+      }
       const popular = await port.popularItems(kind);
       return {
         messages: [{
-          text: q(5, 'Product', `Which ${kind === 'goods' ? 'goods' : 'service'}? Pick from your list, or type its name. Something new? Type it and I'll add it to your Items.`),
+          text: q(6, 'Product', `Which ${what}? Pick from your list, or type its name. Something new? Type it and I'll add it to your Items.`),
           options: popular.map((i) => ({ id: `item:${i.id}`, label: i.name, hint: itemHint(i) })),
         }],
         input: { kind: 'text', placeholder: 'Product name (you can add "10 nos 5%")' },
@@ -1277,6 +1631,20 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
       };
     }
     case 'new-gst':
+      if (st.invoiceType === 'bos') {
+        return {
+          messages: [{
+            text: `Is ${bold(d!.name ?? 'it')} exempt, nil-rated or non-GST? A bill of supply carries no GST.`,
+            options: [
+              { id: 'pref:exempt', label: 'Exempt', primary: true },
+              { id: 'pref:nil', label: 'Nil-rated' },
+              { id: 'pref:non_gst', label: 'Non-GST', hint: 'Outside GST: petrol, alcohol for drinking' },
+              { id: 'chg:type', label: 'It is taxed: change the invoice type' },
+            ],
+          }],
+          input: { kind: 'text', placeholder: 'Exempt, nil-rated or non-GST' },
+        };
+      }
       return {
         messages: [{
           text: `GST rate on ${bold(d!.name ?? 'it')}?`,
@@ -1301,7 +1669,7 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
       const stocked = d?.kind === 'goods' && d.inStock !== null && d.inStock !== undefined;
       return {
         messages: [{
-          text: q(stocked ? '6–7' : 7, stocked ? 'Stock and quantity' : 'Quantity',
+          text: q(stocked ? '7–8' : 8, stocked ? 'Stock and quantity' : 'Quantity',
             `How many ${d?.uqc ?? 'units'} of ${bold(d?.name ?? 'it')}?${stocked ? ` ${qtyText(d!.inStock!)} ${d!.uqc} in stock.` : ''}`),
         }],
         input: { kind: 'number', placeholder: `Quantity in ${d?.uqc ?? 'units'}` },
@@ -1319,7 +1687,7 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
         ...[5, 10].filter((p) => p !== earned).map((p) => ({ id: `disc:${p}`, label: `${p}%` })),
       ];
       return {
-        messages: [{ text: q(8, 'Discount', `Any discount on ${bold(d?.name ?? 'this line')}? Type it as 10% or ₹500.`), options }],
+        messages: [{ text: q(9, 'Discount', `Any discount on ${bold(d?.name ?? 'this line')}? Type it as 10% or ₹500.`), options }],
         input: { kind: 'text', placeholder: '10% or ₹500' },
       };
     }
@@ -1345,6 +1713,7 @@ async function ask(port: ProformaPort, st: BotState): Promise<Asked> {
             ]),
             { id: 'chg:add', label: 'Add another item' },
             { id: 'chg:customer', label: 'A different customer' },
+            { id: 'chg:type', label: 'The invoice type', hint: st.invoiceType ? INVOICE_TYPE_LABEL[st.invoiceType] : undefined },
             { id: 'chg:back', label: 'Nothing, back to the proforma', primary: true },
           ],
         }],
@@ -1443,7 +1812,7 @@ async function askInvoiceReview(port: ProformaPort, st: BotState): Promise<Asked
     const preview = await port.invoicePreview(st);
     return {
       messages: [{
-        text: q(2, 'The tax invoice', `Here is the tax invoice from ${bold(src.proformaNumber)}, at the proforma's prices and discounts. Make it?`),
+        text: q(2, 'The tax invoice', `Here is the ${(preview.title ?? 'tax invoice').toLowerCase()} from ${bold(src.proformaNumber)}${preview.typeLabel ? ` (${preview.typeLabel})` : ''}, at the proforma's prices and discounts. Make it?`),
         card: { type: 'preview', preview },
         options: [{ id: 'inv:ok', label: 'Make the tax invoice', primary: true }, { id: 'inv:other', label: 'A different proforma' }],
         links: order,
@@ -1479,7 +1848,7 @@ async function askReview(port: ProformaPort, st: BotState): Promise<Asked> {
     const preview = await port.preview(st);
     return {
       messages: [{
-        text: `Here is the proforma for ${bold(preview.customerName)}. Does it look right?`,
+        text: `Here is the ${preview.typeLabel ? `${preview.typeLabel} ` : ''}proforma for ${bold(preview.customerName)}. Does it look right?`,
         card: { type: 'preview', preview },
         options: [{ id: 'review:ok', label: 'Looks right', primary: true }, { id: 'review:change', label: 'Change something' }],
       }],
@@ -1514,7 +1883,7 @@ function askSend(port: ProformaPort, st: BotState): Asked {
     : `How should it go to ${bold(c.name)}? Creating it saves the proforma.`;
   return {
     messages: [{
-      text: q(invoicing ? 3 : 9, 'Send', `${body}${notes.length ? `  \n${notes.join(' ')}` : ''}`),
+      text: q(invoicing ? 3 : 10, 'Send', `${body}${notes.length ? `  \n${notes.join(' ')}` : ''}`),
       options,
     }],
     input: { kind: 'text', placeholder: 'Or type an email or WhatsApp number' },

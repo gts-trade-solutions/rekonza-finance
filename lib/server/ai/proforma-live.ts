@@ -34,12 +34,14 @@ import type { RoleName } from '../../types';
 import { toPaiseFromSql } from '../money-sql';
 import { logAudit } from '../audit';
 import { formatINR } from '../../money';
-import { GST_STATES, stateName, stateTaxLabel } from '../../tax/gst';
+import { GST_STATES, exportPaysIgstByDefault, lutGap, stateName } from '../../tax/gst';
+import { countryName } from '../../countries';
 import { isHsnDigits } from '../../tax/hsn';
 import { CreateInput as ContactCreateInput, checkGstin, duplicates, toRow } from '../contact-input';
 import { ItemInput } from '../services/item-input';
 import { checkNewItem, insertItem } from '../services/item-checks';
 import { createSalesOrder } from '../services/sales-documents';
+import { tradeProfile } from '../services/trade-profile';
 import { markInvoiceSent } from '../services/sales';
 import { raiseProforma, setOrderStage } from '../services/order-stages';
 import { getPolicies } from '../services/org-settings';
@@ -54,8 +56,8 @@ import { ownedBy } from '../own-records';
 import { lookupGstin } from '../integrations/gst/returns-service';
 import { companyLookups } from '../integrations/lookup-allowance';
 import { findEmail, whatsappDigits } from '../../ai/proforma-parse';
-import type { BotCustomer, BotPreview, BotProforma, BotState } from '../../ai/proforma-bot';
-import type { CustomerPrices, PortCreated, PortCustomer, PortInvoiced, PortItem, PortLookup, PortSent, ProformaPort } from './proforma-turn';
+import { invoiceTypeLabel, typeOfTreatment, type BotCustomer, type BotPreview, type BotProforma, type BotState, type TaxPref } from '../../ai/proforma-bot';
+import { taxLabelOf, type CustomerPrices, type PortCreated, type PortCustomer, type PortInvoiced, type PortItem, type PortLookup, type PortSent, type ProformaPort } from './proforma-turn';
 
 export interface LiveContext {
   orgId: number;
@@ -134,8 +136,10 @@ async function orderRow(ex: Executor, orgId: number, id: number) {
 /** What a proforma holds: its customer and lines, as a short hash. */
 function fingerprint(st: BotState) {
   const c = st.customer;
-  const lines = st.lines.map((l) => [l.itemId, l.itemId ? null : l.name, l.qty, l.ratePaise, l.discountPct, l.gstRatePct, l.hsnSac, l.uqc]);
-  return createHash('sha256').update(JSON.stringify([c?.id ?? null, c?.id ? null : [c?.name, c?.gstin, c?.stateCode, c?.address], lines])).digest('base64url');
+  const lines = st.lines.map((l) => [l.itemId, l.itemId ? null : l.name, l.qty, l.ratePaise, l.discountPct, l.gstRatePct, l.hsnSac, l.uqc, l.taxPref ?? null]);
+  return createHash('sha256').update(JSON.stringify([
+    c?.id ?? null, c?.id ? null : [c?.name, c?.gstin, c?.stateCode, c?.address, c?.country ?? null], lines, st.invoiceType, st.exportWithTax,
+  ])).digest('base64url');
 }
 
 /** A form's own input schema, its first refusal said as the form would say it. */
@@ -155,10 +159,11 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
   const { orgId } = ctx;
   const today = indiaToday();
 
-  const [org, chosen, policies] = await Promise.all([
+  const [org, chosen, policies, trade] = await Promise.all([
     ex.selectFrom('organizations').select('name').where('id', '=', orgId).executeTakeFirst(),
     ex.selectFrom('branches').select(['id', 'state_code']).where('id', '=', ctx.branchId).where('org_id', '=', orgId).executeTakeFirst(),
     getPolicies(ex, orgId),
+    tradeProfile(ex, orgId),
   ]);
   // Someone with no branch of their own (home branch Primary, kept as none) works in the primary one.
   const branch = chosen ?? await ex.selectFrom('branches').select(['id', 'state_code']).where('org_id', '=', orgId).where('is_primary', '=', 1).executeTakeFirst();
@@ -171,19 +176,20 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
   const itemCache = new Map<string, PortItem[]>();
   let stockCache: Map<string, number> | null = null;
 
-  const toItem = (r: { id: number; kind: string; name: string; sku: string | null; hsn_sac: string | null; uqc: string; sale_price: unknown; gst_rate_pct: unknown }): PortItem => ({
+  const toItem = (r: { id: number; kind: string; name: string; sku: string | null; hsn_sac: string | null; uqc: string; sale_price: unknown; gst_rate_pct: unknown; tax_pref: string | null }): PortItem => ({
     id: String(r.id), kind: r.kind === 'service' ? 'service' : 'goods', name: r.name, sku: r.sku, hsnSac: r.hsn_sac,
     uqc: r.uqc, ratePaise: toPaiseFromSql(r.sale_price as string), gstRatePct: Number(r.gst_rate_pct),
+    taxPref: (r.tax_pref ?? 'taxable') as TaxPref,
   });
-  const itemCols = ['id', 'kind', 'name', 'sku', 'hsn_sac', 'uqc', 'sale_price', 'gst_rate_pct'] as const;
+  const itemCols = ['id', 'kind', 'name', 'sku', 'hsn_sac', 'uqc', 'sale_price', 'gst_rate_pct', 'tax_pref'] as const;
   const sellable = () => ex.selectFrom('items').select(itemCols).where('org_id', '=', orgId).where('is_archived', '=', 0)
     .where('item_type', 'in', ['sales', 'sales_and_purchases']);
 
-  const toPortCustomer = (r: { id: number; display_name: string; legal_name: string | null; business_trade_name?: string | null; gstin: string | null; billing_city: string | null; state_code: string | null }): PortCustomer => ({
+  const toPortCustomer = (r: { id: number; display_name: string; legal_name: string | null; business_trade_name?: string | null; gstin: string | null; billing_city: string | null; state_code: string | null; gst_treatment: string }): PortCustomer => ({
     id: String(r.id), name: r.display_name, legalName: r.legal_name, tradeName: r.business_trade_name ?? null,
-    gstin: r.gstin, city: r.billing_city, stateCode: r.state_code,
+    gstin: r.gstin, city: r.billing_city, stateCode: r.state_code, treatment: r.gst_treatment as BotCustomer['treatment'],
   });
-  const customerCols = ['id', 'display_name', 'legal_name', 'business_trade_name', 'gstin', 'billing_city', 'state_code'] as const;
+  const customerCols = ['id', 'display_name', 'legal_name', 'business_trade_name', 'gstin', 'billing_city', 'state_code', 'gst_treatment'] as const;
   const customersQ = () => ex.selectFrom('contacts').select(customerCols).where('org_id', '=', orgId).where('is_archived', '=', 0)
     .where('kind', 'in', ['customer', 'both']);
 
@@ -222,6 +228,8 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       }
     } else {
       // The contact form's own input, checks and row (lib/server/contact-input.ts).
+      // A customer abroad has no GSTIN and no state: the place of supply is Foreign Country (96).
+      const abroad = c.treatment === 'overseas';
       const input = parseAs(ContactCreateInput, {
         kind: 'customer',
         displayName: c.name,
@@ -229,14 +237,15 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
         gstin: c.gstin,
         pan: c.gstin ? c.gstin.slice(2, 12) : null,
         gstTreatment: c.treatment,
-        stateCode: c.stateCode ?? branch!.state_code,
+        stateCode: abroad ? '96' : c.stateCode ?? branch!.state_code,
+        country: abroad ? c.country ?? null : null,
         email: (st.sendBy === 'email' || st.sendBy === 'both' ? st.email : null) ?? c.email,
         phone: (st.sendBy === 'whatsapp' || st.sendBy === 'both' ? st.phone : null) ?? c.phone,
         billingAddress: c.address,
         billingCity: c.city,
         billingPincode: c.pincode,
-        billingState: c.stateCode ? GST_STATES[c.stateCode] ?? null : null,
-        billingCountry: 'India',
+        billingState: !abroad && c.stateCode ? GST_STATES[c.stateCode] ?? null : null,
+        billingCountry: abroad ? (c.country ? countryName(c.country) : null) : 'India',
         constitution: c.constitution,
         gstStatus: c.gstStatus,
         gstRegisteredOn: c.registeredOn,
@@ -274,6 +283,8 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       }
       const input = parseAs(ItemInput, {
         kind: l.kind, name: l.name, hsnSac: l.hsnSac, uqc: l.uqc, salePricePaise: l.ratePaise, gstRatePct: l.gstRatePct,
+        // Exempt, nil-rated or non-GST, as said for a bill of supply.
+        ...(l.taxPref ? { taxPref: l.taxPref } : {}),
         itemType: 'sales_and_purchases',
       }, `new product ${l.name}`);
       await checkNewItem(orgId, input);
@@ -290,6 +301,9 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       date: today,
       placeOfSupply: c.stateCode ?? undefined,
       status: 'open',
+      // The type asked first: an export's IGST as chosen (true paid, false under the LUT), a bill of supply's no tax.
+      ...(c.treatment === 'overseas' && st.exportWithTax !== null ? { exportFromSource: st.exportWithTax } : {}),
+      billOfSupply: st.invoiceType === 'bos',
       lines: st.lines.map((l, i) => ({
         itemId: lineItemIds[i], hsnSac: l.hsnSac, qty: l.qty, uqc: l.uqc,
         ratePaise: l.ratePaise, discountPct: l.discountPct, gstRatePct: l.gstRatePct,
@@ -300,7 +314,7 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
 
   async function readPreview(trx: Trx, st: BotState, b: Awaited<ReturnType<typeof build>>): Promise<BotPreview> {
     const head = await trx.selectFrom('sales_orders')
-      .select(['subtotal', 'cgst', 'sgst', 'igst', 'cess', 'total', 'place_of_supply', 'supply_type', 'shipping_charge', 'adjustment'])
+      .select(['subtotal', 'cgst', 'sgst', 'igst', 'cess', 'total', 'place_of_supply', 'supply_type', 'shipping_charge', 'adjustment', 'bill_of_supply'])
       .where('id', '=', b.so.id).executeTakeFirstOrThrow();
     const lines = await trx.selectFrom('sales_order_lines')
       .select(['description', 'hsn_sac', 'qty', 'uqc', 'rate', 'discount_pct', 'gst_rate_pct', 'taxable', 'cgst', 'sgst', 'igst', 'cess', 'line_total', 'item_id'])
@@ -314,7 +328,8 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       gstin: c.gstin,
       address: [c.address, [c.city, c.pincode].filter(Boolean).join(' ')].filter(Boolean).join(', ') || null,
       placeOfSupply: `${head.place_of_supply} - ${stateName(head.place_of_supply)}`,
-      taxLabel: supply === 'intra' ? `CGST + ${stateTaxLabel(head.place_of_supply)}` : supply === 'inter' || supply === 'export_with_tax' ? 'IGST' : 'No GST',
+      taxLabel: taxLabelOf(supply, head.place_of_supply, Number(head.bill_of_supply) === 1),
+      typeLabel: invoiceTypeLabel(Number(head.bill_of_supply) === 1 ? 'bos' : st.invoiceType ?? typeOfTreatment(c.treatment), supply),
       lines: lines.map((l, i) => {
         const gross = Math.round(p(l.rate) * Number(l.qty));
         return {
@@ -369,7 +384,7 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
   /** The invoice the order's Ready for delivery raises, read back: the same card as the proforma's. */
   async function readInvoice(trx: Trx, invoiceId: number, st: BotState, ready: { challan: { number: string } | null; closedChallans: { number: string }[]; openChallans: number }, partly: boolean): Promise<BotPreview> {
     const head = await trx.selectFrom('invoices')
-      .select(['branch_id', 'subtotal', 'cgst', 'sgst', 'igst', 'cess', 'tcs', 'total', 'round_off', 'shipping_charge', 'adjustment', 'adjustment_label', 'place_of_supply', 'supply_type', 'invoice_date', 'due_date', 'status'])
+      .select(['branch_id', 'subtotal', 'cgst', 'sgst', 'igst', 'cess', 'tcs', 'total', 'round_off', 'shipping_charge', 'adjustment', 'adjustment_label', 'place_of_supply', 'supply_type', 'invoice_date', 'due_date', 'status', 'bill_of_supply'])
       .where('id', '=', invoiceId).executeTakeFirstOrThrow();
     const lines = await trx.selectFrom('invoice_lines')
       .select(['description', 'hsn_sac', 'qty', 'uqc', 'rate', 'discount_pct', 'gst_rate_pct', 'taxable', 'cgst', 'sgst', 'igst', 'cess', 'line_total', 'item_id'])
@@ -396,13 +411,15 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       { label: head.adjustment_label || 'Adjustment', paise: p(head.adjustment) },
       { label: 'TCS', paise: p(head.tcs) },
     ].filter((e) => e.paise !== 0);
+    const bos = Number(head.bill_of_supply) === 1;
     return {
-      title: 'Tax invoice',
+      title: bos ? 'Bill of supply' : 'Tax invoice',
       customerName: c?.legalName || c?.name || st.source?.customerName || '',
       gstin: c?.gstin ?? null,
       address: c ? [c.address, [c.city, c.pincode].filter(Boolean).join(' ')].filter(Boolean).join(', ') || null : null,
       placeOfSupply: `${head.place_of_supply} - ${stateName(head.place_of_supply)}`,
-      taxLabel: supply === 'intra' ? `CGST + ${stateTaxLabel(head.place_of_supply)}` : supply === 'inter' || supply === 'export_with_tax' ? 'IGST' : 'No GST',
+      taxLabel: taxLabelOf(supply, head.place_of_supply, bos),
+      typeLabel: invoiceTypeLabel(bos ? 'bos' : c ? typeOfTreatment(c.treatment) : null, supply),
       lines: lines.map((l) => {
         const gross = Math.round(p(l.rate) * Number(l.qty));
         return {
@@ -434,6 +451,7 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
     branchStateCode: branch.state_code,
     hsnDigits: isHsnDigits(policies.hsn?.digits) ? policies.hsn.digits : 4,
     mailReady: mail.ready,
+    exports: { lutArn: trade.lutArn, lutGap: lutGap(trade, today), defaultWithTax: exportPaysIgstByDefault(trade, today) },
 
     async customers() {
       return (customerCache ??= (await customersQ().orderBy('display_name').limit(5000).execute()).map(toPortCustomer));
@@ -451,12 +469,12 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
       if (!ids.length) return (await customersQ().orderBy('display_name').limit(5).execute()).map(toPortCustomer);
       const found = await customersQ().where('id', 'in', ids).execute();
       const by = new Map(found.map((r) => [r.id, toPortCustomer(r)]));
-      return ids.map((id) => by.get(id)).filter((c): c is PortCustomer => !!c).slice(0, 5);
+      return ids.map((id) => by.get(id)).filter((c): c is PortCustomer => !!c);
     },
 
     async customer(id) {
       const r = await ex.selectFrom('contacts')
-        .select(['id', 'display_name', 'legal_name', 'business_trade_name', 'gstin', 'gst_treatment', 'state_code', 'billing_address', 'billing_street2', 'billing_city', 'billing_pincode', 'email', 'phone', 'mobile', 'gst_status', 'constitution', 'gst_registered_on'])
+        .select(['id', 'display_name', 'legal_name', 'business_trade_name', 'gstin', 'gst_treatment', 'state_code', 'country', 'billing_address', 'billing_street2', 'billing_city', 'billing_pincode', 'email', 'phone', 'mobile', 'gst_status', 'constitution', 'gst_registered_on'])
         .where('id', '=', Number(id)).where('org_id', '=', orgId).where('kind', 'in', ['customer', 'both']).where('is_archived', '=', 0)
         .executeTakeFirst();
       if (!r) return null;
@@ -464,6 +482,7 @@ export async function livePort(ctx: LiveContext, opts: LiveOptions = {}): Promis
         id: String(r.id), name: r.display_name, gstin: r.gstin, legalName: r.legal_name, tradeName: r.business_trade_name,
         address: [r.billing_address, r.billing_street2].filter(Boolean).join(', ') || null, city: r.billing_city, pincode: r.billing_pincode,
         stateCode: r.state_code, treatment: r.gst_treatment as BotCustomer['treatment'], email: r.email, phone: r.mobile || r.phone,
+        country: r.country && /^[A-Z]{2}$/.test(r.country) ? r.country : null,
         gstStatus: r.gst_status, constitution: r.constitution,
         registeredOn: r.gst_registered_on ? String(r.gst_registered_on).slice(0, 10) : null, source: 'book',
       };

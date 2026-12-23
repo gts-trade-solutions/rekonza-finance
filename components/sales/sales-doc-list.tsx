@@ -143,7 +143,7 @@ export function SalesDocList({ kind }: { kind: SalesDocKindZ }) {
                 <Link href={`${info.base}/new`} data-slot="doc-new"><Plus className="size-4" /> New</Link>
               </Button>
             )}
-            {/* The proforma assistant (components/ai/proforma-bot.tsx): a proforma by answering nine questions. */}
+            {/* The proforma assistant (components/ai/proforma-bot.tsx): a proforma by answering ten questions, the type of invoice first. */}
             {canCreate && kind === 'sales-order' && (
               <Button size="sm" variant="outline" className="gap-1.5" onClick={() => openProforma()} data-slot="doc-proforma-ai">
                 <Sparkles className="size-4" /> Proforma with AI

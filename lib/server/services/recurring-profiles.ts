@@ -96,6 +96,19 @@ export async function checkProfile(ex: Executor, orgId: number, input: ProfileIn
       && (await registrationOn(ex, orgId, input.startDate)) === 'regular') {
     throw badRequest('A bill of supply carries no tax: every line must be exempt, nil-rated or non-GST (0%). Raise a tax invoice for taxable goods.');
   }
+  // Nor cess, which a line takes from its HSN code (or its item's) as each invoice is raised: refused
+  // here, once, rather than on every run (services/sales.ts refuses it on the invoice too).
+  if (input.entityType === 'bill_of_supply' && (await registrationOn(ex, orgId, input.startDate)) === 'regular') {
+    const itemIds = input.lines.filter((l) => l.itemId && !l.hsnSac).map((l) => Number(l.itemId));
+    const itemHsn = new Map(itemIds.length
+      ? (await ex.selectFrom('items').select(['id', 'hsn_sac']).where('org_id', '=', orgId).where('id', 'in', itemIds).execute()).map((i) => [Number(i.id), i.hsn_sac] as const)
+      : []);
+    const codes = [...new Set(input.lines.map((l) => l.hsnSac || (l.itemId ? itemHsn.get(Number(l.itemId)) : null)).filter((c): c is string => !!c))];
+    const cessed = codes.length
+      ? await ex.selectFrom('hsn_codes').select('code').where('org_id', '=', orgId).where('is_active', '=', 1).where('code', 'in', codes).where('cess_rate_pct', '>', '0' as never).executeTakeFirst()
+      : undefined;
+    if (cessed) throw badRequest(`A bill of supply carries no tax, and HSN code ${cessed.code} carries cess. Raise a tax invoice.`);
+  }
   if (input.priceListId) {
     const pl = await ex.selectFrom('price_lists').select(['id', 'is_active']).where('id', '=', input.priceListId).where('org_id', '=', orgId).executeTakeFirst();
     if (!pl) throw badRequest('That price list does not exist.');

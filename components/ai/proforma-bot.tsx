@@ -3,7 +3,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // The proforma assistant: a conversation that ends in a proforma invoice.
 //
-// It asks the client's nine questions one at a time (lib/ai/proforma-bot.ts),
+// It asks the client's ten questions one at a time (lib/ai/proforma-bot.ts),
 // with a button for each likely answer, and takes typed answers too. The
 // server reads each answer and asks the next question (POST /api/ai/proforma);
 // this screen holds the conversation, shows the cards — the customer the
@@ -384,9 +384,17 @@ function Card({ card }: { card: BotCard }) {
       return (
         <div className="overflow-hidden rounded-md border bg-background text-[13px]" data-slot="proforma-preview" data-kind={p.title ? 'invoice' : 'proforma'}>
           <div className="border-b bg-muted/40 px-3 py-2">
-            <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-              {p.title ?? 'Proforma invoice'} · {dmy(p.date)}{p.dueDate ? ` · due ${dmy(p.dueDate)}` : ''}
-            </p>
+            <div className="flex items-start justify-between gap-2">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                {p.title ?? 'Proforma invoice'} · {dmy(p.date)}{p.dueDate ? ` · due ${dmy(p.dueDate)}` : ''}
+              </p>
+              {/* Question 1's answer: the type of invoice it is. */}
+              {p.typeLabel && (
+                <span className="shrink-0 rounded-full border border-primary/30 bg-primary/10 px-2 py-px text-[11px] font-medium text-primary" data-slot="proforma-type">
+                  {p.typeLabel}
+                </span>
+              )}
+            </div>
             <p className="font-semibold">{p.customerName}</p>
             <p className="text-xs text-muted-foreground">
               {p.gstin ? `GSTIN ${p.gstin} · ` : ''}Place of supply {p.placeOfSupply} · {p.taxLabel}

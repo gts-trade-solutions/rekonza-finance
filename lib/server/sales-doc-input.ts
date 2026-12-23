@@ -82,6 +82,8 @@ export const CreateInput = z.discriminatedUnion('kind', [
     deliveryMethod: z.string().max(100).nullish(),
     status: z.enum(['draft', 'open']).optional(),
     reverseCharge: z.boolean().optional(),
+    /** A bill of supply: exempt, nil-rated or non-GST goods, no GST (migration 141). Left out on an edit, it stays as it was. */
+    billOfSupply: z.boolean().optional(),
     ...ZOHO,
     ...EXTRAS,
   }),
@@ -148,7 +150,7 @@ export function toSalesDocInput(input: SalesDocBody, branch: number): SalesDocIn
         branchId: branch, customerId, date: input.date, expectedShipDate: input.expectedShipDate ?? null,
         lines: mapLines(input.lines), placeOfSupply: input.placeOfSupply, notes: input.notes, voucherTypeId: toNum(input.voucherTypeId),
         ...zohoInput(input), paymentTerms: input.paymentTerms ?? null, deliveryMethod: input.deliveryMethod ?? null, status: input.status,
-        reverseCharge: input.reverseCharge, ...extras(input),
+        reverseCharge: input.reverseCharge, billOfSupply: input.billOfSupply, ...extras(input),
       } };
     case 'challan':
       return { kind: 'challan', input: {

@@ -13,6 +13,7 @@ import { db } from '../lib/server/db';
 import { livePort } from '../lib/server/ai/proforma-live';
 import type { ProformaDemoRecording } from '../lib/server/ai/proforma-demo';
 import { isValidGstin } from '../lib/tax/gst';
+import { tradeProfile } from '../lib/server/services/trade-profile';
 import type { BotCustomer } from '../lib/ai/proforma-bot';
 
 const OUT = join(process.cwd(), 'lib', 'server', 'ai', 'proforma-demo.json');
@@ -86,8 +87,14 @@ async function main() {
         ratePaise: Math.round(Number(r.rate) * 100), gstRatePct: Number(r.gst_rate_pct), qty: left, discountPct: Number(r.discount_pct),
         discountLabel: Number(r.discount_pct) ? `${Number(r.discount_pct)}%` : null, inStock: null,
       } as const));
+    // Its own type, which the invoice keeps: a bill of supply, an export under the LUT or with IGST.
+    const so = await db.selectFrom('sales_orders').select(['bill_of_supply', 'supply_type']).where('id', '=', Number(p.salesOrderId)).executeTakeFirstOrThrow();
+    const tax = {
+      billOfSupply: Number(so.bill_of_supply) === 1,
+      exportWithTax: so.supply_type === 'export_with_tax' ? true : so.supply_type === 'export_lut' ? false : null,
+    };
     // A state carries at most 50 lines: a longer proforma is left out of the demo's list.
-    if (lines.length && lines.length <= 50) proformas.push({ ...p, lines: lines.map((l) => ({ ...l })) });
+    if (lines.length && lines.length <= 50) proformas.push({ ...p, ...tax, lines: lines.map((l) => ({ ...l })) });
   }
 
   // Two sample GST records, plainly made up, so a visitor sees the address fill
@@ -118,6 +125,8 @@ async function main() {
     lastNumbers: { so: await last('number'), pi: await last('proforma_number'), inv: lastInvoice, dc: lastChallan },
     proformas,
     samples,
+    // Its LUT, for an export's "under the LUT or with IGST" (question 1, Export).
+    exports: (({ lutDeclared, lutArn, lutValidFrom, lutValidTo, exportIgst }) => ({ lutDeclared, lutArn, lutValidFrom, lutValidTo, exportIgst }))(await tradeProfile(db, org.id)),
   };
   const json = JSON.stringify(recording);
   writeFileSync(OUT, json);

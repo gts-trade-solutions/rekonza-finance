@@ -1,5 +1,8 @@
 // The proforma assistant, through the screens, on the seeded demo book:
 //
+//   - question 1, the type of invoice: the five buttons; an export to a
+//     customer abroad under the LUT, and a bill of supply of exempt goods,
+//     through the screens; an SEZ unit and a B2C buyer through the API;
 //   - Sales → Sales Orders → "Proforma with AI": an existing customer typed,
 //     Back one answer, goods from the buttons with the stock card, quantity,
 //     5% off, a new service with its SAC code and rate, the review, the panel
@@ -135,10 +138,11 @@ const GSTIN = DEMO ? '29AAKCS4821M1ZS' : withCheck(`29AAKCS${tag.slice(-4)}M1Z`)
 const BAD_GSTIN = GSTIN.slice(0, 14) + (GSTIN[14] === '1' ? '2' : '1');
 
 const rupees = (paise) => `₹${(paise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-const firstWordUnique = recording.items.filter((i) => i.kind === 'goods' && i.stock).find((i) => {
+const firstWordUnique = recording.items.filter((i) => i.kind === 'goods' && i.stock && i.gstRatePct > 0).find((i) => {
   const w = i.name.split(/\s+/)[0].toLowerCase();
   return w.length > 4 && recording.items.filter((j) => j.name.toLowerCase().includes(w)).length === 1;
 });
+const word = firstWordUnique.name.split(/\s+/)[0].toLowerCase();
 
 try {
   // ── 1. Sales Orders → Proforma with AI, as the admin. ─────────────────────
@@ -148,9 +152,14 @@ try {
   ok('Sales Orders has the "Proforma with AI" button', await page.locator('[data-slot="doc-proforma-ai"]').count() === 1);
   await page.locator('[data-slot="doc-proforma-ai"]').click();
   const b = driver(page, '[data-slot="ai-panel"]');
-  await b.expect('it opens on question 1', 'company');
-  ok('question 1 of 9', /Question 1 of 9/.test(await b.progress()), await b.progress());
+  await b.expect('it opens on question 1, the type of invoice', 'type');
+  ok('question 1 of 10', /Question 1 of 10/.test(await b.progress()), await b.progress());
   if (DEMO) ok('the demo says nothing is saved', /demo: nothing is saved/.test(await b.progress()));
+  const types = await b.options('type:');
+  ok('five types: B2B, B2C, Export, SEZ, Bill of Supply', types.map((t) => t.text.split('\n')[0]).join(', ') === 'B2B, B2C, Export, SEZ, Bill of Supply', types.map((t) => t.text.replace(/\s+/g, ' ')).join(' | '));
+  await b.pick('type:b2b');
+  await b.expect('B2B → question 2, the company', 'company');
+  ok('question 2 of 10', /Question 2 of 10/.test(await b.progress()), await b.progress());
   const recent = await b.options('cust:');
   ok('recent customers are offered as buttons', recent.length >= 3, recent.map((r) => r.text.split('\n')[0]).join(', '));
 
@@ -158,7 +167,7 @@ try {
   await b.expect('a customer typed in lower case is found', 'kind');
   ok('their card shows the GSTIN on file', /29AABCA1111A1ZN/.test(await b.bot.locator('[data-slot="proforma-customer"]').last().innerText()));
   await b.bot.getByRole('button', { name: 'Back one answer' }).click();
-  await b.expect('Back one answer goes back to question 1', 'company');
+  await b.expect('Back one answer goes back to question 2', 'company');
   await b.pick(recent.find((r) => /Apex/.test(r.text))?.id ?? recent[0].id);
   await b.expect('picked from the buttons instead', 'kind');
 
@@ -206,6 +215,7 @@ try {
   const previewText = await preview.innerText();
   ok('the preview has both lines, the new one marked', previewText.includes(stockedItem?.name ?? '') && previewText.includes(service) && /new/i.test(previewText), previewText.slice(0, 300).replace(/\s+/g, ' '));
   ok('Apex is in Karnataka: IGST', /IGST/.test(previewText));
+  ok('the preview carries the type: B2B', (await preview.locator('[data-slot="proforma-type"]').innerText()) === 'B2B');
   const total = await b.bot.locator('[data-slot="proforma-total"]').last().innerText();
 
   // Closed half-way, the conversation is still there when the panel opens again.
@@ -219,7 +229,7 @@ try {
   await b.expect('"Proforma with AI" pressed again shows the proforma under way, not a new one', 'review');
 
   await b.pick('review:ok');
-  await b.expect('Looks right → question 9, send', 'send');
+  await b.expect('Looks right → question 10, send', 'send');
   ok('the send buttons show the email and number on file', /\+91/.test((await b.options('send:whatsapp'))[0]?.text ?? ''));
   await b.pick('send:both');
   await b.expect('email and number on file: made at once', 'done');
@@ -336,6 +346,135 @@ try {
     ok('the sample company has none open: said, with a way to make one', (await bd.latest()).some((m) => /no open proforma yet/.test(m.text)) && (await bd.options('restart')).length === 1);
   }
 
+  // ── 1c. Question 1's types: an export, a bill of supply; an SEZ unit and a B2C buyer by the API. ──
+  {
+    await admin.go('/sales/sales-orders');
+    await page.locator('[data-slot="doc-proforma-ai"]').click();
+    const bt = driver(page, '[data-slot="ai-panel"]');
+    if ((await bt.step()) !== 'type') {
+      await bt.bot.getByRole('button', { name: 'Start over' }).click();
+    }
+    await bt.expect('a new proforma opens on the type of invoice', 'type');
+    await bt.pick('type:export');
+    await bt.expect('Export → question 2, the company', 'company');
+    const abroad = await bt.options('cust:');
+    ok('Export: only the customers abroad are offered', abroad.length >= 1 && abroad.every((o) => /Gulf|Colombo/i.test(o.text)), abroad.map((o) => o.text.split('\n')[0]).join(', '));
+    await bt.pick(abroad.find((o) => /Gulf/i.test(o.text))?.id ?? abroad[0].id);
+    await bt.expect('a customer abroad → under the LUT or with IGST', 'export-tax');
+    ok('the LUT is offered with its ARN', (await bt.options('tax:lut'))[0]?.text.includes('AD33'), (await bt.options('tax:lut'))[0]?.text);
+    await bt.pick('tax:lut');
+    await bt.expect('under the LUT → goods or service', 'kind');
+    s = await bt.say(`${word} 2 nos`);
+    if (s === 'discount') s = await bt.pick('disc:none');
+    ok('the line says no IGST', (await bt.latest()).some((m) => /no IGST/.test(m.text)), (await bt.latest()).map((m) => m.text).join(' | ').slice(0, 200));
+    await bt.pick('more:no');
+    await bt.expect('→ the review', 'review');
+    const exp = bt.bot.locator('[data-slot="proforma-preview"]').last();
+    const expText = await exp.innerText();
+    ok('the export proforma: "Export under LUT (no IGST)", place of supply 96, no IGST', (await exp.locator('[data-slot="proforma-type"]').innerText()) === 'Export under LUT (no IGST)'
+      && /96 - /.test(expText) && /No IGST \(export under LUT\)/.test(expText), expText.slice(0, 240).replace(/\s+/g, ' '));
+    const expTotal = await bt.bot.locator('[data-slot="proforma-total"]').last().innerText();
+    ok('at the rate with no tax', expTotal.replace(/\s/g, '') === rupees(Math.round((firstWordUnique.ratePaise * 2) / 100) * 100), `${expTotal} vs ${rupees(firstWordUnique.ratePaise * 2)}`);
+    await bt.pick('review:ok');
+    s = await bt.pick('send:none');
+    ok('the export proforma is made', s === 'done', s);
+    if (!DEMO) {
+      const href = (await bt.bot.locator('[data-slot="proforma-links"] a').evaluateAll((els) => els.map((e) => e.getAttribute('href')))).find((h) => /as=proforma/.test(h));
+      await admin.go(href);
+      const printed = await page.locator('body').innerText();
+      ok('its print says it is an export under the LUT', /Export under LUT, without IGST/i.test(printed), printed.match(/[^\n]*LUT[^\n]*/)?.[0]);
+      await admin.go('/sales/sales-orders');
+      await page.locator('[data-slot="doc-proforma-ai"]').click();
+    }
+
+    // A bill of supply: only what carries no GST is offered.
+    if ((await bt.step()) !== 'type') await bt.pick('restart');
+    await bt.expect('another proforma → the type again', 'type');
+    await bt.pick('type:bos');
+    await bt.expect('Bill of Supply → the company', 'company');
+    const customers = await bt.options('cust:');
+    await bt.pick(customers[0].id);
+    s = await bt.step();
+    ok('a customer in India → goods or service', s === 'kind', s);
+    await bt.pick('kind:goods');
+    const zero = await bt.options('item:');
+    const zeroNames = recording.items.filter((i) => i.kind === 'goods' && i.gstRatePct === 0).map((i) => i.name);
+    ok('only the goods that carry no GST are offered', zero.length >= 1 && zero.every((o) => zeroNames.includes(o.text.split('\n')[0])), zero.map((o) => o.text.split('\n')[0]).join(', '));
+    ok('with a way to change the type', (await bt.options('chg:type')).length === 1);
+    s = await bt.say(`${word} 1 nos`);
+    ok('a taxed product is refused for a bill of supply, with the reason', s === 'product' && (await bt.latest()).some((m) => m.tone === 'warn' && /can't go on a bill of supply/.test(m.text)), s);
+    await bt.pick(zero[0].id);
+    s = await bt.say('5');
+    if (s === 'discount') s = await bt.pick('disc:none');
+    ok('the line says no GST', (await bt.latest()).some((m) => /no GST/.test(m.text)), (await bt.latest()).map((m) => m.text).join(' | ').slice(0, 200));
+    await bt.pick('more:no');
+    await bt.expect('→ the review', 'review');
+    const bos = bt.bot.locator('[data-slot="proforma-preview"]').last();
+    const bosText = await bos.innerText();
+    ok('the bill of supply: "Bill of Supply", no GST', (await bos.locator('[data-slot="proforma-type"]').innerText()) === 'Bill of Supply' && /No GST \(bill of supply\)/.test(bosText), bosText.slice(0, 240).replace(/\s+/g, ' '));
+    await bt.pick('review:ok');
+    s = await bt.pick('send:none');
+    ok('the bill of supply proforma is made', s === 'done', s);
+    const bosPrint = DEMO ? null : (await bt.bot.locator('[data-slot="proforma-links"] a').evaluateAll((els) => els.map((e) => e.getAttribute('href')))).find((h) => /sales-order\/\d+/.test(h ?? ''));
+    const bosSoId = bosPrint?.match(/sales-order\/(\d+)/)?.[1];
+    await bt.pick('inv:this');
+    await bt.expect('its invoice → to check', 'inv-review');
+    const bosInv = await bt.bot.locator('[data-slot="proforma-preview"][data-kind="invoice"]').last().innerText();
+    ok('its invoice is a bill of supply too', /^Bill of supply/im.test(bosInv) && /Bill of Supply/.test(bosInv), bosInv.slice(0, 160).replace(/\s+/g, ' '));
+    await bt.pick('inv:ok');
+    s = await bt.pick('send:none');
+    ok('made', s === 'inv-done', s);
+    if (!DEMO) {
+      const invHref = (await bt.bot.locator('[data-slot="proforma-links"] a').evaluateAll((els) => els.map((e) => e.getAttribute('href')))).find((h) => /^\/sales\/invoices\/\d+$/.test(h));
+      const one = (await admin.api('GET', `/api/invoices/${invHref.split('/').pop()}`)).body;
+      ok('on file as a bill of supply, with no tax', JSON.stringify(one).includes('"billOfSupply":true') || JSON.stringify(one).includes('"bill_of_supply":1'), JSON.stringify(one).slice(0, 200));
+    }
+    await bt.bot.getByRole('button', { name: 'Close' }).click();
+    // Its sales order says so; and the order form has the box, to make one or turn one back.
+    if (!DEMO) {
+      ok('the bill of supply\'s sales order is found', !!bosSoId, bosPrint);
+      await admin.go(`/sales/sales-orders/${bosSoId}`);
+      await page.getByText('Details', { exact: true }).first().click();
+      await page.waitForTimeout(500);
+      ok('the sales order says Bill of Supply', /Bill of Supply\s*Yes: no GST/i.test(await page.locator('main').innerText()));
+    }
+    await admin.go('/sales/sales-orders/new');
+    await page.locator('[data-slot="bill-of-supply"]').first().waitFor({ timeout: 30000 }).catch(() => {});
+    ok('the sales order form has the bill-of-supply box', (await page.locator('[data-slot="bill-of-supply"]').count()) === 1);
+
+    // A company whose name has "Exports" in it is a company, not an export (the independent check's case).
+    const named = (await admin.api('POST', '/api/ai/proforma', { answer: { text: 'make a proforma for Race Auto Exports Pvt Ltd' } })).body;
+    ok('"Race Auto Exports Pvt Ltd" is kept as the company, and the type asked', named?.state?.step === 'type' && named.state.invoiceType === null && named.state.seed === 'Race Auto Exports Pvt Ltd', JSON.stringify(named?.state ?? named).slice(0, 160));
+    const typed = (await admin.api('POST', '/api/ai/proforma', { state: named.state, answer: { choice: 'type:b2b' } })).body;
+    ok('B2B: taken up for question 2 as a business in India', typed?.state?.invoiceType === 'b2b' && !['country', 'type', 'company'].includes(typed.state.step) && /Race Auto Exports/.test(typed.state.customer?.name ?? typed.state.typed ?? ''), `${typed?.state?.step} ${typed?.state?.customer?.name}`);
+    // An export to a new company: its country, with a way back to question 1.
+    const country = (await admin.api('POST', '/api/ai/proforma', { answer: { text: 'make an export proforma for Lanka Tyre Traders' } })).body;
+    ok('an export to a new company asks the country, with a way back', country?.state?.step === 'country' && country.messages.some((m) => m.options?.some((o) => o.id === 'chg:type')), country?.state?.step);
+
+    // An SEZ unit and a B2C buyer, through the API, to the review.
+    // A name close to some on file: the one on file (an SEZ unit), or added as new (a B2C buyer).
+    const viaApi = async (opening, answers, pickFirst = 'cust:') => {
+      let at = (await admin.api('POST', '/api/ai/proforma', { answer: { text: opening } })).body;
+      for (const a of answers) {
+        if (at?.state?.step === 'company-pick') {
+          const pick = at.messages.flatMap((m) => m.options ?? []).find((o) => o.id.startsWith(pickFirst));
+          at = (await admin.api('POST', '/api/ai/proforma', { state: at.state, answer: { choice: pick.id } })).body;
+        }
+        at = (await admin.api('POST', '/api/ai/proforma', { state: at.state, answer: a })).body;
+      }
+      return at;
+    };
+    const previewOf = (at) => at?.messages?.find((m) => m.card?.type === 'preview')?.card?.preview;
+    const sez = await viaApi('make an SEZ proforma for Falcon Exports', [{ text: `${word} 1 nos` }, { choice: 'disc:none' }, { choice: 'more:no' }]);
+    const sp = previewOf(sez);
+    ok('an SEZ unit (asked for in so many words): "SEZ (no IGST)", no tax', sez?.state?.invoiceType === 'sez' && sp?.typeLabel === 'SEZ (no IGST)' && sp.igstPaise === 0 && sp.cgstPaise === 0,
+      `${sez?.state?.step} ${JSON.stringify(sp ?? sez?.messages?.map((m) => m.text)).slice(0, 200)}`);
+    const b2c = await viaApi(`make a B2C proforma for Walk-in Buyer ${tag}`, [{ text: '2 Beach Road, Chennai 600001' }, { text: `${word} 1 nos` }, { choice: 'disc:none' }, { choice: 'more:no' }], 'newco');
+    const bp = previewOf(b2c);
+    ok('a B2C buyer: no GSTIN asked, "B2B" not shown, CGST + SGST in Tamil Nadu', b2c?.state?.invoiceType === 'b2c' && bp?.typeLabel === 'B2C' && !bp.gstin && /CGST/.test(bp.taxLabel),
+      `${b2c?.state?.step} ${JSON.stringify(bp ?? b2c?.messages?.map((m) => m.text)).slice(0, 200)}`);
+  }
+
   // ── 2. A new company by GSTIN, typed answers. ──────────────────────────────
   let pi2 = null;
   const company = `Kaveri Test ${tag}`;
@@ -346,12 +485,15 @@ try {
     await page.locator('[data-slot="ai-input"]').press('Enter');
     b2 = driver(page, 'main');
     let first = await b2.step();
+    ok('a proforma asked for on the AI page opens the assistant on the type, for that company', first === 'type' && (await b2.latest()).some((m) => m.text.includes(company)), first);
+    first = await b2.say('b2b');
     // Runs before this one added a "Kaveri Test …": offered, with "add as new".
     if (first === 'company-pick') first = await b2.pick('newco');
-    ok('a proforma asked for on the AI page opens the assistant with question 1 answered', first === 'gstin', first);
+    ok('"b2b" typed → question 2 answered from the request', first === 'gstin', first);
   } else {
     await page.locator('[data-slot="ai-proforma"]').click();
     b2 = driver(page, 'main');
+    await b2.pick('type:b2b');
     let first = await b2.say(company);
     if (first === 'company-pick') first = await b2.pick('newco');
     ok('a new company → its GSTIN', first === 'gstin', first);
@@ -368,7 +510,6 @@ try {
     s = await b2.say('Plot 9, Peenya Industrial Area, Bengaluru 560058');
   }
   ok('→ goods or service', s === 'kind', s);
-  const word = firstWordUnique.name.split(/\s+/)[0].toLowerCase();
   s = await b2.say(`${word} 3 nos 10%`);
   ok(`a product named with its quantity and discount ("${word} 3 nos 10%") is added at once`, s === 'more', s);
   s = await b2.say('no');
@@ -421,7 +562,7 @@ try {
     // The admin leaves a proforma open (through the assistant's API), so a sales user's list can be seen to leave it out.
     const adm = await session('arun');
     let at = (await adm.api('POST', '/api/ai/proforma', { answer: { text: 'make a proforma for apex motors' } })).body;
-    for (const answer of [{ text: `${word} 1 nos` }, { choice: 'disc:none' }, { choice: 'more:no' }, { choice: 'review:ok' }, { choice: 'send:none' }]) {
+    for (const answer of [{ choice: 'type:b2b' }, { text: `${word} 1 nos` }, { choice: 'disc:none' }, { choice: 'more:no' }, { choice: 'review:ok' }, { choice: 'send:none' }]) {
       at = (await adm.api('POST', '/api/ai/proforma', { state: at.state, answer })).body;
     }
     const adminOpen = at?.state?.result;
@@ -431,6 +572,7 @@ try {
     ok('a sales user has the button', await sales.page.locator('[data-slot="doc-proforma-ai"]').count() === 1);
     await sales.page.locator('[data-slot="doc-proforma-ai"]').click();
     const b3 = driver(sales.page, '[data-slot="ai-panel"]');
+    await b3.pick('type:b2b');
     await b3.say('apex motors');
     await b3.say(`${word} 1 nos`);
     await b3.pick('disc:none');
@@ -456,8 +598,9 @@ try {
     ok('the Sales Orders list behind shows it invoiced, without a reload', /invoiced|ready/i.test(await rowOf(so3).innerText().catch(() => '')), (await rowOf(so3).innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 160));
     await b3.bot.getByRole('button', { name: 'Close' }).click();
     await sales.page.locator('[data-slot="doc-proforma-ai"]').click();
-    await b3.expect('once made and closed, the button starts a new proforma', 'company');
+    await b3.expect('once made and closed, the button starts a new proforma', 'type');
     // Another one, for the list of their own.
+    await b3.pick('type:b2b');
     await b3.say('apex motors');
     await b3.say(`${word} 1 nos`);
     await b3.pick('disc:none');
@@ -492,7 +635,7 @@ try {
       ok('a staff user may make proformas', await staff.page.locator('[data-slot="doc-proforma-ai"]').count() === 1);
       ok('but has no invoice button (no right to edit sales)', await staff.page.locator('[data-slot="doc-proforma-invoice-ai"]').count() === 0);
       const asked = (await staff.api('POST', '/api/ai/proforma', { answer: { text: `convert ${pi3} to invoice` } })).body;
-      ok('asked by typing, told why, and left at question 1', asked?.state?.step === 'company' && asked.messages.some((m) => m.tone === 'warn' && /needs the right to edit sales/.test(m.text)), asked?.messages?.[0]?.text?.slice(0, 120));
+      ok('asked by typing, told why, and left at question 1', asked?.state?.step === 'type' && asked.messages.some((m) => m.tone === 'warn' && /needs the right to edit sales/.test(m.text)), asked?.messages?.[0]?.text?.slice(0, 120));
       await staff.ctx.close();
     } finally {
       const back = await adm.api('POST', '/api/settings/users', { action: 'update', id: suresh.id, role: suresh.role, customRoleId: suresh.customRoleId });

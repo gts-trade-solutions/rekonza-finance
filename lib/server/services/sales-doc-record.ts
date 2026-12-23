@@ -139,6 +139,8 @@ export async function salesDocRecord(orgId: number, kind: EditableSalesDoc, id: 
     adjustmentLabel: str(row.adjustment_label),
     /** Reverse charge: the buyer pays the GST (quotes and orders). */
     reverseCharge: Number(row.reverse_charge ?? 0) === 1,
+    /** A sales order made as a bill of supply (migration 141): its invoice is one too. */
+    billOfSupply: Number(row.bill_of_supply ?? 0) === 1,
     retainerPct: row.retainer_pct != null ? Number(row.retainer_pct) : null,
     lines: lines.map((l) => ({
       lineId: String(l.id),

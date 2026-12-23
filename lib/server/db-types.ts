@@ -3369,6 +3369,7 @@ export interface SalesOrderLines {
 export interface SalesOrders {
   adjustment: Generated<Decimal>;
   adjustment_label: string | null;
+  bill_of_supply: Generated<number>;
   branch_id: number;
   cess: Generated<Decimal>;
   cgst: Generated<Decimal>;

@@ -15,7 +15,7 @@
 // takes over a conversation, with the history beside it.
 //
 // The same panel holds the proforma assistant (components/ai/proforma-bot.tsx),
-// which makes a proforma invoice by asking the client's nine questions. It
+// which makes a proforma invoice by asking the client's ten questions. It
 // needs no AI credits, so it is there for anyone who may raise a sales order,
 // even where asking about the books is switched off; a question that asks for
 // a proforma ("make a proforma for Ravi Motors") opens it instead of being
@@ -297,7 +297,7 @@ export function AssistantLauncher() {
                     <span>
                       <span className="block text-[13px] font-semibold">Make a proforma invoice</span>
                       <span className="block text-xs leading-snug text-muted-foreground">
-                        Nine quick questions: company, GSTIN, product, quantity, discount, then email or WhatsApp. No credits.
+                        Ten quick questions: the invoice type (B2B, B2C, export, SEZ, bill of supply), company, GSTIN, product, quantity, discount, then email or WhatsApp. No credits.
                       </span>
                     </span>
                   </button>

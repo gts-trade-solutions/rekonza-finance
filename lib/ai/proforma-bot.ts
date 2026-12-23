@@ -3,11 +3,18 @@
 //
 // The assistant asks the client's questions in their order:
 //
-//   1 the company's name           6 for goods, the stock on hand
-//   2 its GST number               7 the quantity
-//   3 the address the GSTIN gives  8 the discount
-//   4 goods or a service           9 send it by email or WhatsApp
-//   5 the product, from the list or a new one
+//   1 the type of invoice: B2B, B2C, export, SEZ or bill of supply
+//   2 the company's name           7 for goods, the stock on hand
+//   3 its GST number (an export:   8 the quantity
+//     its country)                 9 the discount
+//   4 the address the GSTIN gives 10 send it by email or WhatsApp
+//   5 goods or a service
+//   6 the product, from the list or a new one
+//
+// The type decides the rest: a B2B or SEZ customer has a GSTIN, a B2C buyer
+// none; an export goes under the LUT or with IGST; a bill of supply takes only
+// exempt, nil-rated or non-GST products. The proforma is that type, and so is
+// the tax invoice made from it.
 //
 // The conversation is held in the browser as a BotState and sent back with
 // each answer; the server (lib/server/ai/proforma-turn.ts) reads the answer,
@@ -27,7 +34,7 @@
 import { z } from 'zod';
 
 export const BOT_STEPS = [
-  'company', 'company-pick', 'gstin', 'address', 'address-text', 'state',
+  'type', 'company', 'company-pick', 'gstin', 'country', 'address', 'address-text', 'state', 'export-tax',
   'kind', 'product', 'product-pick', 'new-hsn', 'new-gst', 'new-unit', 'new-rate',
   'qty', 'discount', 'more', 'review', 'change', 'send', 'email', 'phone', 'done',
   // A proforma turned into the tax invoice.
@@ -44,6 +51,48 @@ export const isInvoiceStep = (step: BotStep | null | undefined) => !!step && ste
 export const isFinalStep = (step: BotStep | null | undefined) => step === 'done' || step === 'inv-done';
 
 const TREATMENTS = ['registered', 'registered_composition', 'unregistered', 'consumer', 'overseas', 'sez', 'sez_developer', 'deemed_export', 'uin', 'tax_deductor'] as const;
+export type BotTreatment = (typeof TREATMENTS)[number];
+
+/**
+ * The five kinds of invoice, by GST: to a registered business (B2B), to a
+ * buyer with no GSTIN (B2C), an export, a supply to an SEZ unit, and a bill
+ * of supply for exempt, nil-rated or non-GST goods and services.
+ */
+export const INVOICE_TYPES = ['b2b', 'b2c', 'export', 'sez', 'bos'] as const;
+export type InvoiceType = (typeof INVOICE_TYPES)[number];
+
+export const INVOICE_TYPE_LABEL: Record<InvoiceType, string> = {
+  b2b: 'B2B', b2c: 'B2C', export: 'Export', sez: 'SEZ', bos: 'Bill of Supply',
+};
+export const INVOICE_TYPE_HINT: Record<InvoiceType, string> = {
+  b2b: 'To a registered business, with its GSTIN',
+  b2c: 'To a buyer with no GSTIN',
+  export: 'Outside India: under the LUT or with IGST',
+  sez: 'To an SEZ unit, without IGST',
+  bos: 'Exempt or nil-rated goods: no GST',
+};
+
+/**
+ * The invoice a customer of this GST treatment takes (any customer in India may
+ * also take a bill of supply). An SEZ developer is billed with GST, as the
+ * book taxes one (resolveSupplyType in lib/tax/gst.ts): a B2B invoice, not an SEZ one.
+ */
+export function typeOfTreatment(t: BotTreatment): Exclude<InvoiceType, 'bos'> {
+  switch (t) {
+    case 'unregistered': case 'consumer': return 'b2c';
+    case 'overseas': return 'export';
+    case 'sez': return 'sez';
+    default: return 'b2b';
+  }
+}
+
+/** Whether a customer of this treatment can be billed on this type of invoice. */
+export const fitsType = (type: InvoiceType, t: BotTreatment) => (type === 'bos' ? t !== 'overseas' : typeOfTreatment(t) === type);
+
+/** What an item is for GST when it carries none, as Items keeps it (items.tax_pref). */
+export const TAX_PREFS = ['taxable', 'exempt', 'nil', 'non_gst'] as const;
+export type TaxPref = (typeof TAX_PREFS)[number];
+export const TAX_PREF_LABEL: Record<Exclude<TaxPref, 'taxable'>, string> = { exempt: 'Exempt', nil: 'Nil-rated', non_gst: 'Non-GST' };
 
 const s = (max: number) => z.string().max(max).nullable();
 
@@ -59,6 +108,8 @@ export const BotCustomerSchema = z.object({
   city: s(100),
   pincode: s(10),
   stateCode: s(2),
+  /** An overseas customer's country, as its two-letter ISO code (AE, US, LK …). */
+  country: z.string().regex(/^[A-Z]{2}$/).nullable().optional(),
   treatment: z.enum(TREATMENTS),
   email: s(200),
   phone: s(30),
@@ -85,6 +136,8 @@ export const BotLineSchema = z.object({
   discountLabel: s(40),
   /** Goods on hand when it was added; null for a service or a new product. */
   inStock: z.number().nullable(),
+  /** Exempt, nil-rated or non-GST: a new product on a bill of supply is saved to Items as that. */
+  taxPref: z.enum(TAX_PREFS).optional(),
 });
 export type BotLine = z.infer<typeof BotLineSchema>;
 
@@ -97,6 +150,12 @@ export const BotStateSchema = z.object({
   /** Made by the server at the start; the same proforma is never created twice for it. */
   key: z.string().min(8).max(64),
   step: z.enum(BOT_STEPS),
+  /** Question 1: the type of invoice. */
+  invoiceType: z.enum(INVOICE_TYPES).nullable().default(null),
+  /** An export: IGST paid (true) or under the LUT (false). */
+  exportWithTax: z.boolean().nullable().default(null),
+  /** The company named in the opening request ("a proforma for Ravi Motors"), taken up once the type is answered. */
+  seed: s(200).default(null),
   customer: BotCustomerSchema.nullable(),
   lines: z.array(BotLineSchema).max(50),
   draft: BotDraftSchema.nullable(),
@@ -173,6 +232,8 @@ export interface BotPreview {
   placeOfSupply: string;
   /** "CGST + SGST", "IGST", "No GST" … */
   taxLabel: string;
+  /** The type of invoice: "B2B", "Export under LUT", "Bill of Supply" … */
+  typeLabel?: string;
   lines: BotPreviewLine[];
   subtotalPaise: number;
   cgstPaise: number;
@@ -261,11 +322,21 @@ export interface BotTurn {
 
 /** The questions in the client's words, numbered as the screen shows progress. */
 export const QUESTION_OF: Partial<Record<BotStep, number>> = {
-  company: 1, 'company-pick': 1, gstin: 2, address: 3, 'address-text': 3, state: 3,
-  kind: 4, product: 5, 'product-pick': 5, 'new-hsn': 5, 'new-gst': 5, 'new-unit': 5, 'new-rate': 5,
-  qty: 7, discount: 8, more: 8, review: 9, change: 9, send: 9, email: 9, phone: 9, done: 9,
+  type: 1, company: 2, 'company-pick': 2, gstin: 3, country: 3, address: 4, 'address-text': 4, state: 4, 'export-tax': 4,
+  kind: 5, product: 6, 'product-pick': 6, 'new-hsn': 6, 'new-gst': 6, 'new-unit': 6, 'new-rate': 6,
+  qty: 8, discount: 9, more: 9, review: 10, change: 10, send: 10, email: 10, phone: 10, done: 10,
 };
-export const QUESTION_COUNT = 9;
+export const QUESTION_COUNT = 10;
+
+/** The type of invoice as the proforma and its invoice show it: an export says how its IGST goes. */
+export function invoiceTypeLabel(type: InvoiceType | null, supplyType?: string | null): string {
+  // A bill of supply is one whoever it goes to, an SEZ unit included.
+  if (type === 'bos') return INVOICE_TYPE_LABEL.bos;
+  if (supplyType === 'export_lut') return 'Export under LUT (no IGST)';
+  if (supplyType === 'export_with_tax') return 'Export with IGST';
+  if (supplyType === 'sez') return 'SEZ (no IGST)';
+  return type ? INVOICE_TYPE_LABEL[type] : 'B2B';
+}
 
 /** Turning a proforma into the tax invoice: which one, check it, send it. */
 export const INVOICE_STEP_OF: Partial<Record<BotStep, number>> = {

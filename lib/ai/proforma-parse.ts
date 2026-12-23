@@ -12,6 +12,8 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { GST_STATES, isValidGstin } from '../tax/gst';
+import { COUNTRIES } from '../countries';
+import type { InvoiceType } from './proforma-bot';
 
 // ── Names ────────────────────────────────────────────────────────────────────
 
@@ -380,7 +382,7 @@ export function findStateCode(text: string): string | null {
 /** "Make a proforma for Ravi Motors" → "Ravi Motors": the company named in an opening request, if any. */
 export function companyFromRequest(text: string): string | null {
   const m = text.match(/\b(?:proforma|pro\s*forma|performa|pi)\b(?:\s+invoice)?\s+(?:for|to)\s+(.+)$/i)
-    ?? text.match(/\b(?:quote|quotation|invoice)\s+(?:for|to)\s+(.+)$/i);
+    ?? text.match(/\b(?:quote|quotation|invoice|bill of supply)\s+(?:for|to)\s+(.+)$/i);
   const name = m?.[1]?.replace(/[.?!]+$/, '').trim();
   return name && name.length >= 2 ? name : null;
 }
@@ -517,4 +519,146 @@ export function asksForProforma(text: string): boolean {
   // A question about proformas ("do we need a proforma for export?") is a question.
   if (/\?$/.test(t) || /^(do|does|did|should|is|are|what|why|when|how|who|where|can|could|will|would)\b/.test(t)) return false;
   return /\b(new|want|need|for)\b/.test(t);
+}
+
+// ── The type of invoice ──────────────────────────────────────────────────────
+
+/** The type of invoice an answer names: "B2B", "export", "bill of supply", "to an SEZ unit", "retail customer". */
+const typeWordsOf = (text: string) => ` ${text.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim()} `;
+export function readInvoiceType(text: string): InvoiceType | null {
+  const t = typeWordsOf(text);
+  if (/ (bill of supply|bos) /.test(t)) return 'bos';
+  // A deemed export stays in India: a B2B invoice to its registered buyer. And
+  // the book bills an SEZ developer with GST, as a B2B customer (resolveSupplyType).
+  if (/ (deemed exports?|sez developers?) /.test(t)) return 'b2b';
+  // Before B2B: "not registered" has "registered" in it. And "no GST number"
+  // is a buyer without a GSTIN, not goods without GST.
+  if (/ (b2c|b 2 c|consumers?|retail|individual|unregistered|not registered|no gstin|without (a )?gstin|(no|without( a)?) gst (number|no|registration|regn)|walk in|cash sale) /.test(t)) return 'b2c';
+  // "B2B without GST": a business with no GSTIN.
+  if (/ (b2b|b 2 b|business|businesses|dealer) /.test(t) && / (no|without) gst /.test(t)) return 'b2c';
+  if (/ (sez|special economic zone) /.test(t)) return 'sez';
+  if (/ (exports?|exported|exporting|overseas|foreign|abroad|international|outside india|lut) /.test(t)) return 'export';
+  if (/ (exempt(ed)?|nil|nil rated|non gst|no gst|without gst|gst free|zero gst|0 gst) /.test(t)) return 'bos';
+  if (/ (b2b|b 2 b|business|businesses|registered|with gstin|gst registered|dealer) /.test(t)) return 'b2b';
+  return null;
+}
+
+// Every phrase readInvoiceType reads, and the words around one that add nothing
+// ("it's an export invoice", "B2B please", "tax invoice for an SEZ unit").
+const TYPE_PHRASE = / (bill of supply|bos|deemed exports?|sez developers?|b2c|b 2 c|consumers?|retail|individual|unregistered|not registered|no gstin|without (a )?gstin|(no|without( a)?) gst (number|no|registration|regn)|walk in|cash sale|sez|special economic zone|exports?|exported|exporting|overseas|foreign|abroad|international|outside india|lut|exempt(ed)?|nil rated|nil|non gst|no gst|without gst|gst free|zero gst|0 gst|b2b|b 2 b|business|businesses|registered|with gstin|gst registered|dealer)(?= )/g;
+const TYPE_FILLER = new Set(('a an the it its s is this that one type kind invoice invoices bill proforma pi sale sales supply to for of under with without '
+  + 'buyer buyers customer customers party client unit units please pls make i we want need give me our as go goes going choose pick select '
+  + 'option tax gst igst ok okay will be goods good services service items item products product rated zero paid payment '
+  + 'only just yes sure end new company firm').split(' '));
+// The end of a company's name, which a type's word before it does not make a type: "Export House Ltd".
+const NAME_ENDINGS = new Set('ltd limited pvt private llp co company corp corporation inc llc house traders trading enterprises industries international agencies & and'.split(' '));
+// What a tax invoice is, said without which of the five: "tax invoice", "GST invoice", "domestic".
+const GENERIC_INVOICE = new Set([...TYPE_FILLER, 'domestic', 'normal', 'regular', 'local', 'standard', 'ordinary', 'usual', 'india', 'indian', 'within', 'state', 'intra', 'inter', 'interstate', 'intrastate', 'yes']);
+
+/**
+ * The type when the answer is only a type ("B2B", "it's an export", "bill of
+ * supply please"); null when anything else is said with it, as in a company's
+ * name: "Race Auto Exports Pvt Ltd" is a company, not an export.
+ */
+export function typeAnswer(text: string): InvoiceType | null {
+  const type = readInvoiceType(text);
+  if (!type) return null;
+  const left = typeWordsOf(text).replace(TYPE_PHRASE, ' ').split(' ').filter((w) => w && !TYPE_FILLER.has(w));
+  return left.length ? null : type;
+}
+/**
+ * A type said first and then whom it is for: "B2B for Apex Motors", "export
+ * customer Gulf Fleet", "B2C walk-in Ravi" — the type, and the rest as typed.
+ * The longest opening that is a type alone wins; null when none is, or when
+ * what follows is only the end of a name ("Export House Ltd" is a company).
+ */
+export function typeLead(text: string): { type: InvoiceType; rest: string } | null {
+  const words = text.trim().split(/\s+/);
+  for (let k = words.length - 1; k >= 1; k--) {
+    const type = typeAnswer(words.slice(0, k).join(' '));
+    if (!type) continue;
+    const rest = words.slice(k).join(' ').replace(/^[\s,:;–—-]+/, '').trim();
+    const restWords = typeWordsOf(rest).trim().split(' ').filter(Boolean);
+    if (!restWords.length || restWords.every((w) => NAME_ENDINGS.has(w))) return null;
+    return { type, rest };
+  }
+  return null;
+}
+
+/**
+ * "Under the LUT or with IGST?", typed: false for the LUT (no IGST), true for
+ * IGST paid, null when it says neither or says it is not sure. No LUT said any
+ * way ("without LUT", "LUT expired", "with payment of IGST") is IGST; no tax
+ * said any way ("no IGST", "tax free", "don't pay", "not paid") is the LUT.
+ */
+export function readExportTax(text: string): boolean | null {
+  const t = typeWordsOf(text.replace(/[’']/g, ''));
+  if (/ (not sure|dont know|do not know|no idea|unsure|either|whichever|any one|anything) /.test(t)) return null;
+  const noLut = / (without|no|not under|not on|not with|no valid|have no|dont have|do not have|never filed|not filed)( a| the| our| any| valid)? (lut|bond|undertaking)( |s )/.test(t)
+    || / (lut|bond|undertaking) (has |is )?(expired|lapsed|not valid|invalid|not filed|missing|over|ended|not there) /.test(t);
+  if (noLut || / with payment( of)? (the )?(igst|tax) /.test(t)) return true;
+  if (/ (no|without|nil|zero|free of|exempt from|not paid|dont pay|do not pay|not pay|never pay|not paying|without payment of|without paying)( the| any)? (igst|tax|gst) /.test(t)
+    || / (tax|igst|gst) (free|exempt|nil|not paid|no|none) /.test(t) || / (not paid|unpaid|no payment) /.test(t)) return false;
+  if (/ (lut|bond|undertaking|zero rated) /.test(t)) return false;
+  if (/ (igst|tax|taxed|pay|paid|paying|refund) /.test(t)) return true;
+  return null;
+}
+
+/** "Tax invoice", "a GST invoice", "domestic": an invoice, without saying which of the five. */
+export function saysOnlyInvoice(text: string): boolean {
+  const words = typeWordsOf(text).trim().split(' ').filter(Boolean);
+  return words.length > 0 && words.every((w) => GENERIC_INVOICE.has(w));
+}
+
+/**
+ * The type named in an opening request — "an export proforma for Gulf Fleet",
+ * "B2C proforma for Ravi" — read only before the company's name, so a company
+ * called "Falcon Exports (SEZ Unit)" names no type.
+ */
+export function invoiceTypeIn(text: string): InvoiceType | null {
+  const company = companyFromRequest(text);
+  const at = company ? text.toLowerCase().lastIndexOf(company.toLowerCase()) : -1;
+  return readInvoiceType((at >= 0 ? text.slice(0, at) : text).replace(PROFORMA_WORDS, ' '));
+}
+
+// ── Countries ────────────────────────────────────────────────────────────────
+
+/** Names people use for a country that are not its own, or a city for it. */
+const COUNTRY_ALIASES: Record<string, string> = {
+  uae: 'AE', emirates: 'AE', dubai: 'AE', 'abu dhabi': 'AE', sharjah: 'AE',
+  usa: 'US', 'u s a': 'US', america: 'US', 'united states of america': 'US',
+  uk: 'GB', 'u k': 'GB', britain: 'GB', 'great britain': 'GB', england: 'GB', london: 'GB',
+  ksa: 'SA', saudi: 'SA', riyadh: 'SA', jeddah: 'SA', colombo: 'LK', ceylon: 'LK',
+  dhaka: 'BD', kathmandu: 'NP', muscat: 'OM', doha: 'QA', kuwait: 'KW', bahrain: 'BH',
+  holland: 'NL', 'south korea': 'KR', korea: 'KR', russia: 'RU', vietnam: 'VN', 'hong kong': 'HK',
+  lagos: 'NG', abuja: 'NG',
+};
+
+/** The country a piece of text names, as its two-letter code: "UAE", "Sri Lanka", "Dubai", "us". */
+// Two letters that are words first: "no" is not Norway, nor "it" Italy.
+const NOT_A_CODE = new Set(['no', 'it', 'so', 'my', 'be', 'me', 'am', 'is', 'as', 'at', 'to', 'or', 'by', 'go', 'do', 'hi', 'ok', 'an', 'of', 'on', 'up', 'we', 'he', 'id', 'in', 'na', 'pa', 'eg']);
+export function readCountry(text: string): string | null {
+  const raw = text.trim();
+  if (/^[a-z]{2}$/i.test(raw) && !NOT_A_CODE.has(raw.toLowerCase())) {
+    const code = raw.toUpperCase();
+    if (COUNTRIES.some((c) => c.code === code)) return code;
+  }
+  const t = ` ${raw.toLowerCase().replace(/[^a-z ]+/g, ' ').replace(/\s+/g, ' ')} `;
+  // Not a country the list has: not South Korea either.
+  if (/ north korea /.test(t)) return null;
+  const names = COUNTRIES.filter((c) => c.code !== 'IN')
+    .map((c) => [c.code, c.name.toLowerCase().replace(/[^a-z ]+/g, ' ').replace(/\s+/g, ' ').trim()] as const)
+    .sort((a, b) => b[1].length - a[1].length);
+  for (const [code, name] of names) if (t.includes(` ${name} `)) return code;
+  for (const [alias, code] of Object.entries(COUNTRY_ALIASES).sort((a, b) => b[0].length - a[0].length)) {
+    if (t.includes(` ${alias} `)) return code;
+  }
+  const words = t.trim();
+  let best: { code: string; s: number } | null = null;
+  for (const [code, name] of names) {
+    const sim = similarity(words, name);
+    // Close enough for a slip ("singapor", "malasia"), not for another place ("lagos" is not Laos).
+    if (sim >= 0.85 && (!best || sim > best.s)) best = { code, s: sim };
+  }
+  return best?.code ?? null;
 }

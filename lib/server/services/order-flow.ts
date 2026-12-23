@@ -82,7 +82,7 @@ function choose<L extends { id: number; line_no: number }>(
 async function loadOrder(trx: Trx, orgId: number, soId: number) {
   const so = await trx.selectFrom('sales_orders')
     .select(['id', 'number', 'branch_id', 'customer_id', 'place_of_supply', 'supply_type', 'status', 'invoiced_amount',
-      'shipping_charge', 'adjustment', 'adjustment_label', 'reverse_charge', 'salesperson_id', 'notes', 'terms'])
+      'shipping_charge', 'adjustment', 'adjustment_label', 'reverse_charge', 'bill_of_supply', 'salesperson_id', 'notes', 'terms'])
     .where('id', '=', soId).where('org_id', '=', orgId).forUpdate().executeTakeFirst();
   if (!so) throw notFound('That sales order does not exist.');
   if (so.status === 'cancelled') throw conflict(`Sales order ${so.number} was cancelled.`);
@@ -145,6 +145,7 @@ export async function invoiceFromSalesOrder(
     placeOfSupply: so.place_of_supply, status: input.status ?? 'approved', orderNumber: so.number,
     // An export order's invoice charges the IGST the order did, or none under the LUT while one covers it.
     exportFromSource: exportTaxOf(so.supply_type),
+    billOfSupply: Number(so.bill_of_supply) === 1,
     sourceDocType: 'sales_order', sourceDocId: so.id, holdForApproval: true,
     // The order's reverse charge holds for every invoice from it; its shipping and adjustment go on the first.
     reverseCharge: Number(so.reverse_charge) === 1,
@@ -243,12 +244,14 @@ export async function invoiceFromChallan(
 
   // Goods sent against an export order are invoiced with the IGST the order took.
   const order = dc.source_so_id
-    ? await trx.selectFrom('sales_orders').select('supply_type').where('id', '=', dc.source_so_id).where('org_id', '=', orgId).executeTakeFirst()
+    ? await trx.selectFrom('sales_orders').select(['supply_type', 'bill_of_supply']).where('id', '=', dc.source_so_id).where('org_id', '=', orgId).executeTakeFirst()
     : null;
   const created = await createInvoice(trx, orgId, userId, {
     branchId: dc.branch_id, customerId: dc.customer_id, date: input.date, dueDate: input.dueDate,
     placeOfSupply: dc.place_of_supply, status: input.status ?? 'approved',
     exportFromSource: exportTaxOf(order?.supply_type),
+    // An order that is a bill of supply is invoiced as one, from its challan as from itself.
+    billOfSupply: Number(order?.bill_of_supply ?? 0) === 1,
     sourceDocType: 'challan', sourceDocId: dc.id, holdForApproval: true,
     notes: `Goods sent on delivery challan ${dc.number}`,
     lines: picked.map(({ line, qty }) => ({

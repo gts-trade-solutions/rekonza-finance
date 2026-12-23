@@ -1,8 +1,10 @@
-// The proforma assistant (lib/server/ai/proforma-turn.ts): the client's nine
-// questions — company, GSTIN, address from the GSTIN, goods or service,
-// product from the list or new, stock, quantity, discount, email or WhatsApp —
-// answered by tapping and by typing, on a stand-in book and on the real one,
-// where the preview must equal the saved proforma and save nothing itself.
+// The proforma assistant (lib/server/ai/proforma-turn.ts): the client's ten
+// questions — the type of invoice (B2B, B2C, export, SEZ, bill of supply),
+// company, GSTIN (an export: the country), address from the GSTIN, goods or
+// service, product from the list or new, stock, quantity, discount, email or
+// WhatsApp — answered by tapping and by typing, on a stand-in book and on the
+// real one, where the preview must equal the saved proforma and save nothing
+// itself.
 //
 //   npx tsx --conditions=react-server --env-file=.env.local --test scripts/tests/proforma-bot.test.ts
 
@@ -13,15 +15,23 @@ import { db, type Trx } from '../../lib/server/db';
 import { installChartOfAccounts, accountIds, CODE } from '../../lib/server/ledger/chart-of-accounts';
 import {
   ambiguousDiscount, asksForInvoice, asksForProforma, asksToMakeProforma, isDocNumber, proformaQuery, clearWinner, companyFromRequest, discountPct, findGstin, findPhone, findStateCode,
-  looksLikeAddress, rankByName, readDiscount, readQuantity, readYesNo, sameDocNumber, scoreName, splitProductLine,
+  invoiceTypeIn, looksLikeAddress, rankByName, readCountry, readDiscount, readExportTax, readInvoiceType, readQuantity, readYesNo, sameDocNumber, saysOnlyInvoice, scoreName,
+  splitProductLine, typeAnswer, typeLead,
 } from '../../lib/ai/proforma-parse';
-import { BotStateSchema, INVOICE_SEED, type BotAnswer, type BotCustomer, type BotProforma, type BotState, type BotTurn } from '../../lib/ai/proforma-bot';
+import { cloneDocument } from '../../lib/server/services/clone-document';
+import { createProfile } from '../../lib/server/services/recurring-profiles';
+import { toSalesDocInput } from '../../lib/server/sales-doc-input';
+import { BotStateSchema, INVOICE_SEED, invoiceTypeLabel, typeOfTreatment, type BotAnswer, type BotCustomer, type BotProforma, type BotState, type BotTurn, type InvoiceType } from '../../lib/ai/proforma-bot';
 import { proformaTurn, type PortCreated, type PortInvoiced, type PortItem, type ProformaPort } from '../../lib/server/ai/proforma-turn';
 import { withOwnerScope } from '../../lib/server/own-records';
 import { ApiError } from '../../lib/server/http';
 import { livePort } from '../../lib/server/ai/proforma-live';
 import { demoPort, type ProformaDemoRecording } from '../../lib/server/ai/proforma-demo';
 import { documentLinkTarget } from '../../lib/server/services/sharing';
+import { createSalesOrder, updateSalesDocument } from '../../lib/server/services/sales-documents';
+import { challanFromSalesOrder, invoiceFromChallan } from '../../lib/server/services/order-flow';
+import { printableDocument } from '../../lib/server/services/document-print';
+import { indiaToday } from '../../lib/server/services/held-journals';
 
 // ── Reading what is typed ────────────────────────────────────────────────────
 
@@ -174,6 +184,68 @@ test('a request to turn a proforma into the invoice is told from a proforma to m
   assert.ok(!sameDocNumber('PI 4', 'PI/26-27/0003'));
 });
 
+test('the type of invoice and a country are read as people type them', () => {
+  for (const [typed, type] of [
+    ['B2B', 'b2b'], ['b2c', 'b2c'], ['retail customer', 'b2c'], ['not registered', 'b2c'], ['registered business', 'b2b'],
+    ['Export', 'export'], ['overseas customer', 'export'], ['SEZ unit', 'sez'], ['bill of supply', 'bos'], ['exempt goods', 'bos'],
+  ] as const) assert.equal(readInvoiceType(typed), type, typed);
+  assert.equal(readInvoiceType('Ravi Motors'), null);
+  assert.equal(invoiceTypeIn('make an export proforma for Gulf Fleet'), 'export');
+  assert.equal(invoiceTypeIn('B2C proforma for Walk-in Garage'), 'b2c');
+  assert.equal(invoiceTypeIn('bill of supply for Green Grocers'), 'bos');
+  assert.equal(invoiceTypeIn('proforma for Falcon Exports (SEZ Unit)'), null, "the company's own name names no type");
+  assert.equal(invoiceTypeIn('make a proforma for Ravi Motors'), null);
+  assert.equal(companyFromRequest('bill of supply for Green Grocers'), 'Green Grocers');
+  for (const [typed, code] of [['UAE', 'AE'], ['Dubai', 'AE'], ['sri lanka', 'LK'], ['United States', 'US'], ['us', 'US'], ['singapor', 'SG']] as const) {
+    assert.equal(readCountry(typed), code, typed);
+  }
+  for (const typed of ['India', 'in', 'Ravi Motors']) assert.equal(readCountry(typed), null, typed);
+});
+
+test('the independent check: a type only when only a type is said; a buyer with no GST number is B2C; two letters that are words are not countries', () => {
+  // A company whose name has a type's word in it is a company.
+  for (const typed of ['Race Auto Exports Pvt Ltd', 'Falcon Exports (SEZ Unit)', 'Sunrise Exports', 'RideZ (B2C walk-in)', 'Mysuru walk-in buyer', 'Ravi Motors']) {
+    assert.equal(typeAnswer(typed), null, typed);
+  }
+  for (const [typed, type] of [
+    ['B2B', 'b2b'], ["it's an export invoice", 'export'], ['bill of supply please', 'bos'], ['tax invoice for an SEZ unit', 'sez'],
+    ['to a registered business', 'b2b'], ['retail customer', 'b2c'], ['exempt goods', 'bos'],
+  ] as const) assert.equal(typeAnswer(typed), type, typed);
+  for (const [typed, type] of [
+    ['no GST number', 'b2c'], ['without GST number', 'b2c'], ['B2B without GST', 'b2c'], ['without a GSTIN', 'b2c'],
+    ['Deemed export', 'b2b'], ['no GST', 'bos'], ['nil rated', 'bos'], ['export', 'export'],
+  ] as const) assert.equal(readInvoiceType(typed), type, typed);
+  for (const typed of ['tax invoice', 'GST invoice', 'domestic', 'a normal invoice']) assert.ok(saysOnlyInvoice(typed), typed);
+  for (const typed of ['B2B', 'Ravi Motors', 'export']) assert.ok(!saysOnlyInvoice(typed), typed);
+  for (const typed of ['no', 'it', 'so', 'my', 'be', 'NO']) assert.equal(readCountry(typed), null, typed);
+  for (const [typed, code] of [['LK', 'LK'], ['ae', 'AE'], ['us', 'US']] as const) assert.equal(readCountry(typed), code, typed);
+  // An SEZ developer pays GST as the book taxes one: B2B. A bill of supply is one, to an SEZ unit too.
+  assert.equal(typeOfTreatment('sez_developer'), 'b2b');
+  assert.equal(invoiceTypeLabel('bos', 'sez'), 'Bill of Supply');
+  assert.equal(invoiceTypeLabel('sez', 'sez'), 'SEZ (no IGST)');
+});
+
+test('the second check: a type said with whom it is for, LUT or IGST typed any way, places that are not countries', () => {
+  for (const [typed, type, rest] of [
+    ['B2B for Apex Motors', 'b2b', 'Apex Motors'], ['export customer Gulf Fleet', 'export', 'Gulf Fleet'], ['export to Dubai', 'export', 'Dubai'],
+    ['B2C walk-in Ravi', 'b2c', 'Ravi'], ['SEZ unit: Falcon Exports', 'sez', 'Falcon Exports'],
+  ] as const) assert.deepEqual(typeLead(typed), { type, rest }, typed);
+  for (const typed of ['Export House Ltd', 'Race Auto Exports Pvt Ltd', 'Sunrise Exports', 'B2B']) assert.equal(typeLead(typed), null, typed);
+  for (const [typed, type] of [['b2b only', 'b2b'], ['yes b2b', 'b2b'], ['end consumer', 'b2c'], ['export with igst paid', 'export']] as const) assert.equal(typeAnswer(typed), type, typed);
+  assert.equal(readInvoiceType('SEZ developer'), 'b2b', 'the book bills an SEZ developer with GST');
+  for (const [typed, withTax] of [
+    ['without LUT', true], ['no LUT', true], ['we have no LUT', true], ['IGST paid, no LUT', true], ['not under LUT', true], ['LUT expired', true],
+    ['without bond', true], ['zero rated with payment of IGST', true], ['with IGST paid', true], ['pay IGST', true], ['IGST', true],
+    ['no tax', false], ['tax free', false], ["don't pay IGST", false], ['not paid', false], ['under the LUT', false], ['with LUT', false],
+    ['without IGST', false], ['no IGST', false], ['IGST no', false], ['zero rated', false], ['without payment of IGST', false], ['under the LUT, no IGST', false],
+    ['not sure', null], ["don't know", null], ['no', null], ['yes', null],
+  ] as const) assert.equal(readExportTax(typed), withTax, typed);
+  for (const typed of ['NA', 'na', 'pa', 'eg', 'Lagos', 'North Korea']) assert.notEqual(readCountry(typed), typed === 'Lagos' ? 'LA' : typed.length === 2 ? typed.toUpperCase() : 'KR', typed);
+  assert.equal(readCountry('Lagos'), 'NG');
+  assert.equal(readCountry('North Korea'), null);
+  for (const [typed, code] of [['singapor', 'SG'], ['malasia', 'MY'], ['Malaysia', 'MY']] as const) assert.equal(readCountry(typed), code, typed);
+});
+
 // ── The conversation, on a stand-in book ─────────────────────────────────────
 
 /** A made-up GSTIN whose check character is right (S). */
@@ -203,7 +275,8 @@ function fakePort(over: Partial<ProformaPort> = {}) {
   const invoiceSends: BotState[] = [];
   const port: ProformaPort = {
     demo: false, today: '2026-12-22', orgName: 'Test Co', branchStateCode: '33', hsnDigits: 4, mailReady: true,
-    async customers() { return [{ id: '11', name: 'Ravi Motors', legalName: RAVI.legalName, tradeName: null, gstin: RAVI.gstin, city: 'Chennai', stateCode: '33' }]; },
+    exports: { lutArn: 'AD3303260456781', lutGap: null, defaultWithTax: false },
+    async customers() { return [{ id: '11', name: 'Ravi Motors', legalName: RAVI.legalName, tradeName: null, gstin: RAVI.gstin, city: 'Chennai', stateCode: '33', treatment: 'registered' }]; },
     async recentCustomers() { return this.customers(); },
     async customer(id) { return id === '11' ? structuredClone(RAVI) : null; },
     async customerByGstin(gstin) { return gstin === RAVI.gstin ? (await this.customers())[0] : null; },
@@ -254,9 +327,14 @@ function fakePort(over: Partial<ProformaPort> = {}) {
   return { port, created, sent, invoices, invoiceSends };
 }
 
-/** Answers in turn, each checked against the step it was given at; the last turn. */
-async function talk(port: ProformaPort, answers: [step: string, answer: BotAnswer][], start: BotAnswer | null = null) {
+/**
+ * Answers in turn, each checked against the step it was given at; the last
+ * turn. Question 1, the type of invoice, is answered as `type` (B2B unless
+ * said) when the answers do not start with it.
+ */
+async function talk(port: ProformaPort, answers: [step: string, answer: BotAnswer][], start: BotAnswer | null = null, type: InvoiceType = 'b2b') {
   let turn: BotTurn = await proformaTurn(port, null, start);
+  if (turn.state.step === 'type' && answers[0]?.[0] !== 'type') answers = [['type', { choice: `type:${type}` }], ...answers];
   for (const [step, a] of answers) {
     assert.equal(turn.state.step, step, `expected to be asked ${step}, was asked ${turn.state.step}: ${turn.messages.map((m) => m.text).join(' | ')}`);
     // The state goes to the browser and back as JSON: it must survive that.
@@ -269,10 +347,15 @@ async function talk(port: ProformaPort, answers: [step: string, answer: BotAnswe
 test('tapping through: an existing customer, goods from the list with stock, discount, WhatsApp', async () => {
   const { port, created, sent } = fakePort();
   const first = await proformaTurn(port, null, null);
-  assert.equal(first.state.step, 'company');
-  assert.ok(first.messages.some((m) => m.options?.some((o) => o.id === 'cust:11')), 'recent customers are offered');
+  assert.equal(first.state.step, 'type', 'question 1 is the type of invoice');
+  const types = first.messages.flatMap((m) => m.options ?? []).filter((o) => o.id.startsWith('type:'));
+  assert.deepEqual(types.map((o) => o.label), ['B2B', 'B2C', 'Export', 'SEZ', 'Bill of Supply']);
+  const second = await proformaTurn(port, first.state, { choice: 'type:b2b' });
+  assert.equal(second.state.step, 'company');
+  assert.ok(second.messages.some((m) => m.options?.some((o) => o.id === 'cust:11')), 'recent customers are offered');
 
   const end = await talk(port, [
+    ['type', { choice: 'type:b2b' }],
     ['company', { choice: 'cust:11' }],
     ['kind', { choice: 'kind:goods' }],
     ['product', { choice: 'item:1' }],
@@ -288,6 +371,7 @@ test('tapping through: an existing customer, goods from the list with stock, dis
   assert.equal(sent.length, 1);
   const st = created[0];
   assert.equal(st.customer?.id, '11');
+  assert.equal(st.invoiceType, 'b2b');
   assert.deepEqual(st.lines.map((l) => [l.itemId, l.qty, l.discountPct, l.inStock]), [['1', 10, 5, 6]]);
   assert.equal(st.phone, '+91 98400 12345');
   assert.equal(end.state.result?.proformaNumber, 'PI/26-27/0003');
@@ -356,16 +440,18 @@ test('typing through: a new company by GSTIN with its address filled in, a new p
 
 test('an unregistered buyer: the state comes from the address, or is asked', async () => {
   const { port } = fakePort();
+  // B2C: no GST number is asked; the address gives the state.
   let t = await talk(port, [
     ['company', { text: 'Walk-in Garage' }],
-    ['gstin', { choice: 'gst:none' }],
     ['address-text', { text: 'Shop 3, Gandhi Road, Bengaluru 560001' }],
-  ]);
+  ], null, 'b2c');
   assert.equal(t.state.step, 'kind');
   assert.equal(t.state.customer?.stateCode, '29');
   assert.equal(t.state.customer?.pincode, '560001');
   assert.equal(t.state.customer?.treatment, 'unregistered');
+  assert.equal(t.state.invoiceType, 'b2c');
 
+  // B2B, then "not registered": it becomes B2C, and the state is asked when the address names none.
   t = await talk(port, [
     ['company', { text: 'Corner Shop' }],
     ['gstin', { text: 'not registered' }],
@@ -373,12 +459,161 @@ test('an unregistered buyer: the state comes from the address, or is asked', asy
     ['state', { text: 'Kerala' }],
   ]);
   assert.equal(t.state.customer?.stateCode, '32');
+  assert.equal(t.state.invoiceType, 'b2c', 'a buyer with no GSTIN takes a B2C invoice');
 });
 
-test('a request that names the company answers question 1; changes and Start over work from the review', async () => {
+test('question 1: the five types, typed or tapped; a company named first is kept and the type asked for it', async () => {
+  const { port } = fakePort();
+  let t = await proformaTurn(port, null, null);
+  t = await proformaTurn(port, t.state, { text: 'Kaveri Spares' });
+  assert.deepEqual([t.state.step, t.state.seed], ['type', 'Kaveri Spares'], 'a name, not a type: kept, and the type asked for it');
+  assert.ok(t.messages.some((m) => /for \*\*Kaveri Spares\*\*/.test(m.text)));
+  t = await proformaTurn(port, t.state, { text: '3' });
+  assert.equal(t.state.invoiceType, 'export');
+  assert.deepEqual([t.state.step, t.state.customer?.name, t.state.customer?.treatment, t.state.customer?.stateCode], ['country', 'Kaveri Spares', 'overseas', '96']);
+  // "An export proforma for …": question 1 from the request, and the company taken up.
+  t = await proformaTurn(port, null, { text: 'make an export proforma for Gulf Fleet' });
+  assert.deepEqual([t.state.invoiceType, t.state.step, t.state.customer?.name], ['export', 'country', 'Gulf Fleet']);
+  // Neither a type nor a name: asked again.
+  t = await proformaTurn(port, (await proformaTurn(port, null, null)).state, { text: 'yes' });
+  assert.equal(t.state.step, 'type');
+  assert.ok(t.messages.some((m) => m.tone === 'warn'));
+  // Each type's company question lists only the customers who take it.
+  const b2b = await talk(port, [], null, 'b2b');
+  assert.ok(b2b.messages.some((m) => m.options?.some((o) => o.id === 'cust:11')), 'Ravi Motors takes B2B');
+  const exp = await talk(port, [], null, 'export');
+  assert.ok(!exp.messages.some((m) => m.options?.some((o) => o.id === 'cust:11')), 'Ravi Motors is not offered for an export');
+});
+
+test('an export: the country, an address abroad, then under the LUT or with IGST', async () => {
+  const { port, created } = fakePort();
+  const t = await talk(port, [
+    ['company', { text: 'Gulf Fleet Services LLC' }],
+    ['country', { text: 'india' }],
+    ['country', { text: 'Dubai' }],
+    ['address-text', { text: 'PO Box 4411, Jebel Ali, Dubai 600002' }],
+    ['export-tax', { text: 'hmm' }],
+    ['export-tax', { choice: 'tax:lut' }],
+    ['kind', { choice: 'kind:goods' }],
+    ['product', { choice: 'item:1' }],
+    ['qty', { text: '4' }],
+    ['discount', { choice: 'disc:none' }],
+  ], null, 'export');
+  assert.ok(t.messages.some((m) => /no IGST \(GST 18%, zero-rated\)/.test(m.text)), t.messages.map((m) => m.text).join(' | '));
+  let end = t;
+  for (const a of [{ choice: 'more:no' }, { choice: 'review:ok' }, { choice: 'send:none' }]) end = await proformaTurn(port, end.state, a);
+  assert.equal(end.state.step, 'done');
+  const c = created[0].customer!;
+  assert.deepEqual([c.treatment, c.country, c.stateCode, c.gstin, c.pincode], ['overseas', 'AE', '96', null, null], 'abroad: no PIN code, the place of supply 96');
+  assert.deepEqual([created[0].invoiceType, created[0].exportWithTax], ['export', false]);
+
+  // IGST paid, typed.
+  const igst = await talk(port, [['company', { text: 'Colombo Auto' }], ['country', { choice: 'country:LK' }], ['address-text', { choice: 'addr:skip' }], ['export-tax', { text: 'with IGST' }]], null, 'export');
+  assert.deepEqual([igst.state.step, igst.state.exportWithTax], ['kind', true]);
+  // No LUT in force: nothing to choose, IGST paid, and said why.
+  const { port: noLut } = fakePort({ exports: { lutArn: null, lutGap: 'No LUT is declared for the organisation', defaultWithTax: true } });
+  const n = await talk(noLut, [['company', { text: 'Gulf Fleet' }], ['country', { choice: 'country:AE' }], ['address-text', { choice: 'addr:skip' }]], null, 'export');
+  assert.deepEqual([n.state.step, n.state.exportWithTax], ['kind', true]);
+  assert.ok(n.messages.some((m) => m.tone === 'warn' && /No LUT is declared for the organisation, so this export pays IGST/.test(m.text)));
+});
+
+test('an SEZ unit needs its GSTIN, and is an SEZ unit whatever the record calls it', async () => {
+  const { port } = fakePort();
+  let t = await talk(port, [['company', { text: 'Falcon Exports' }]], null, 'sez');
+  assert.equal(t.state.step, 'gstin');
+  assert.ok(!t.messages.some((m) => m.options?.some((o) => o.id === 'gst:none')), '"not registered" is not offered');
+  t = await proformaTurn(port, t.state, { text: 'not registered' });
+  assert.equal(t.state.step, 'gstin', 'refused');
+  assert.ok(t.messages.some((m) => m.tone === 'warn' && /An SEZ unit is registered for GST/.test(m.text)));
+  t = await proformaTurn(port, t.state, { text: KAVERI_GSTIN });
+  assert.deepEqual([t.state.step, t.state.customer?.treatment, t.state.invoiceType], ['address', 'sez', 'sez']);
+});
+
+test('a customer who takes another type: the type follows them and is told; the type changed from the review', async () => {
+  const { port } = fakePort();
+  let t = await talk(port, [['company', { choice: 'cust:11' }]], null, 'b2c');
+  assert.equal(t.state.invoiceType, 'b2b');
+  assert.ok(t.messages.some((m) => m.tone === 'warn' && /Ravi Motors\*\* is a registered business \(33AAACC1206D1ZN\), so this is a B2B invoice rather than a B2C invoice/.test(m.text)),
+    t.messages.map((m) => m.text).join(' | '));
+  // B2C, then a GSTIN typed: a business, so B2B.
+  t = await talk(port, [['company', { text: `Kaveri Spares ${KAVERI_GSTIN}` }]], null, 'b2c');
+  assert.equal(t.state.invoiceType, 'b2b');
+  assert.equal(t.state.customer?.treatment, 'registered');
+
+  // From the review.
+  t = await talk(port, [
+    ['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:service' }], ['product', { choice: 'item:3' }], ['qty', { text: '1' }],
+    ['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }], ['review', { choice: 'review:change' }],
+  ]);
+  assert.ok(t.messages.some((m) => m.options?.some((o) => o.id === 'chg:type' && o.hint === 'B2B')));
+  t = await proformaTurn(port, t.state, { choice: 'chg:type' });
+  assert.equal(t.state.step, 'type');
+  // A bill of supply: Ravi Motors may take one, so they stay and it is back to the review.
+  const bos = await proformaTurn(port, t.state, { choice: 'type:bos' });
+  assert.deepEqual([bos.state.step, bos.state.customer?.id, bos.state.invoiceType], ['review', '11', 'bos']);
+  // An export: Ravi Motors is in India, so the customer is asked again; the items stay.
+  const exp = await proformaTurn(port, t.state, { choice: 'type:export' });
+  assert.deepEqual([exp.state.step, exp.state.customer, exp.state.invoiceType, exp.state.lines.length], ['company', null, 'export', 1]);
+  assert.ok(exp.messages.some((m) => /Ravi Motors\*\* is a registered business .*can't take an Export invoice/.test(m.text)));
+  // A company being added keeps its name, and is asked what the new type needs.
+  const review = await talk(port, [
+    ['company', { text: 'Kaveri Spares' }], ['address-text', { text: '9 Beach Road, Chennai 600001' }], ['kind', { choice: 'kind:service' }], ['product', { choice: 'item:3' }],
+    ['qty', { text: '1' }], ['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }], ['review', { choice: 'review:change' }], ['change', { choice: 'chg:type' }],
+    ['type', { choice: 'type:b2b' }],
+  ], null, 'b2c');
+  assert.deepEqual([review.state.step, review.state.customer?.name, review.state.customer?.id], ['gstin', 'Kaveri Spares', null]);
+});
+
+test('a bill of supply takes only what carries no GST; a new product is asked exempt, nil-rated or non-GST', async () => {
+  const dal: PortItem = { id: '30', kind: 'goods', name: 'Tur dal', sku: null, hsnSac: '0713', uqc: 'KGS', ratePaise: 120_00, gstRatePct: 0, taxPref: 'exempt' };
+  const all = [...ITEMS, dal];
+  const { port, created } = fakePort({
+    async items(k) { return all.filter((i) => i.kind === k); },
+    async item(id) { return all.find((i) => i.id === id) ?? null; },
+    async popularItems(k) { return all.filter((i) => i.kind === k); },
+  });
+  let t = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }]], null, 'bos');
+  assert.equal(t.state.step, 'product');
+  assert.deepEqual(t.messages.flatMap((m) => m.options ?? []).map((o) => o.id), ['item:30', 'chg:type'], 'only the exempt item, and a way out');
+  assert.ok(t.messages.some((m) => m.options?.some((o) => o.id === 'item:30' && /Exempt$/.test(o.hint ?? ''))));
+  t = await proformaTurn(port, t.state, { choice: 'item:1' });
+  assert.equal(t.state.step, 'product');
+  assert.ok(t.messages.some((m) => m.tone === 'warn' && /Brake pad set\*\* carries GST 18%, so it can't go on a bill of supply/.test(m.text)));
+  t = await proformaTurn(port, t.state, { text: 'tur dal 10 kgs' });
+  assert.equal(t.state.step, 'discount');
+  t = await proformaTurn(port, t.state, { choice: 'disc:none' });
+  assert.ok(t.messages.some((m) => /no GST \(exempt\)/.test(m.text)), t.messages.map((m) => m.text).join(' | '));
+  t = await proformaTurn(port, t.state, { choice: 'more:yes' });
+  t = await proformaTurn(port, t.state, { choice: 'kind:goods' });
+  t = await proformaTurn(port, t.state, { text: 'Fresh coriander 5 kgs' });
+  assert.equal(t.state.step, 'new-hsn');
+  t = await proformaTurn(port, t.state, { choice: 'hsn:8708' });
+  assert.equal(t.state.step, 'new-gst', 'its rate is not taken from the HSN list');
+  assert.ok(t.messages.some((m) => m.tone === 'warn' && /gives 8708 GST at 28%/.test(m.text)));
+  assert.ok(t.messages.some((m) => m.options?.some((o) => o.id === 'pref:nil')));
+  t = await proformaTurn(port, t.state, { text: '18' });
+  assert.equal(t.state.step, 'new-gst', 'a rate is refused');
+  t = await proformaTurn(port, t.state, { text: 'nil rated' });
+  assert.equal(t.state.step, 'new-rate');
+  t = await proformaTurn(port, t.state, { text: '40' });
+  assert.equal(t.state.step, 'discount');
+  for (const a of [{ choice: 'disc:none' }, { choice: 'more:no' }, { choice: 'review:ok' }, { choice: 'send:none' }]) t = await proformaTurn(port, t.state, a);
+  assert.equal(t.state.step, 'done');
+  assert.deepEqual(created[0].lines.map((l) => [l.name, l.gstRatePct, l.taxPref ?? null]), [['Tur dal', 0, 'exempt'], ['Fresh coriander', 0, 'nil']]);
+  assert.equal(created[0].invoiceType, 'bos');
+});
+
+test('a request that names the company answers question 2 once the type is given; changes and Start over work from the review', async () => {
   const { port, created } = fakePort();
   let t = await proformaTurn(port, null, { text: 'make a proforma for ravi motors' });
-  assert.equal(t.state.customer?.id, '11', 'question 1 answered from the request');
+  assert.equal(t.state.step, 'type', 'the type is asked first');
+  assert.equal(t.state.seed, 'ravi motors');
+  const likely = t.messages.flatMap((m) => m.options ?? []).find((o) => o.primary);
+  assert.equal(likely?.id, 'type:b2b', 'Ravi Motors is registered: B2B is the likely type');
+  assert.ok(t.messages.some((m) => /for \*\*Ravi Motors\*\*/.test(m.text)), 'asked for Ravi Motors');
+  t = await proformaTurn(port, t.state, { choice: 'type:b2b' });
+  assert.equal(t.state.customer?.id, '11', 'question 2 answered from the request');
+  assert.equal(t.state.seed, null);
   assert.equal(t.state.step, 'kind');
   t = await proformaTurn(port, t.state, { text: 'oil filter x 3 10%' });
   assert.equal(t.state.step, 'more', 'product, quantity and discount in one answer');
@@ -400,7 +635,7 @@ test('a request that names the company answers question 1; changes and Start ove
   t = await proformaTurn(port, t.state, { choice: 'chg:remove:1' });
   assert.deepEqual(t.state.lines.map((l) => l.name), ['Oil filter']);
   t = await proformaTurn(port, t.state, { choice: 'restart' });
-  assert.equal(t.state.step, 'company');
+  assert.equal(t.state.step, 'type');
   assert.equal(t.state.lines.length, 0);
   assert.equal(created.length, 0, 'nothing made along the way');
 });
@@ -515,6 +750,133 @@ test('a send that fails after the save still says the proforma is made; a GST re
   const c = BotStateSchema.parse(JSON.parse(JSON.stringify(g.state))).customer!;
   assert.deepEqual([c.legalName?.length, c.constitution?.length, c.address?.length, c.registeredOn, c.pincode, c.city, c.treatment],
     [200, 60, 500, null, '560058', 'Bengaluru Urban', 'sez_developer']);
+  assert.equal(g.state.invoiceType, 'b2b', 'an SEZ developer pays GST: a B2B invoice');
+  assert.ok(!g.messages.some((m) => m.tone === 'warn' && /rather than/.test(m.text)), g.messages.map((m) => m.text).join(' | '));
+  // An SEZ invoice asked for a developer: B2B, and told why.
+  const s = await talk(odd, [['company', { text: 'Odd Co' }], ['gstin', { text: KAVERI_GSTIN }]], null, 'sez');
+  assert.equal(s.state.invoiceType, 'b2b');
+  assert.ok(s.messages.some((m) => m.tone === 'warn' && /an SEZ developer, so this is a B2B invoice rather than an SEZ invoice\. Rekonza bills an SEZ developer with GST/.test(m.text)), s.messages.map((m) => m.text).join(' | '));
+});
+
+test('the second check\'s cases: a type with whom it is for, the type changed part way through adding a company, "change type" only in so many words', async () => {
+  const { port } = fakePort();
+  const text = (t: BotTurn) => t.messages.map((m) => m.text).join(' | ');
+  const q1 = async () => (await proformaTurn(port, null, null)).state;
+  // "Export to Dubai": the type, and Dubai is no company.
+  let t = await proformaTurn(port, await q1(), { text: 'export to Dubai' });
+  assert.deepEqual([t.state.step, t.state.invoiceType, t.state.seed], ['company', 'export', null], text(t));
+  // "B2B for Apex Motors": the type, and the company taken up.
+  t = await proformaTurn(port, await q1(), { text: 'B2B for Apex Industries' });
+  assert.deepEqual([t.state.step, t.state.invoiceType, t.state.customer?.name], ['gstin', 'b2b', 'Apex Industries'], text(t));
+  t = await proformaTurn(port, null, { text: 'create proforma for export customer Gulf Fleet' });
+  assert.deepEqual([t.state.step, t.state.invoiceType, t.state.customer?.name], ['country', 'export', 'Gulf Fleet'], text(t));
+  t = await proformaTurn(port, null, { text: 'new proforma for an export to Dubai' });
+  assert.deepEqual([t.state.step, t.state.invoiceType, t.state.customer], ['company', 'export', null], text(t));
+  // Asked which type, "GST invoice for Apex Motors" names the company; a proforma named still turns to invoicing.
+  t = await proformaTurn(port, await q1(), { text: 'GST invoice for Apex Motors' });
+  assert.deepEqual([t.state.step, t.state.seed], ['type', 'Apex Motors'], text(t));
+  t = await proformaTurn(port, await q1(), { text: 'convert PI/26-27/0003 to invoice' });
+  assert.equal(t.state.step, 'inv-review', text(t));
+
+  // The type changed while a company is being added: what the new type needs is asked, nothing skipped.
+  let a = await talk(port, [['company', { text: 'Nova Buyer' }]], null, 'sez');
+  assert.equal(a.state.step, 'gstin');
+  a = await proformaTurn(port, a.state, { choice: 'chg:type' });
+  a = await proformaTurn(port, a.state, { choice: 'type:b2c' });
+  assert.deepEqual([a.state.step, a.state.customer?.name], ['address-text', 'Nova Buyer'], text(a));
+  a = await proformaTurn(port, a.state, { choice: 'chg:type' });
+  a = await proformaTurn(port, a.state, { choice: 'type:bos' });
+  assert.equal(a.state.step, 'gstin', 'a bill of supply asks the GSTIN, or none');
+  let x = await talk(port, [['company', { text: 'Lanka Tyres' }]], null, 'export');
+  x = await proformaTurn(port, x.state, { choice: 'chg:type' });
+  x = await proformaTurn(port, x.state, { choice: 'type:export' });
+  assert.equal(x.state.step, 'country', 'the country still to ask');
+  // A company added in full keeps its details when the type it takes is tapped again.
+  let full = await talk(port, [['company', { text: 'Kaveri Spares' }], ['gstin', { text: KAVERI_GSTIN }], ['address', { choice: 'addr:ok' }]]);
+  assert.equal(full.state.step, 'kind', text(full));
+  full = await proformaTurn(port, full.state, { choice: 'chg:type' });
+  full = await proformaTurn(port, full.state, { choice: 'type:b2b' });
+  assert.equal(full.state.step, 'kind', text(full));
+
+  // "Change type" only in so many words.
+  let m = await talk(port, [['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }]]);
+  assert.equal(m.state.step, 'product');
+  const sw = await proformaTurn(port, m.state, { text: 'Switch type horn relay 10 nos' });
+  assert.notEqual(sw.state.step, 'type', text(sw));
+  m = await proformaTurn(port, m.state, { choice: 'item:1' });
+  assert.equal(m.state.step, 'qty');
+  const typed = await proformaTurn(port, m.state, { text: 'change the invoice type' });
+  assert.equal(typed.state.step, 'type');
+  assert.ok(typed.messages.some((n) => n.tone === 'warn' && /\*\*Brake pad set\*\* was not added yet/.test(n.text)), text(typed));
+  m = await proformaTurn(port, m.state, { text: '2' });
+  if (m.state.step === 'discount') m = await proformaTurn(port, m.state, { choice: 'disc:none' });
+  assert.equal(m.state.step, 'more');
+  for (const said of ['another type of item', 'different type of tyre']) assert.notEqual((await proformaTurn(port, m.state, { text: said })).state.step, 'type', said);
+});
+
+test('the independent check\'s cases for the type: names with a type\'s word, a way back from the country and the SEZ GSTIN, LUT typed, a note that fits', async () => {
+  const { port } = fakePort();
+  const text = (t: BotTurn) => t.messages.map((m) => m.text).join(' | ');
+  // A company named in the request, its name with "Exports" in it: kept for question 2, the type asked.
+  let t = await proformaTurn(port, null, { text: 'make a proforma for Race Auto Exports Pvt Ltd' });
+  assert.deepEqual([t.state.step, t.state.invoiceType, t.state.seed], ['type', null, 'Race Auto Exports Pvt Ltd'], text(t));
+  t = await proformaTurn(port, t.state, { choice: 'type:b2b' });
+  assert.deepEqual([t.state.step, t.state.invoiceType, t.state.customer?.name], ['gstin', 'b2b', 'Race Auto Exports Pvt Ltd'], text(t));
+  // Typed at question 1, the same.
+  t = await proformaTurn(port, (await proformaTurn(port, null, null)).state, { text: 'Sunrise Exports' });
+  assert.deepEqual([t.state.step, t.state.invoiceType, t.state.seed], ['type', null, 'Sunrise Exports']);
+  // A customer on file whose whole name is a type's words is that customer.
+  const { port: intl } = fakePort({ async customers() { return [{ id: '14', name: 'Exports International', legalName: null, tradeName: null, gstin: null, city: 'Chennai', stateCode: '33', treatment: 'registered' }]; } });
+  t = await proformaTurn(intl, (await proformaTurn(intl, null, null)).state, { text: 'Exports International' });
+  assert.deepEqual([t.state.step, t.state.invoiceType, t.state.seed], ['type', null, 'Exports International']);
+  // "Tax invoice for an SEZ unit" at question 1 is the type, not one to invoice.
+  t = await proformaTurn(port, (await proformaTurn(port, null, null)).state, { text: 'tax invoice for an SEZ unit' });
+  assert.deepEqual([t.state.step, t.state.invoiceType], ['company', 'sez'], text(t));
+  // "Tax invoice" says none of the five: asked which, nothing kept as a name.
+  t = await proformaTurn(port, (await proformaTurn(port, null, null)).state, { text: 'tax invoice' });
+  assert.deepEqual([t.state.step, t.state.seed], ['type', null]);
+  assert.ok(t.messages.some((m) => m.tone === 'warn' && /Which kind of tax invoice/.test(m.text)), text(t));
+  t = await proformaTurn(port, t.state, { text: 'Deemed export' });
+  assert.equal(t.state.invoiceType, 'b2b', 'a deemed export is billed in India');
+
+  // The country question: a way back to question 1, tapped or typed; "India" names it.
+  let c = await talk(port, [['company', { text: 'Kaveri Spares' }]], null, 'export');
+  assert.equal(c.state.step, 'country');
+  assert.ok(c.messages.some((m) => m.options?.some((o) => o.id === 'chg:type' && o.label === 'Not abroad: change the invoice type')));
+  t = await proformaTurn(port, c.state, { text: 'India' });
+  assert.ok(t.messages.some((m) => m.tone === 'warn' && /tap \*\*Not abroad: change the invoice type\*\*/.test(m.text)), text(t));
+  t = await proformaTurn(port, t.state, { text: 'no' });
+  assert.equal(t.state.step, 'country', '"no" is not Norway');
+  t = await proformaTurn(port, t.state, { text: 'change the invoice type' });
+  assert.equal(t.state.step, 'type', text(t));
+  t = await proformaTurn(port, c.state, { choice: 'chg:type' });
+  assert.equal(t.state.step, 'type');
+  // The SEZ unit's GSTIN: a way back too.
+  const z = await talk(port, [['company', { text: 'Falcon Exports' }]], null, 'sez');
+  assert.ok(z.messages.some((m) => m.options?.some((o) => o.id === 'chg:type')));
+  assert.equal((await proformaTurn(port, z.state, { choice: 'chg:type' })).state.step, 'type');
+
+  // Under the LUT or with IGST, typed: "no tax" is the LUT, not IGST.
+  c = await talk(port, [['company', { text: 'Kaveri Spares' }], ['country', { text: 'UAE' }], ['address-text', { text: 'PO Box 4411, Dubai' }]], null, 'export');
+  assert.equal(c.state.step, 'export-tax');
+  for (const [typed, withTax] of [
+    ['no tax', false], ['tax free', false], ["don't pay IGST", false], ['not paid', false], ['under the LUT', false], ['without IGST', false],
+    ['with IGST paid', true], ['pay IGST', true], ['IGST', true], ['with tax, claim the refund', true],
+  ] as const) {
+    const a = await proformaTurn(port, c.state, { text: typed });
+    assert.deepEqual([a.state.step, a.state.exportWithTax], ['kind', withTax], `${typed}: ${text(a)}`);
+  }
+
+  // A registered customer with no GSTIN on file stays B2B, and the card says nothing of B2C.
+  const UIN: BotCustomer = { ...RAVI, id: '13', name: 'Embassy Motor Pool', gstin: null, legalName: null, tradeName: null, treatment: 'uin' };
+  const { port: embassy } = fakePort({
+    async customers() { return [{ id: '13', name: UIN.name, legalName: null, tradeName: null, gstin: null, city: 'Chennai', stateCode: '33', treatment: 'uin' }]; },
+    async customer(id) { return id === '13' ? structuredClone(UIN) : null; },
+  });
+  const e = await talk(embassy, [['company', { choice: 'cust:13' }]]);
+  const card = e.messages.find((m) => m.card?.type === 'customer')?.card;
+  assert.ok(card?.type === 'customer' && !/B2C/.test(card.note ?? ''), JSON.stringify(card));
+  assert.equal(e.state.invoiceType, 'b2b');
 });
 
 test('a customer\'s price list prices the item and offers its discount for the quantity', async () => {
@@ -594,6 +956,44 @@ test('the online demo walks the same questions on the recording, and saves and s
 
 // ── A proforma turned into the tax invoice ───────────────────────────────────
 
+test('the online demo: a bill of supply to an SEZ unit is labelled a bill of supply, and so is its invoice, and a recorded one\'s', async () => {
+  const FALCON: BotCustomer = { ...RAVI, id: '15', name: 'Falcon Exports (SEZ Unit)', gstin: '33AABCF9999J1ZY', legalName: null, tradeName: null, treatment: 'sez', email: null };
+  const DAL = { id: '4', kind: 'goods' as const, name: 'Tur dal', sku: null, hsnSac: '0713', uqc: 'KGS', ratePaise: 120_00, gstRatePct: 0, taxPref: 'exempt' as const, stock: null };
+  const rec: ProformaDemoRecording = {
+    recordedAt: '', orgName: 'Demo Co', branchStateCode: '33', hsnDigits: 4,
+    customers: [RAVI, FALCON], recent: ['11', '15'],
+    items: [...ITEMS.map((i) => ({ ...i, stock: null })), DAL],
+    popular: { goods: ['1', '4'], service: ['3'] }, hsnCodes: [],
+    lastNumbers: { so: 'SO/26-27/0041', pi: 'PI/26-27/0009' }, samples: {},
+    proformas: [{ ...PROFORMAS[0], customerId: '15', customerName: FALCON.name, totalPaise: 1200_00, billOfSupply: true,
+      lines: [{ kind: 'goods', itemId: '4', name: 'Tur dal', hsnSac: '0713', uqc: 'KGS', ratePaise: 120_00, gstRatePct: 0, qty: 10, discountPct: 0, discountLabel: null, inStock: null }] }],
+  };
+  const port = demoPort(rec);
+  const review = await talk(port, [
+    ['company', { choice: 'cust:15' }],
+    ['kind', { choice: 'kind:goods' }],
+    ['product', { choice: 'item:4' }],
+    ['qty', { text: '10' }],
+    ['discount', { choice: 'disc:none' }],
+    ['more', { choice: 'more:no' }],
+  ], null, 'bos');
+  const card = review.messages.find((m) => m.card?.type === 'preview')?.card;
+  assert.ok(card?.type === 'preview');
+  assert.deepEqual([card.preview.typeLabel, card.preview.taxLabel, card.preview.totalPaise], ['Bill of Supply', 'No GST (bill of supply)', 1200_00]);
+  assert.ok(!review.messages.some((m) => /SEZ \(no IGST\)/.test(m.text)), review.messages.map((m) => m.text).join(' | '));
+  let t = await proformaTurn(port, review.state, { choice: 'review:ok' });
+  t = await proformaTurn(port, t.state, { choice: 'send:none' });
+  t = await proformaTurn(port, t.state, { choice: 'inv:this' });
+  const inv = t.messages.find((m) => m.card?.type === 'preview')?.card;
+  assert.ok(inv?.type === 'preview');
+  assert.deepEqual([inv.preview.title, inv.preview.typeLabel], ['Bill of supply', 'Bill of Supply']);
+  // A recorded proforma made as a bill of supply: its invoice is one, whatever this conversation was.
+  t = await proformaTurn(port, null, { text: 'convert PI/26-27/0003 to invoice' });
+  assert.deepEqual([t.state.step, t.state.invoiceType], ['inv-review', 'bos'], t.messages.map((m) => m.text).join(' | '));
+  const rinv = t.messages.find((m) => m.card?.type === 'preview')?.card;
+  assert.ok(rinv?.type === 'preview' && rinv.preview.title === 'Bill of supply', JSON.stringify(rinv));
+});
+
 test('the proforma just made is turned into the tax invoice in the same conversation', async () => {
   const { port, invoices, invoiceSends } = fakePort();
   const made = await talk(port, [
@@ -671,8 +1071,10 @@ test('a typed request picks the proforma by number or company, and the list narr
   assert.equal(t.state.source, null);
   t = await proformaTurn(port, null, { text: INVOICE_SEED });
   assert.equal(t.state.step, 'inv-pick', 'the buttons start here');
-  // A proforma asked for at the list starts one instead.
+  // A proforma asked for at the list starts one instead: the type first, then Ravi Motors.
   t = await proformaTurn(port, t.state, { text: 'make a proforma for Ravi Motors' });
+  assert.deepEqual([t.state.step, t.state.seed], ['type', 'Ravi Motors']);
+  t = await proformaTurn(port, t.state, { text: 'b2b' });
   assert.equal(t.state.step, 'kind');
   assert.equal(t.state.customer?.id, '11');
 });
@@ -712,18 +1114,23 @@ test('what is typed part way through invoicing is read for what it means (the co
   t = await proformaTurn(port, done.state, { text: 'invoice for Kumar Steels' });
   assert.equal(t.state.step, 'inv-review', said(t));
   assert.equal(t.state.source?.salesOrderId, '9');
-  // (Kumar Steels is not among the stand-in's customers, so the new proforma asks its GSTIN next.)
+  // (Kumar Steels is not among the stand-in's customers, so the new proforma asks the type, then its GSTIN.)
   t = await proformaTurn(port, done.state, { text: 'proforma for Kumar Steels' });
+  assert.deepEqual([t.state.step, t.state.seed], ['type', 'Kumar Steels'], said(t));
+  t = await proformaTurn(port, t.state, { choice: 'type:b2b' });
   assert.equal(t.state.step, 'gstin', said(t));
   assert.equal(t.state.customer?.name, 'Kumar Steels');
 
-  // A new proforma asked for in so many words, part way through: one is started.
-  t = await proformaTurn(port, atReview, { text: 'make a new proforma for Kumar Steels' });
+  // A new proforma asked for in so many words, part way through: one is started; a type said with it answers question 1.
+  t = await proformaTurn(port, atReview, { text: 'make a new B2B proforma for Kumar Steels' });
   assert.equal(t.state.step, 'gstin', said(t));
+  assert.equal(t.state.invoiceType, 'b2b');
   assert.equal(t.state.source, null, 'the invoice under way is left');
 
   // "Proforma-invoice" is the proforma however it is joined: a new one, not the open one invoiced.
   t = await proformaTurn(port, null, { text: 'Make proforma-invoice for Ravi Motors' });
+  assert.equal(t.state.step, 'type', said(t));
+  t = await proformaTurn(port, t.state, { text: '1' });
   assert.equal(t.state.step, 'kind', said(t));
   assert.equal(t.state.customer?.id, '11');
 });
@@ -810,7 +1217,7 @@ test('sending the invoice: the number asked for; held for approval is not sent; 
     // Someone who may make proformas but not edit sales: told, and left to make a proforma.
     const { port } = fakePort({ canInvoice: false });
     const t = await proformaTurn(port, null, { text: 'convert PI/26-27/0003 to invoice' });
-    assert.equal(t.state.step, 'company');
+    assert.equal(t.state.step, 'type');
     assert.ok(t.messages.some((m) => m.tone === 'warn' && /needs the right to edit sales/.test(m.text)));
     assert.ok(!t.messages.some((m) => m.options?.some((o) => o.id === 'mode:invoice')), 'not offered');
   }
@@ -876,7 +1283,7 @@ async function testPort(trx: Trx, b: Awaited<ReturnType<typeof book>>, mails: un
   );
 }
 
-/** The client's nine questions for a new company by GSTIN, a stocked part with ₹ off and a new service, up to the review. */
+/** The client's questions for a new company by GSTIN, a stocked part with ₹ off and a new service, up to the review (B2B). */
 const TO_REVIEW: [string, BotAnswer][] = [
   ['company', { text: 'Kaveri Spares' }],
   ['gstin', { text: KAVERI_GSTIN }],
@@ -907,7 +1314,7 @@ test('on the real book: the preview saves nothing, and the proforma made equals 
     };
     const before = await count();
 
-    // Question 6: the stock of the item on file.
+    // Question 7: the stock of the item on file.
     assert.deepEqual(await port.stock(String(b.goods)), { onHand: 6, onOrders: 0 });
 
     const atReview = await talk(port, TO_REVIEW);
@@ -1015,7 +1422,7 @@ test('on the real book: a GSTIN on a vendor is refused with the reason, and an e
       ['more', { choice: 'more:no' }],
       ['review', { choice: 'review:ok' }],
       ['send', { text: 'email accounts@ravi.example' }],
-    ]);
+    ], null, 'b2c');
     assert.equal(end.state.step, 'done', end.messages.map((m) => m.text).join(' | '));
     const c = await trx.selectFrom('contacts').select(['email']).where('id', '=', ravi).executeTakeFirstOrThrow();
     assert.equal(c.email, 'accounts@ravi.example');
@@ -1038,7 +1445,7 @@ test('on the real book: the proforma becomes the tax invoice it previewed, the o
       ['more', { choice: 'more:no' }],
       ['review', { choice: 'review:ok' }],
       ['send', { choice: 'send:none' }],
-    ]);
+    ], null, 'b2c');
     assert.equal(made.state.step, 'done', made.messages.map((m) => m.text).join(' | '));
     const soId = Number(made.state.result!.salesOrderId);
     const pi = made.state.result!.proformaNumber;
@@ -1125,7 +1532,7 @@ test('on the real book: the proforma becomes the tax invoice it previewed, the o
       ['more', { choice: 'more:no' }],
       ['review', { choice: 'review:ok' }],
       ['send', { choice: 'send:none' }],
-    ]);
+    ], null, 'b2c');
     const other = Number((await trx.insertInto('users').values({ org_id: b.orgId, name: 'Other', email: `pf-other-${b.orgId}@example.test`, role: 'sales', is_active: 1 } as never).executeTakeFirstOrThrow()).insertId);
     assert.deepEqual(await withOwnerScope(other, () => port.openProformas()), [], 'not their proforma');
     assert.equal((await withOwnerScope(b.userId, () => port.openProformas())).length, 1, 'their own');
@@ -1155,11 +1562,154 @@ test('on the real book: the proforma becomes the tax invoice it previewed, the o
       ['more', { choice: 'more:no' }],
       ['review', { choice: 'review:ok' }],
       ['send', { choice: 'send:none' }],
-    ]);
+    ], null, 'b2c');
     const bigTurn = await proformaTurn(await testPort(trx, b, []), big.state, { choice: 'inv:this' });
     const bigCard = bigTurn.messages.find((m) => m.card?.type === 'preview')?.card;
     assert.ok(bigCard?.type === 'preview' && bigCard.preview.notes?.some((n) => /Brake pad set goes below zero in stock with this invoice \(-5 NOS after it\)/.test(n)), JSON.stringify(bigCard && bigCard.type === 'preview' ? bigCard.preview.notes : null));
     assert.equal(await invoicesNow(), 1, 'still only previewed');
+  });
+});
+
+test('on the real book: a bill of supply, an export under the LUT and with IGST, an SEZ unit and a B2C buyer are each saved as that type and invoiced as it', async () => {
+  await rolledBack(async (trx) => {
+    const b = await book(trx);
+    const today = indiaToday();
+    const y = Number(today.slice(0, 4));
+    await trx.updateTable('organizations').set({ lut_declared: 1, lut_arn: 'AD3303260456781', lut_valid_from: `${y - 1}-01-01`, lut_valid_to: `${y + 1}-12-31`, export_igst: 'nil_lut' } as never)
+      .where('id', '=', b.orgId).execute();
+    const acc = await accountIds(trx, b.orgId);
+    const dal = Number((await trx.insertInto('items').values({
+      org_id: b.orgId, kind: 'goods', name: 'Tur dal', uqc: 'KGS', hsn_sac: '0713', sale_price: '120.0000', purchase_price: '0.0000', gst_rate_pct: 0, tax_pref: 'exempt',
+      sale_account_id: acc[CODE.SALES],
+    } as never).executeTakeFirstOrThrow()).insertId);
+    const order = (id: string) => trx.selectFrom('sales_orders').selectAll().where('id', '=', Number(id)).executeTakeFirstOrThrow();
+    const customerOf = (id: number) => trx.selectFrom('contacts').selectAll().where('id', '=', id).executeTakeFirstOrThrow();
+    const finish: [string, BotAnswer][] = [['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }]];
+
+    // ── A bill of supply ──
+    const atReview = await talk(await testPort(trx, b, []), [
+      ['company', { text: 'Green Grocers' }],
+      ['gstin', { choice: 'gst:none' }],
+      ['address-text', { text: '4 Market Road, Chennai 600001' }],
+      ['kind', { text: 'tur dal 10 kgs' }],
+      ...finish,
+    ], null, 'bos');
+    assert.equal(atReview.state.step, 'review', atReview.messages.map((m) => m.text).join(' | '));
+    const card = atReview.messages.find((m) => m.card?.type === 'preview')?.card;
+    assert.ok(card?.type === 'preview');
+    assert.deepEqual([card.preview.typeLabel, card.preview.taxLabel, card.preview.totalPaise], ['Bill of Supply', 'No GST (bill of supply)', 1200_00]);
+    let port = await testPort(trx, b, []);
+    let t = await proformaTurn(port, atReview.state, { choice: 'review:ok' });
+    t = await proformaTurn(port, t.state, { choice: 'send:none' });
+    assert.equal(t.state.step, 'done', t.messages.map((m) => m.text).join(' | '));
+    const bosSo = await order(t.state.result!.salesOrderId);
+    assert.deepEqual([bosSo.bill_of_supply, bosSo.supply_type, Number(bosSo.total), Number(bosSo.cgst) + Number(bosSo.sgst) + Number(bosSo.igst)], [1, 'intra', 1200, 0]);
+    const print = await printableDocument(trx, b.orgId, 'sales-order', bosSo.id, { proforma: true });
+    assert.equal(print.taxColumns, 'none');
+    assert.match(print.endorsement ?? '', /The bill of supply follows on delivery/);
+    assert.ok(print.facts.some((f) => f.label === 'Supply' && /Bill of supply/.test(f.value)));
+    // Its invoice is a bill of supply too.
+    t = await proformaTurn(port, t.state, { choice: 'inv:this' });
+    const invCard = t.messages.find((m) => m.card?.type === 'preview')?.card;
+    assert.ok(invCard?.type === 'preview');
+    assert.deepEqual([invCard.preview.title, invCard.preview.typeLabel], ['Bill of supply', 'Bill of Supply']);
+    t = await proformaTurn(port, t.state, { choice: 'inv:ok' });
+    t = await proformaTurn(port, t.state, { choice: 'send:none' });
+    assert.equal(t.state.step, 'inv-done', t.messages.map((m) => m.text).join(' | '));
+    const bosInv = await trx.selectFrom('invoices').select(['bill_of_supply', 'total', 'cgst', 'sgst']).where('id', '=', Number(t.state.invoice!.invoiceId)).executeTakeFirstOrThrow();
+    assert.deepEqual([bosInv.bill_of_supply, Number(bosInv.total), Number(bosInv.cgst) + Number(bosInv.sgst)], [1, 1200, 0]);
+    // A taxed line on a bill of supply is refused, made new or edited in; an edit that does not say keeps it a bill of supply.
+    const grocer = bosSo.customer_id;
+    await assert.rejects(createSalesOrder(trx, b.orgId, b.userId, { branchId: b.branchId, customerId: grocer, date: today, billOfSupply: true, lines: [{ itemId: b.goods, qty: 1 }] }),
+      /A bill of supply carries no tax/);
+    const plain = await createSalesOrder(trx, b.orgId, b.userId, { branchId: b.branchId, customerId: grocer, date: today, billOfSupply: true, lines: [{ itemId: dal, qty: 2 }] });
+    await updateSalesDocument(trx, b.orgId, b.userId, plain.id, { kind: 'sales-order', input: { branchId: b.branchId, customerId: grocer, date: today, lines: [{ itemId: dal, qty: 3 }] } });
+    assert.equal((await order(String(plain.id))).bill_of_supply, 1, 'kept on an edit');
+    await assert.rejects(updateSalesDocument(trx, b.orgId, b.userId, plain.id, { kind: 'sales-order', input: { branchId: b.branchId, customerId: grocer, date: today, lines: [{ itemId: b.goods, qty: 1 }] } }),
+      /A bill of supply carries no tax/);
+    // The order form's box says so either way, and unticked the order is a tax invoice again.
+    const back = await createSalesOrder(trx, b.orgId, b.userId, { branchId: b.branchId, customerId: grocer, date: today, billOfSupply: true, lines: [{ itemId: dal, qty: 1 }] });
+    const formEdit = toSalesDocInput({ kind: 'sales-order', branchId: b.branchId, customerId: grocer, date: today, billOfSupply: false, lines: [{ itemId: String(b.goods), qty: 1 }] } as never, b.branchId);
+    assert.equal(formEdit.kind === 'sales-order' && formEdit.input.billOfSupply, false);
+    await updateSalesDocument(trx, b.orgId, b.userId, back.id, formEdit);
+    const backSo = await order(String(back.id));
+    assert.ok(backSo.bill_of_supply === 0 && Number(backSo.cgst) + Number(backSo.sgst) > 0, 'a tax invoice again, with its GST');
+    // A 0% line whose HSN code carries cess is not a bill of supply's.
+    await trx.insertInto('hsn_codes').values({ org_id: b.orgId, code: '2402', kind: 'hsn', description: 'Cigars', gst_rate_pct: '0', cess_rate_pct: '5' } as never).execute();
+    await assert.rejects(createSalesOrder(trx, b.orgId, b.userId, { branchId: b.branchId, customerId: grocer, date: today, billOfSupply: true,
+      lines: [{ description: 'Cheroots', hsnSac: '2402', qty: 1, ratePaise: 100_00, gstRatePct: 0 }] }), /line 1's HSN code 2402 carries cess/);
+    // A copy of it is a bill of supply too; a recurring bill of supply with cess is refused when saved.
+    const copy = await cloneDocument(trx, b.orgId, b.userId, 'sales-order', plain.id, today);
+    assert.equal((await order(String(copy.id))).bill_of_supply, 1, 'cloned as a bill of supply');
+    await assert.rejects(createProfile(trx, b.orgId, { branchId: b.branchId, customerId: grocer, name: 'Cheroots', entityType: 'bill_of_supply', frequency: 'monthly', every: 1,
+      startDate: today, lines: [{ itemId: null, description: 'Cheroots', qty: 1, ratePaise: 100_00, gstRatePct: 0, hsnSac: '2402' }] } as never), /HSN code 2402 carries cess/);
+    // Invoiced from its challan, it is a bill of supply as well.
+    const dc = await challanFromSalesOrder(trx, b.orgId, b.userId, plain.id, { date: today });
+    const fromDc = await invoiceFromChallan(trx, b.orgId, b.userId, dc.id, { date: today, dueDate: today });
+    assert.equal((await trx.selectFrom('invoices').select('bill_of_supply').where('id', '=', fromDc.id).executeTakeFirstOrThrow()).bill_of_supply, 1);
+
+    // ── An export under the LUT: a new customer abroad ──
+    const lut = await talk(await testPort(trx, b, []), [
+      ['company', { text: 'Gulf Fleet Services LLC' }],
+      ['country', { text: 'UAE' }],
+      ['address-text', { text: 'PO Box 4411, Jebel Ali, Dubai' }],
+      ['export-tax', { choice: 'tax:lut' }],
+      ['kind', { text: 'brake pad set 2 nos' }],
+      ...finish,
+      ['review', { choice: 'review:ok' }],
+      ['send', { choice: 'send:none' }],
+    ], null, 'export');
+    assert.equal(lut.state.step, 'done', lut.messages.map((m) => m.text).join(' | '));
+    const lutSo = await order(lut.state.result!.salesOrderId);
+    assert.deepEqual([lutSo.supply_type, lutSo.place_of_supply, Number(lutSo.igst), Number(lutSo.total)], ['export_lut', '96', 0, 2000]);
+    const gulf = await customerOf(lutSo.customer_id);
+    assert.deepEqual([gulf.gst_treatment, gulf.country, gulf.state_code, gulf.gstin, gulf.billing_country], ['overseas', 'AE', '96', null, 'United Arab Emirates']);
+    port = await testPort(trx, b, []);
+    t = await proformaTurn(port, lut.state, { choice: 'inv:this' });
+    const lutCard = t.messages.find((m) => m.card?.type === 'preview')?.card;
+    assert.ok(lutCard?.type === 'preview' && lutCard.preview.typeLabel === 'Export under LUT (no IGST)', JSON.stringify(lutCard));
+    t = await proformaTurn(port, t.state, { choice: 'inv:ok' });
+    t = await proformaTurn(port, t.state, { choice: 'send:none' });
+    assert.equal((await trx.selectFrom('invoices').select('supply_type').where('id', '=', Number(t.state.invoice!.invoiceId)).executeTakeFirstOrThrow()).supply_type, 'export_lut');
+
+    // ── An export with IGST: the same customer, now on file ──
+    const paid = await talk(await testPort(trx, b, []), [
+      ['company', { text: 'Gulf Fleet Services LLC' }],
+      ['export-tax', { choice: 'tax:igst' }],
+      ['kind', { text: 'brake pad set 1 nos' }],
+      ...finish,
+      ['review', { choice: 'review:ok' }],
+      ['send', { choice: 'send:none' }],
+    ], null, 'export');
+    const paidSo = await order(paid.state.result!.salesOrderId);
+    assert.deepEqual([paidSo.customer_id, paidSo.supply_type, Number(paidSo.igst), Number(paidSo.total)], [gulf.id, 'export_with_tax', 180, 1180]);
+
+    // ── An SEZ unit ──
+    const sez = await talk(await testPort(trx, b, []), [
+      ['company', { text: 'Falcon Exports' }],
+      ['gstin', { text: KAVERI_GSTIN }],
+      ['address', { choice: 'addr:ok' }],
+      ['kind', { text: 'brake pad set 1 nos' }],
+      ...finish,
+      ['review', { choice: 'review:ok' }],
+      ['send', { choice: 'send:none' }],
+    ], null, 'sez');
+    const sezSo = await order(sez.state.result!.salesOrderId);
+    assert.deepEqual([sezSo.supply_type, Number(sezSo.igst), (await customerOf(sezSo.customer_id)).gst_treatment], ['sez', 0, 'sez']);
+    assert.ok((await printableDocument(trx, b.orgId, 'sales-order', sezSo.id, { proforma: true })).facts.some((f) => f.value === 'To an SEZ unit, without IGST'));
+
+    // ── A B2C buyer: no GSTIN asked ──
+    const b2c = await talk(await testPort(trx, b, []), [
+      ['company', { text: 'Walk-in Customer' }],
+      ['address-text', { text: '2 Beach Road, Chennai 600001' }],
+      ['kind', { text: 'brake pad set 1 nos' }],
+      ...finish,
+      ['review', { choice: 'review:ok' }],
+      ['send', { choice: 'send:none' }],
+    ], null, 'b2c');
+    const b2cSo = await order(b2c.state.result!.salesOrderId);
+    const walkIn = await customerOf(b2cSo.customer_id);
+    assert.deepEqual([walkIn.gst_treatment, walkIn.gstin, walkIn.state_code, b2cSo.supply_type, Number(b2cSo.cgst) > 0], ['unregistered', null, '33', 'intra', true]);
   });
 });
 
