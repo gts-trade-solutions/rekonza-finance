@@ -249,7 +249,7 @@ export function freshState(): BotState {
     v: 1, key: randomBytes(12).toString('base64url'), step: 'type', invoiceType: null, exportWithTax: null, seed: null,
     customer: null, lines: [], draft: null,
     typed: null, editing: null, sendBy: null, email: null, phone: null, result: null, source: null, invoice: null,
-    editOf: null, reason: null, revision: 0, custMode: null, paymentTerms: null,
+    editOf: null, reason: null, revision: 0, custMode: null, paymentTerms: null, chat: [],
   };
 }
 
@@ -397,7 +397,8 @@ export async function proformaTurn(port: ProformaPort, prior: BotState | null, a
       || (prior.step === 'inv-done' && asksForProforma(text))
       || (choosing && asksToMakeProforma(text)))));
   if (startInvoice) {
-    st = freshState();
+    // A new document; the AI's memory of the conversation carries on (proforma-agent.ts).
+    st = { ...freshState(), chat: prior?.chat ?? [] };
     if (!port.canInvoice) {
       say.push({ text: NO_INVOICE_RIGHT, tone: 'warn' }, { text: greeting(port, !!prior) });
     } else {
@@ -407,7 +408,8 @@ export async function proformaTurn(port: ProformaPort, prior: BotState | null, a
       if (query) say.push(...(await handle(port, st, { text: query })));
     }
   } else if (startEdit) {
-    st = freshState();
+    // A new document; the AI's memory of the conversation carries on (proforma-agent.ts).
+    st = { ...freshState(), chat: prior?.chat ?? [] };
     if (!port.canEdit || port.editLocked) {
       say.push({ text: port.canEdit ? port.editLocked! : NO_EDIT_RIGHT, tone: 'warn' }, { text: greeting(port, !!prior) });
     } else {
@@ -416,7 +418,8 @@ export async function proformaTurn(port: ProformaPort, prior: BotState | null, a
       if (wantsEdit?.named) say.push(...(await handle(port, st, { text: wantsEdit.query })));
     }
   } else if (restart) {
-    st = freshState();
+    // A new document; the AI's memory of the conversation carries on (proforma-agent.ts).
+    st = { ...freshState(), chat: prior?.chat ?? [] };
     const modes: BotOption[] = [
       ...(port.canEdit && !port.editLocked ? [{ id: 'mode:edit', label: 'Or change a proforma made already' }] : []),
       ...(port.canInvoice ? [{ id: 'mode:invoice', label: 'Or turn a proforma into the tax invoice' }] : []),
@@ -1591,8 +1594,15 @@ async function answerSend(port: ProformaPort, st: BotState, choice: string, text
     const t = text.toLowerCase();
     const email = findEmail(text);
     const phone = email ? null : findPhone(text);
-    if (email) { st.email = email; how = /whats\s?app|\bwa\b/.test(t) ? 'both' : 'email'; }
-    else if (phone) { st.phone = phone; how = /e-?mail|mail/.test(t) ? 'both' : 'whatsapp'; }
+    // "Don't send it by email, just save it", "their WhatsApp isn't working": a way said not to use is not taken.
+    const negated = /\b(?:no|not|never|don'?t|do not|without)\b|n't\b/.test(t);
+    if (email) { st.email = email; how = !negated && /whats\s?app|\bwa\b/.test(t) ? 'both' : 'email'; }
+    else if (phone) { st.phone = phone; how = !negated && /e-?mail|mail/.test(t) ? 'both' : 'whatsapp'; }
+    else if (negated) {
+      const channel = /whats\s?app|\bwa\b|e-?mail|\bmail\b/.test(t);
+      how = /(?:don'?t|do not|not|never|no need to)\s+send|without sending|just (?:make|save|create)|\blater\b|not now|\bskip\b/.test(t)
+        || (!channel && /^(?:no|none|nope)\b/.test(t.trim())) ? 'none' : null;
+    }
     else if (/\bboth\b|e-?mail.*whats|whats.*e-?mail/.test(t)) how = 'both';
     else if (/whats\s?app|\bwa\b|\bwhatsup\b/.test(t)) how = 'whatsapp';
     else if (/e-?mail|\bmail\b/.test(t)) how = 'email';
@@ -2046,6 +2056,11 @@ async function makeInvoice(port: ProformaPort, st: BotState): Promise<BotMessage
 interface Asked {
   messages: BotMessage[];
   input: { kind: BotInputKind; placeholder: string };
+}
+
+/** The question the conversation is at, asked again (the AI reads it before answering for the person). */
+export function askNow(port: ProformaPort, st: BotState): Promise<Asked> {
+  return ask(port, st);
 }
 
 const q = (n: number | string, title: string, body: string) => `${bold(`${n}. ${title}`)}  \n${body}`;

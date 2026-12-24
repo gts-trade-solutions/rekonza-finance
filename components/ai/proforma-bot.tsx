@@ -78,6 +78,8 @@ export function ProformaBot({
   const [turnNo, setTurnNo] = useState(0);
   const [past, setPast] = useState<Step[]>([]);
   const [busy, setBusy] = useState(false);
+  // What is waited on: something typed, which the AI reads when it is on (a button answers at once).
+  const [typed, setTyped] = useState(false);
   const [input, setInput] = useState('');
   const nextId = useRef(1);
   const turnRef = useRef(0);
@@ -140,7 +142,8 @@ export function ProformaBot({
     const text = input.trim();
     if (!text || busy) return;
     setInput('');
-    void answer({ text }, text);
+    setTyped(true);
+    void answer({ text }, text).finally(() => setTyped(false));
   };
 
   // The New Customer form, saved in its own tab for this conversation: carried on with that customer,
@@ -221,6 +224,7 @@ export function ProformaBot({
           <p className="truncate text-sm font-semibold">Proforma assistant</p>
           <p className="truncate text-[11px] text-muted-foreground" data-slot="proforma-progress">
             {progress}
+            {turn?.ai && <span data-slot="proforma-ai"> · AI reads what you type</span>}
             {turn?.demo && ' · demo: nothing is saved'}
           </p>
         </div>
@@ -261,7 +265,8 @@ export function ProformaBot({
           {busy && (
             <p className="flex items-center gap-1.5 pl-9 text-xs text-muted-foreground" data-slot="proforma-busy">
               <Loader2 className="size-3 animate-spin" />{' '}
-              {step === 'send' || step === 'email' || step === 'phone' ? 'Making the proforma…'
+              {typed && turn?.ai ? 'Thinking…'
+                : step === 'send' || step === 'email' || step === 'phone' ? 'Making the proforma…'
                 : step === 'inv-send' || step === 'inv-email' || step === 'inv-phone' ? 'Making the invoice…' : 'Working…'}
             </p>
           )}
@@ -350,17 +355,20 @@ function BotBubble({ msg, live, onPick }: { msg: BotMessage; live: boolean; onPi
         <FileText className="size-3.5" />
       </span>
       <div className="min-w-0 flex-1 space-y-2">
-        <div
-          className={cn(
-            'rounded-lg rounded-tl-sm px-3 py-2 text-sm',
-            msg.tone === 'warn' ? 'border border-warning/40 bg-warning/10'
-              : msg.tone === 'error' ? 'border border-destructive/30 bg-destructive/5 text-destructive'
-              : msg.tone === 'ok' ? 'border border-success/30 bg-success/10'
-              : 'bg-muted/60',
-          )}
-        >
-          <Markdown>{msg.text}</Markdown>
-        </div>
+        {/* A card the AI shows under its words comes on its own, with no words of its own. */}
+        {msg.text && (
+          <div
+            className={cn(
+              'rounded-lg rounded-tl-sm px-3 py-2 text-sm',
+              msg.tone === 'warn' ? 'border border-warning/40 bg-warning/10'
+                : msg.tone === 'error' ? 'border border-destructive/30 bg-destructive/5 text-destructive'
+                : msg.tone === 'ok' ? 'border border-success/30 bg-success/10'
+                : 'bg-muted/60',
+            )}
+          >
+            <Markdown>{msg.text}</Markdown>
+          </div>
+        )}
         {msg.card && <Card card={msg.card} />}
         {msg.links && msg.links.length > 0 && (
           <div className="flex flex-wrap gap-1.5" data-slot="proforma-links">

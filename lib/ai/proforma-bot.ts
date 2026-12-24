@@ -173,6 +173,10 @@ export const BotDraftSchema = BotLineSchema.partial().extend({
 });
 export type BotDraft = z.infer<typeof BotDraftSchema>;
 
+/** The AI's memory of the conversation: this many messages (typed and answered), each up to this long. */
+export const CHAT_TURNS = 16;
+export const CHAT_TEXT_CHARS = 1200;
+
 export const BotStateSchema = z.object({
   v: z.literal(1),
   /** Made by the server at the start; the same proforma is never created twice for it. */
@@ -226,6 +230,12 @@ export const BotStateSchema = z.object({
   paymentTerms: s(300).default(null),
   /** How many times this conversation has saved changes to its proforma: a send after each is its own. */
   revision: z.number().int().min(0).max(1000).default(0),
+  /**
+   * What was typed and what the AI said back, latest last (lib/server/ai/proforma-agent.ts):
+   * the AI's memory of the conversation. Buttons tapped are not in it; the state says where they led.
+   * `doc` is the document a message was about: only the person's words about this one say how to send it.
+   */
+  chat: z.array(z.object({ who: z.enum(['me', 'ai']), text: z.string().max(CHAT_TEXT_CHARS), doc: z.string().max(160).optional() })).max(CHAT_TURNS).default([]),
   /** The proforma being turned into the tax invoice. */
   source: z.object({
     salesOrderId: z.string().max(20),
@@ -382,6 +392,8 @@ export interface BotTurn {
   input: { kind: BotInputKind; placeholder: string };
   /** The online demo: nothing is saved or sent. */
   demo: boolean;
+  /** What is typed is read by the AI (OpenAI), which answers the questions from it; buttons still answer directly. */
+  ai?: boolean;
 }
 
 /**

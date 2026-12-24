@@ -3,8 +3,9 @@ import { z } from 'zod';
 import { route, body, toResponse, badRequest } from '@/lib/server/http';
 import { auditMeta } from '@/lib/server/audit';
 import { snapshotMode } from '@/lib/demo-snapshot';
-import { BotAnswerSchema, BotStateSchema, isFinalStep } from '@/lib/ai/proforma-bot';
+import { BotAnswerSchema, BotStateSchema, INVOICE_SEED, isFinalStep } from '@/lib/ai/proforma-bot';
 import { proformaTurn } from '@/lib/server/ai/proforma-turn';
+import { aiInput, aiOpening, proformaAgentProvider, proformaAgentTurn } from '@/lib/server/ai/proforma-agent';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The proforma assistant: the conversation so far and the answer in, the
@@ -14,9 +15,13 @@ import { proformaTurn } from '@/lib/server/ai/proforma-turn';
 // Making a proforma is making a sales order, so it takes the right to create
 // in Sales, the same as the sales order form; turning one into the tax
 // invoice takes the right to edit sales as well, as the order's Ready for
-// delivery button does (checked in proforma-live.ts). It answers by itself —
-// buttons and plain typed answers — so it spends no AI credits, and it works
-// whether or not the AI assistant is switched on.
+// delivery button does (checked in proforma-live.ts).
+//
+// What is typed is read by the AI (lib/server/ai/proforma-agent.ts) where the
+// server has an OpenAI key: it holds the conversation and answers the
+// questions from whatever the person writes. Buttons answer directly. Neither
+// spends AI credits (the user's choice). With no key, and on the online demo,
+// typed answers are read by the engine's own rules.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const dynamic = 'force-dynamic';
@@ -34,7 +39,17 @@ const live = route(
     const { livePort } = await import('@/lib/server/ai/proforma-live');
     const meta = auditMeta(req);
     const port = await livePort({ orgId, userId: user.userId, userName: user.name, role, branchId, homeBranchId: user.homeBranchId, req, ip: meta.ip, userAgent: meta.userAgent });
-    return proformaTurn(port, input.state ?? null, input.answer ?? null);
+    const provider = proformaAgentProvider(port);
+    const text = input.answer?.text?.trim() ?? '';
+    // Typed: the AI reads it (the invoice button's own opening line goes straight to the engine).
+    if (provider && text && !input.answer?.choice && text !== INVOICE_SEED) {
+      return proformaAgentTurn(port, provider, input.state ?? null, text, req.signal);
+    }
+    const turn = await proformaTurn(port, input.state ?? null, input.answer ?? null);
+    if (!provider) return turn;
+    // With the AI on, the box stays open at every question, and a new conversation says it may all be said at once.
+    const opening = !input.state && !input.answer ? [await aiOpening(port)] : [];
+    return { ...turn, messages: [...turn.messages.slice(0, 1), ...opening, ...turn.messages.slice(1)], input: aiInput(turn.input), ai: true };
   },
   { permission: { module: 'sales', action: 'create' } },
 );

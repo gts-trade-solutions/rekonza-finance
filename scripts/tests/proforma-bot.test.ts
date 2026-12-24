@@ -21,8 +21,13 @@ import {
 import { cloneDocument } from '../../lib/server/services/clone-document';
 import { createProfile } from '../../lib/server/services/recurring-profiles';
 import { toSalesDocInput } from '../../lib/server/sales-doc-input';
-import { BotStateSchema, INVOICE_SEED, invoiceTypeLabel, typeOfTreatment, type BotAnswer, type BotCustomer, type BotProforma, type BotState, type BotTurn, type InvoiceType } from '../../lib/ai/proforma-bot';
+import { BotStateSchema, CHAT_TEXT_CHARS, CHAT_TURNS, INVOICE_SEED, invoiceTypeLabel, typeOfTreatment, type BotAnswer, type BotCustomer, type BotProforma, type BotState, type BotTurn, type InvoiceType } from '../../lib/ai/proforma-bot';
 import { proformaTurn, type PortCreated, type PortInvoiced, type PortItem, type ProformaPort } from '../../lib/server/ai/proforma-turn';
+import {
+  AGENT_MAX_MODEL_CALLS, aiInput, aiOpening, consentOf, docOf, emailsIn, goAhead, guardedPort, movesToSave, personWay, phonesIn, proformaAgentProvider,
+  proformaAgentTurn, saveRefusal, saysGo, wayOf,
+} from '../../lib/server/ai/proforma-agent';
+import { NO_USAGE, type AiProvider, type ChatMessage, type ChatRequest, type ChatResult, type ToolCall } from '../../lib/server/ai/types';
 import { withOwnerScope } from '../../lib/server/own-records';
 import { ApiError } from '../../lib/server/http';
 import { livePort } from '../../lib/server/ai/proforma-live';
@@ -2704,6 +2709,506 @@ test('on the real book: a proforma changed keeps its number, date, stage and the
     const awayEdit = await proformaTurn(awayNow, again(awayMade.state), { choice: 'edit:this' });
     assert.deepEqual([awayEdit.state.step, awayEdit.state.editOf?.salesOrderId], ['change', awayId], texts(awayEdit));
   });
+});
+
+// ── The AI agent (proforma-agent.ts): a scripted stand-in for the model ─────
+
+type Scripted = (req: ChatRequest, n: number) => Partial<ChatResult> | Error;
+let callNo = 0;
+const call = (name: string, args: Record<string, unknown> = {}): ToolCall => ({ id: `c${++callNo}`, name, arguments: JSON.stringify(args) });
+const ans = (forStep: string, a: BotAnswer) => call('answer_question', { for_step: forStep, ...a });
+
+/** A model that answers as scripted, one reply per call, and keeps what it was sent. */
+function scriptedAi(script: Scripted[]) {
+  const seen: { messages: ChatMessage[]; toolChoice: ChatRequest['toolChoice'] }[] = [];
+  const provider: AiProvider = {
+    name: 'standin', model: 'scripted',
+    async chat(req) {
+      seen.push({ messages: structuredClone(req.messages), toolChoice: req.toolChoice });
+      const step = script[seen.length - 1] ?? script[script.length - 1];
+      const r = step(req, seen.length - 1);
+      if (r instanceof Error) throw r;
+      return { text: '', toolCalls: [], usage: NO_USAGE, finishReason: 'stop', ...r };
+    },
+  };
+  /** What the tools said back, in order. */
+  const toolSaid = () => (seen.at(-1)?.messages ?? []).filter((m) => m.role === 'tool').map((m) => m.content as string);
+  return { provider, seen, toolSaid };
+}
+
+/** The stand-in book at the review: Ravi Motors, 4 brake pad sets, no discount, net 30. */
+async function atReview(port: ProformaPort) {
+  const t = await talk(port, [
+    ['company', { choice: 'cust:11' }],
+    ['kind', { choice: 'kind:goods' }],
+    ['product', { choice: 'item:1' }],
+    ['qty', { text: '4' }],
+    ['discount', { choice: 'disc:none' }],
+    ['more', { choice: 'more:no' }],
+    ['terms', { text: 'Net 30' }],
+  ]);
+  assert.equal(t.state.step, 'review', texts(t));
+  return BotStateSchema.parse(JSON.parse(JSON.stringify(t.state)));
+}
+
+test('the AI agent: one message answers many questions, looked up in the books, and stops at the review for a yes', async () => {
+  const { port, created, sent } = fakePort();
+  const ai = scriptedAi([
+    () => ({ toolCalls: [call('find_customers', { query: 'ravi' }), call('find_items', { query: 'brake pad', kind: 'goods' })] }),
+    () => ({
+      toolCalls: [
+        ans('type', { choice: 'type:b2b' }), ans('company', { choice: 'cust:11' }), ans('kind', { choice: 'kind:goods' }),
+        ans('product', { choice: 'item:1' }), ans('desc', { choice: 'desc:none' }), ans('qty', { text: '4' }),
+        ans('discount', { choice: 'disc:none' }), ans('more', { choice: 'more:no' }), ans('terms', { text: 'Net 30' }),
+        // Not said yes to: refused.
+        ans('review', { choice: 'review:ok' }),
+      ],
+    }),
+    () => ({ text: 'Here is the proforma for **Ravi Motors**: 4 brake pad sets. Check it and say yes, or tell me what to change.' }),
+  ]);
+  const turn = await proformaAgentTurn(port, ai.provider, null, 'Proforma for Ravi Motors, 4 brake pad sets, no description, no discount, net 30');
+  const said = ai.toolSaid();
+  assert.match(said[0], /id 11: Ravi Motors; GST number 33AAACC1206D1ZN; Chennai, Tamil Nadu; a registered business/);
+  assert.match(said[1], /id 1: Brake pad set; goods; .*HSN 8708; GST 18%; 6 Sets in stock, 2 Sets on orders/);
+  assert.match(said.at(-1)!, /^Refused: nothing is saved or sent until the person says yes/);
+  assert.equal(turn.state.step, 'review', texts(turn));
+  assert.deepEqual([created.length, sent.length], [0, 0], 'nothing saved');
+  assert.equal(turn.state.lines.length, 1);
+  assert.equal(turn.state.lines[0].qty, 4);
+  assert.match(turn.state.paymentTerms ?? '', /30/);
+  assert.equal(turn.ai, true);
+  assert.match(turn.messages[0].text, /Ravi Motors/);
+  // The cards come from the books: the customer and the preview to check, under the AI's words (the stock
+  // was for the quantity, asked and answered).
+  assert.deepEqual(turn.messages.map((m) => m.card?.type), ['customer', 'preview']);
+  assert.ok(turn.messages.at(-1)!.options!.some((o) => o.id === 'review:ok'), "the review's buttons under it");
+  assert.deepEqual(turn.state.chat.map((m) => m.who), ['me', 'ai'], 'the AI remembers the message and its reply');
+  // The model was told where the tool is, what it asks and what it offers.
+  const first = ai.seen[0].messages;
+  assert.equal(first[0].role, 'system');
+  assert.match(first[1].content as string, /now at step: type \(question 1 of 12\)[\s\S]*type:b2b = "B2B \(Business to business\)"/);
+  assert.equal(BotStateSchema.safeParse(JSON.parse(JSON.stringify(turn.state))).success, true);
+});
+
+test('the AI agent: a yes to the proforma shown saves it, sent the way the person named, to the number they gave', async () => {
+  const { port, created, sent } = fakePort();
+  const prior = await atReview(port);
+  const ai = scriptedAi([
+    () => ({ toolCalls: [ans('review', { choice: 'review:ok' }), ans('send', { choice: 'send:whatsapp' }), ans('phone', { text: '98400 12345' })] }),
+    () => ({ text: 'Made **PI/26-27/0003** for Ravi Motors. Tap Send on WhatsApp to send it.' }),
+  ]);
+  const turn = await proformaAgentTurn(port, ai.provider, prior, 'yes, send it on WhatsApp to 98400 12345');
+  assert.equal(turn.state.step, 'done', ai.toolSaid().join('\n---\n'));
+  assert.deepEqual([created.length, sent.length], [1, 1]);
+  assert.equal(sent[0].phone?.replace(/\D/g, '').slice(-10), '9840012345');
+  // Made: the done card, not the preview, and the link to send it.
+  assert.ok(turn.messages.some((m) => m.card?.type === 'done'));
+  assert.ok(!turn.messages.some((m) => m.card?.type === 'preview'), 'the preview is not shown once it is made');
+  assert.ok(turn.messages.at(-1)!.links!.some((l) => l.href.startsWith('https://wa.me/')));
+});
+
+test('the AI agent: no save without a yes; a change made in the same message takes the yes back', async () => {
+  // A question at the review is no yes.
+  {
+    const { port, created } = fakePort();
+    const prior = await atReview(port);
+    const ai = scriptedAi([() => ({ toolCalls: [ans('review', { choice: 'review:ok' })] }), () => ({ text: 'The total is ₹4,720.' })]);
+    const turn = await proformaAgentTurn(port, ai.provider, prior, 'what is the total?');
+    assert.match(ai.toolSaid()[0], /^Refused/);
+    assert.deepEqual([turn.state.step, created.length], ['review', 0]);
+    // Typed "Looks right" by the AI is refused the same way.
+    const ai2 = scriptedAi([() => ({ toolCalls: [ans('review', { text: 'yes looks right' })] }), () => ({ text: 'Say yes when it is right.' })]);
+    const turn2 = await proformaAgentTurn(port, ai2.provider, prior, 'hmm');
+    assert.match(ai2.toolSaid()[0], /^Refused/);
+    assert.deepEqual([turn2.state.step, created.length], ['review', 0]);
+  }
+  // "ok" and then a change: the changed proforma is seen again before it is saved.
+  {
+    const { port, created } = fakePort();
+    const prior = await atReview(port);
+    const ai = scriptedAi([
+      () => ({ toolCalls: [ans('review', { choice: 'review:change' }), ans('change', { choice: 'chg:terms' }), ans('terms', { choice: 'terms:advance' })] }),
+      (_req, n) => ({ toolCalls: [ans('review', { choice: 'review:ok' })], text: String(n) }),
+      () => ({ text: 'Changed to 100% advance. Check it and say yes.' }),
+    ]);
+    const turn = await proformaAgentTurn(port, ai.provider, prior, 'ok, but 100% advance');
+    assert.equal(turn.state.paymentTerms, '100% advance', ai.toolSaid().join('\n---\n'));
+    assert.match(ai.toolSaid().at(-1)!, /^Refused/);
+    assert.deepEqual([turn.state.step, created.length], ['review', 0]);
+    const ai2 = scriptedAi([
+      () => ({ toolCalls: [ans('review', { choice: 'review:change' }), ans('change', { choice: 'chg:back' })] }),
+      () => ({ toolCalls: [ans('review', { choice: 'review:ok' })] }),
+      () => ({ text: 'Check it again and say yes.' }),
+    ]);
+    const turn2 = await proformaAgentTurn(port, ai2.provider, prior, 'ok');
+    assert.doesNotMatch(ai2.toolSaid().at(-1)!, /^Refused/, 'back unchanged: the same proforma, the yes stands');
+    assert.deepEqual([turn2.state.step, created.length], ['send', 0], 'and how to send it is still asked');
+  }
+  // An option and text together: the option is the answer, and only an option the tool offers.
+  {
+    const { port, created, sent } = fakePort();
+    const prior = await atReview(port);
+    const ai = scriptedAi([
+      () => ({ toolCalls: [ans('review', { choice: 'x', text: 'yes' }), ans('review', { choice: 'review:ok', text: 'yes' }), ans('review', { choice: 'newco' })] }),
+      () => ({ text: 'Say yes when it is right.' }),
+    ]);
+    const turn = await proformaAgentTurn(port, ai.provider, prior, "what's the total?");
+    const said = ai.toolSaid();
+    assert.match(said[0], /^Not given: "x" is not one of the tool's options now/);
+    assert.match(said[1], /^Refused: nothing is saved/);
+    assert.match(said[2], /^Not given: "newco"/);
+    assert.deepEqual([turn.state.step, created.length, sent.length], ['review', 0, 0]);
+    // At "how to send it": a way back with an address in its text is only the way back, and saves nothing.
+    const atSend = BotStateSchema.parse(JSON.parse(JSON.stringify((await proformaTurn(port, prior, { choice: 'review:ok' })).state)));
+    assert.equal(atSend.step, 'send');
+    const ai2 = scriptedAi([() => ({ toolCalls: [ans('send', { choice: 'review:change', text: 'email accounts@made.up' })] }), () => ({ text: 'What would you like to change?' })]);
+    const turn2 = await proformaAgentTurn(port, ai2.provider, atSend, 'hmm');
+    assert.equal(created.length, 0, ai2.toolSaid().join('\n---\n'));
+    assert.notEqual(turn2.state.email, 'accounts@made.up');
+  }
+  // A link the person taps is not the AI's to choose.
+  {
+    const { port } = fakePort({ newCustomerForm: true });
+    const g = '29AAKCS4821M1Z';
+    const t = await talk(port, [['company', { choice: 'cust:new' }], ['gstin', { text: g + gstinCheckChar(g) }]]);
+    const form = t.messages.flatMap((m) => m.options ?? []).find((o) => o.href);
+    assert.ok(form, `the form's link is offered at ${t.state.step}`);
+    const ai = scriptedAi([() => ({ toolCalls: [ans(t.state.step, { choice: form!.id })] }), () => ({ text: 'Tap Open the New Customer form.' })]);
+    await proformaAgentTurn(port, ai.provider, BotStateSchema.parse(JSON.parse(JSON.stringify(t.state))), 'a new customer');
+    assert.match(ai.toolSaid()[0], /opens a page\. The person taps it themselves/);
+  }
+});
+
+test('the AI agent: the books refuse a save the person did not agree to, whatever the answers', async () => {
+  const { port, created } = fakePort();
+  const prior = await atReview(port);
+  const yes = consentOf(prior, 'yes, send it on WhatsApp to 98400 12345');
+  const atSend = { ...structuredClone(prior), step: 'send' as const, sendBy: 'whatsapp' as const, phone: '+91 98400 12345' };
+  assert.equal(saveRefusal(yes, atSend), null, 'agreed: exactly this, this way, to this number');
+  assert.match(saveRefusal(consentOf(prior, 'what is the total?'), atSend)!, /not said yes/);
+  assert.match(saveRefusal(consentOf({ ...prior, step: 'qty' }, 'yes'), atSend)!, /not said yes/, 'a yes to a question, not to the proforma');
+  assert.match(saveRefusal(yes, { ...atSend, lines: [{ ...atSend.lines[0], qty: 5 }] })!, /changed since your yes/);
+  assert.match(saveRefusal(yes, { ...atSend, paymentTerms: '100% advance' })!, /changed since your yes/);
+  assert.match(saveRefusal(yes, { ...atSend, source: { salesOrderId: '9' } as BotState['source'] })!, /changed since your yes/, 'another document');
+  assert.match(saveRefusal(yes, { ...atSend, customer: { ...RAVI, id: '12', name: 'Kumar Steels' } })!, /changed since your yes/, 'another customer');
+  assert.match(saveRefusal(yes, { ...atSend, sendBy: 'email', email: RAVI.email })!, /not said how to send it/);
+  assert.match(saveRefusal(yes, { ...atSend, phone: '+91 98400 99999' })!, /WhatsApp number is not one you gave/);
+  assert.match(saveRefusal(consentOf(prior, 'yes, email it'), { ...atSend, sendBy: 'email', email: 'accounts@made.up' })!, /email address is not one you gave/);
+  assert.equal(saveRefusal(consentOf(prior, 'yes, email it'), { ...atSend, sendBy: 'email', email: RAVI.email }), null, 'the address on file');
+  assert.equal(saveRefusal(consentOf(prior, "yes, don't send it"), { ...atSend, sendBy: 'none', phone: null }), null);
+  assert.match(saveRefusal(consentOf(prior, "yes, don't email it"), { ...atSend, sendBy: 'email', email: RAVI.email })!, /not said how to send it/, 'a way said not to use');
+  // The way said in an earlier message about this proforma counts; one said about another does not.
+  const before = { ...prior, chat: [{ who: 'me' as const, text: 'and whatsapp it to 98400 12345', doc: docOf(prior) }] };
+  assert.equal(saveRefusal(consentOf(before, 'yes'), atSend), null);
+  const other = { ...prior, chat: [{ who: 'me' as const, text: 'and whatsapp it to 98400 12345', doc: 'another|' }] };
+  assert.match(saveRefusal(consentOf(other, 'yes'), atSend)!, /not said how to send it/);
+  // At the number, the way was chosen already: the number typed is enough.
+  const atPhone = { ...prior, step: 'phone' as const, sendBy: 'whatsapp' as const };
+  assert.equal(saveRefusal(consentOf(atPhone, '98400 12345'), atSend), null);
+  assert.match(saveRefusal(consentOf(atPhone, 'hold on, make it 10 units'), atSend)!, /not said yes/);
+  // A change's reason is the person's.
+  const editing = { ...atSend, editOf: { salesOrderId: '7', salesOrderNumber: 'SO/26-27/0007', proformaNumber: 'PI/26-27/0003' } as BotState['editOf'] };
+  const editPrior = { ...prior, editOf: editing.editOf };
+  assert.match(saveRefusal(consentOf(editPrior, 'yes, whatsapp 98400 12345'), { ...editing, reason: 'Customer asked' })!, /reason for the change is yours/);
+  // At the reason, only the reason is given: how to send it must be in that message, not an earlier one.
+  const atReason = { ...editPrior, step: 'edit-reason' as const, chat: [{ who: 'me' as const, text: 'whatsapp it to 98400 12345', doc: docOf(editPrior) }] };
+  assert.equal(saveRefusal(consentOf(atReason, 'the customer asked for it'), { ...editing, reason: 'the customer asked for it' }), 'you have not said how to send it');
+  assert.equal(saveRefusal(consentOf(atReason, 'the customer asked for it, whatsapp 98400 12345'), { ...editing, reason: 'the customer asked for it' }), null);
+  assert.match(saveRefusal(consentOf(atReason, "hold on, don't save yet, I need to check the rate"), { ...editing, reason: 'x', sendBy: 'none', phone: null })!, /not said yes/);
+  assert.equal(saveRefusal(consentOf(atReason, "customer asked for advance, don't send it"), { ...editing, reason: 'x', sendBy: 'none', phone: null }), null);
+  // A number said for one customer is not said for another (the customer changed after it was said).
+  const kumar = { ...structuredClone(prior), customer: { ...RAVI, id: '12', name: 'Kumar Steels', phone: '+919845022113' } };
+  const saidForRavi = { ...kumar, chat: [{ who: 'me' as const, text: 'whatsapp it to 98400 12345', doc: docOf(prior) }] };
+  assert.match(saveRefusal(consentOf(saidForRavi, 'yes'), { ...kumar, step: 'send', sendBy: 'whatsapp', phone: '+91 98400 12345' })!, /not said how to send it/);
+  assert.equal(saveRefusal(consentOf(saidForRavi, 'yes, on whatsapp'), { ...kumar, step: 'send', sendBy: 'whatsapp', phone: '+919845022113' }), null, "Kumar's own number on file");
+  assert.match(saveRefusal(consentOf(saidForRavi, 'yes, on whatsapp'), { ...kumar, step: 'send', sendBy: 'whatsapp', phone: '+91 98400 12345' })!, /WhatsApp number is not one you gave/);
+  // Said before the customer was settled: it is about the one then chosen, unless another was chosen in between.
+  const unsettled = { ...prior, chat: [{ who: 'me' as const, text: 'whatsapp it to 98400 12345', doc: docOf({ ...prior, customer: null }) }] };
+  assert.equal(saveRefusal(consentOf(unsettled, 'yes'), atSend), null);
+  const asNew = { ...prior, chat: [{ who: 'me' as const, text: 'whatsapp it to 98400 12345', doc: docOf({ ...prior, customer: { ...RAVI, id: null } }) }] };
+  assert.equal(saveRefusal(consentOf(asNew, 'yes'), atSend), null, 'the new customer by name, then saved on the form');
+  const between = { ...prior, chat: [...unsettled.chat, { who: 'me' as const, text: 'Kumar Steels', doc: docOf({ ...prior, customer: { ...RAVI, id: '12', name: 'Kumar Steels' } }) }] };
+  assert.match(saveRefusal(consentOf(between, 'yes'), atSend)!, /not said how to send it/);
+  // A number on file the tool cannot read as one is still the one on file.
+  const landline = { ...structuredClone(prior), customer: { ...RAVI, phone: '044 2345 6789 / 2345 6790' } };
+  assert.equal(saveRefusal(consentOf(landline, 'yes, whatsapp it'), { ...landline, step: 'send', sendBy: 'whatsapp', phone: '044 2345 6789 / 2345 6790' }), null);
+  // The guarded books: create, change, invoice and send refuse, as a problem the tool says to the person.
+  const books = guardedPort(port, consentOf(prior, 'what is the total?'));
+  await assert.rejects(books.create(atSend), (e: Error & { status?: number }) => e.status === 409 && /^not saved yet: you have not said yes to it yet\.$/.test(e.message));
+  await assert.rejects(books.update(atSend), (e: Error & { status?: number }) => e.status === 409);
+  await assert.rejects(books.makeInvoice(atSend), (e: Error & { status?: number }) => e.status === 409);
+  assert.equal(created.length, 0);
+  assert.equal((await guardedPort(port, yes).create(atSend)).proformaNumber, 'PI/26-27/0003');
+});
+
+test('the AI agent: a change is saved with the person\'s own reason, shown beside the change menu, and a message is kept with its own document', async () => {
+  const { port, updates, sent } = fakePort({ changeReasons: true });
+  const made = await talk(port, [
+    ['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:1' }], ['qty', { text: '4' }],
+    ['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }], ['review', { choice: 'review:ok' }], ['send', { choice: 'send:none' }],
+  ]);
+  const json = (s: BotState) => BotStateSchema.parse(JSON.parse(JSON.stringify(s)));
+  // "Edit this proforma", typed: the change menu, with the proforma as it stands.
+  const open = scriptedAi([() => ({ toolCalls: [ans('done', { choice: 'edit:this' })] }), () => ({ text: 'What would you like to change?' })]);
+  const opened = await proformaAgentTurn(port, open.provider, json(made.state), 'edit this proforma');
+  assert.equal(opened.state.step, 'change', open.toolSaid().join('\n---\n'));
+  assert.ok(opened.messages.some((m) => m.card?.type === 'preview'), 'the proforma as it stands');
+  // The terms changed, then a yes: the reason is asked, not chosen by the AI.
+  const change = scriptedAi([
+    () => ({ toolCalls: [ans('change', { choice: 'chg:terms' }), ans('terms', { choice: 'terms:advance' })] }),
+    () => ({ text: 'Changed to 100% advance. Check it and say yes.' }),
+  ]);
+  const changed = await proformaAgentTurn(port, change.provider, json(opened.state), 'make it 100% advance');
+  assert.equal(changed.state.step, 'review', change.toolSaid().join('\n---\n'));
+  const why = scriptedAi([
+    () => ({ toolCalls: [ans('review', { choice: 'review:ok' }), ans('edit-reason', { text: 'Customer request' })] }),
+    () => ({ text: 'Why are you changing it?' }),
+  ]);
+  const asked = await proformaAgentTurn(port, why.provider, json(changed.state), 'yes save it');
+  assert.equal(asked.state.step, 'edit-reason', why.toolSaid().join('\n---\n'));
+  assert.match(why.toolSaid().at(-1)!, /^Not given: the reason for the change is the person's/);
+  // "Wait": nothing is saved.
+  const wait = scriptedAi([() => ({ toolCalls: [ans('edit-reason', { text: 'Customer request' })] }), () => ({ text: 'Sure, take your time.' })]);
+  await proformaAgentTurn(port, wait.provider, json(asked.state), "hold on, don't save yet, I need to check the rate");
+  assert.match(wait.toolSaid()[0], /^Not given: they have not given the reason yet/);
+  assert.equal(updates.length, 0);
+  // "Cancel" typed at the reason: the AI may take it.
+  const cancel = scriptedAi([() => ({ toolCalls: [ans('edit-reason', { choice: 'edit:cancel' })] }), () => ({ text: 'Kept as it was.' })]);
+  const cancelled = await proformaAgentTurn(port, cancel.provider, json(asked.state), 'cancel, keep it as it was');
+  assert.doesNotMatch(cancel.toolSaid()[0], /^(Not given|Refused)/, cancel.toolSaid()[0]);
+  assert.notEqual(cancelled.state.step, 'edit-reason');
+  assert.equal(updates.length, 0);
+  // Their reason, in their words, and how to send it in the same message: saved under the same number, and sent.
+  const save = scriptedAi([
+    () => ({ toolCalls: [ans('edit-reason', { choice: 'why:price' }), ans('send', { choice: 'send:whatsapp' })] }),
+    () => ({ text: 'Saved and sent.' }),
+  ]);
+  const reason = 'the customer will pay in advance; whatsapp it to 98400 12345';
+  const saved = await proformaAgentTurn(port, save.provider, json(asked.state), reason);
+  assert.equal(updates.length, 1, save.toolSaid().join('\n---\n'));
+  assert.equal(updates[0].reason, reason, 'their own words');
+  assert.equal(saved.state.result?.proformaNumber, 'PI/26-27/0003');
+  assert.equal(sent.length, 1, `the change sent again: ${saved.messages.map((m) => m.text).join(' | ')}`);
+  assert.equal(sent[0].phone, '+91 98400 12345');
+  assert.ok(!saved.messages.some((m) => /sending it failed/.test(m.text)));
+  // A message that goes on to a new proforma is kept with the one it was about.
+  const on = scriptedAi([() => ({ toolCalls: [call('start_over')] }), () => ({ text: 'A new proforma: which type of invoice?' })]);
+  const next = await proformaAgentTurn(port, on.provider, json(saved.state), 'now a proforma for Kumar Steels');
+  assert.notEqual(next.state.key, saved.state.key);
+  assert.equal(next.state.chat.at(-2)?.doc, docOf(saved.state), 'kept with the proforma it began on');
+  assert.ok(next.state.chat.length >= 2, 'the memory carries on into the new proforma');
+});
+
+test('the rules read a way said not to use as no way: "don\'t send the proforma by email, just save it" is saved, not emailed', async () => {
+  const { port, created, sent } = fakePort();
+  const t = await talk(port, [
+    ['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:1' }], ['qty', { text: '4' }],
+    ['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }], ['review', { choice: 'review:ok' }],
+    ['send', { text: "don't send the proforma by email, just save it" }],
+  ]);
+  assert.deepEqual([t.state.step, t.state.sendBy, created.length, sent.length], ['done', 'none', 1, 0]);
+  const t2 = await talk(fakePort().port, [
+    ['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:1' }], ['qty', { text: '4' }],
+    ['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }], ['review', { choice: 'review:ok' }],
+    ['send', { text: "their WhatsApp isn't working" }],
+  ]);
+  assert.equal(t2.state.step, 'send', 'asked again');
+  for (const [said, way] of [['no', 'none'], ['no need', 'none'], ["don't send", 'none'], ['not now', 'none'], ['whatsapp', 'whatsapp'], ['both', 'both']] as const) {
+    const t3 = await talk(fakePort().port, [
+      ['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:1' }], ['qty', { text: '4' }],
+      ['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }], ['review', { choice: 'review:ok' }], ['send', { text: said }],
+    ]);
+    assert.equal(t3.state.sendBy, way, said);
+  }
+});
+
+test('the AI agent: a switch to another proforma in the same message is not what was said yes to', async () => {
+  const { port, invoices } = fakePort();
+  const made = await talk(port, [
+    ['company', { choice: 'cust:11' }], ['kind', { choice: 'kind:goods' }], ['product', { choice: 'item:1' }], ['qty', { text: '4' }],
+    ['discount', { choice: 'disc:none' }], ['more', { choice: 'more:no' }], ['review', { choice: 'review:ok' }], ['send', { choice: 'send:none' }],
+  ]);
+  let t = await proformaTurn(port, BotStateSchema.parse(JSON.parse(JSON.stringify(made.state))), { choice: 'inv:this' });
+  t = await proformaTurn(port, t.state, { choice: 'inv:ok' });
+  assert.equal(t.state.step, 'inv-send');
+  const ai = scriptedAi([
+    () => ({ toolCalls: [ans('inv-send', { text: 'convert PI/26-27/0005 to invoice' })] }),
+    (req) => {
+      const step = [...req.messages].reverse().map((m) => (typeof m.content === 'string' ? m.content.match(/now at step: ([a-z-]+)/)?.[1] : null)).find(Boolean);
+      return step === 'inv-review' ? { toolCalls: [ans('inv-review', { choice: 'inv:ok' })] } : { text: `at ${step}` };
+    },
+    () => ({ toolCalls: [ans('inv-send', { choice: 'send:none' })] }),
+    () => ({ text: 'Done.' }),
+  ]);
+  await proformaAgentTurn(port, ai.provider, BotStateSchema.parse(JSON.parse(JSON.stringify(t.state))), "don't send it, and invoice PI/26-27/0005");
+  const said = ai.seen.flatMap((s) => s.messages).filter((m) => m.role === 'tool').map((m) => m.content as string);
+  assert.ok(said.some((c) => /now at step: inv-review/.test(c)), `the tool switched to the other proforma: ${said.join('\n---\n').slice(0, 600)}`);
+  assert.ok(said.some((c) => /^Refused: nothing is saved/.test(c)), 'and its invoice was refused');
+  assert.equal(invoices.length, 0, 'no invoice nobody saw');
+});
+
+test('the AI agent: how to send it, an email address and a number come only from the person', async () => {
+  // A yes, but no way named: the AI cannot choose one.
+  {
+    const { port, created } = fakePort();
+    const prior = await atReview(port);
+    const ai = scriptedAi([() => ({ toolCalls: [ans('review', { choice: 'review:ok' }), ans('send', { choice: 'send:email' })] }), () => ({ text: 'How shall I send it?' })]);
+    const turn = await proformaAgentTurn(port, ai.provider, prior, 'yes');
+    assert.match(ai.toolSaid().at(-1)!, /^Refused: the person has not said how to send it/);
+    assert.deepEqual([turn.state.step, created.length], ['send', 0]);
+    // Said in an earlier message of the conversation: that counts.
+    const said = { ...prior, chat: [{ who: 'me' as const, text: 'make a proforma for ravi and email it', doc: docOf(prior) }, { who: 'ai' as const, text: 'Sure.' }] };
+    const ai2 = scriptedAi([() => ({ toolCalls: [ans('review', { choice: 'review:ok' }), ans('send', { choice: 'send:email' })] }), () => ({ text: 'Made and emailed.' })]);
+    const turn2 = await proformaAgentTurn(port, ai2.provider, said, 'yes');
+    assert.deepEqual([turn2.state.step, created.length], ['done', 1], ai2.toolSaid().join('\n---\n'));
+    assert.equal(turn2.state.chat.length, 4);
+  }
+  // A number the person did not give.
+  {
+    const { port, created, sent } = fakePort();
+    const prior = await atReview(port);
+    const ai = scriptedAi([
+      () => ({ toolCalls: [ans('review', { choice: 'review:ok' }), ans('send', { choice: 'send:whatsapp' }), ans('phone', { text: '98400 99999' })] }),
+      () => ({ text: "What is Ravi Motors's WhatsApp number?" }),
+    ]);
+    const turn = await proformaAgentTurn(port, ai.provider, prior, 'yes, on WhatsApp');
+    assert.match(ai.toolSaid().at(-1)!, /^Refused: an email address or WhatsApp number is only one the person gave or one on file/);
+    assert.equal(turn.state.step, 'phone');
+    assert.equal(sent.length, 0);
+    assert.ok(created.length <= 1);
+  }
+  // A number on file, and another one said: it goes to the one said.
+  {
+    const { port, sent } = fakePort({ async customer(id) { return id === '11' ? { ...structuredClone(RAVI), phone: '+919845022113' } : null; } });
+    const prior = await atReview(port);
+    const ai = scriptedAi([() => ({ toolCalls: [ans('review', { choice: 'review:ok' }), ans('send', { choice: 'send:both' })] }), () => ({ text: 'Made and sent.' })]);
+    const turn = await proformaAgentTurn(port, ai.provider, prior, 'yes, send both ways: whatsapp 98400 12345 and mail to buyer@ravi.example');
+    assert.equal(turn.state.step, 'done', ai.toolSaid().join('\n---\n'));
+    assert.equal(sent[0].phone?.replace(/\D/g, '').slice(-10), '9840012345', 'the number said, not the one on file');
+    assert.equal(sent[0].email, 'buyer@ravi.example', 'the address said, not the one on file');
+  }
+  assert.equal(wayOf({ choice: 'send:both' }), 'both');
+  assert.equal(wayOf({ text: 'accounts@ravi.example' }), 'email');
+  assert.equal(wayOf({ text: '98400 12345' }), 'whatsapp');
+  assert.equal(wayOf({ text: "don't send it yet" }), 'none');
+  assert.equal(personWay('whatsapp and mail it'), 'both');
+  assert.equal(personWay('yes'), null);
+  assert.equal(personWay("don't email it, just save"), 'none');
+  assert.equal(personWay("don't send the proforma by email, just save it"), 'none');
+  assert.equal(personWay("please don't email or WhatsApp it"), null, 'neither: asked again');
+  assert.equal(personWay("their WhatsApp isn't working, email it"), null, 'a "not" in it: asked again');
+  assert.equal(personWay('not by email, WhatsApp only'), null);
+  assert.equal(personWay('save it', true), 'none', 'the answer to how to send it');
+  assert.equal(personWay('save it'), null, 'said at the review, it is a yes, not how to send it');
+  assert.equal(personWay('Make a proforma for Ravi Motors, 4 brake pads'), null);
+  assert.equal(personWay('no, 6 units'), null);
+  assert.equal(personWay('no', true), 'none');
+  assert.deepEqual(emailsIn('send it to A@B.in and c@d.co.in'), ['a@b.in', 'c@d.co.in']);
+  assert.deepEqual(phonesIn('number is 98400-12345, or (98400) 12346, or 98400.12347'), ['+91 98400 12345', '+91 98400 12346', '+91 98400 12347']);
+  assert.deepEqual(phonesIn('+1 98400 12345'), ['+19840012345'], 'another country is another number');
+  assert.deepEqual(phonesIn('2 brake pads, net 30, 18%'), []);
+});
+
+test('the AI agent: answers only the question the tool is at, and owns up to what it cannot do', async () => {
+  const { port } = fakePort();
+  const ai = scriptedAi([() => ({ toolCalls: [ans('company', { choice: 'cust:11' }), call('nope'), { id: 'x', name: 'find_items', arguments: '{bad' }] }), () => ({ text: 'Which type of invoice is it?' })]);
+  const turn = await proformaAgentTurn(port, ai.provider, null, 'proforma for Ravi Motors');
+  const said = ai.toolSaid();
+  assert.match(said[0], /^Not given: the tool is at step "type", not "company"/);
+  assert.match(said[1], /There is no tool called nope/);
+  assert.match(said[2], /not valid JSON/);
+  assert.equal(turn.state.step, 'type');
+  assert.equal(turn.messages[0].text, 'Which type of invoice is it?');
+  assert.ok(turn.messages[0].options!.some((o) => o.id === 'type:b2b'), "question 1's buttons under it");
+  // Names not in the books are said so.
+  const ai2 = scriptedAi([() => ({ toolCalls: [call('find_customers', { query: 'Zebra Logistics' }), call('find_items', { query: 'tyre' })] }), () => ({ text: 'Not on file.' })]);
+  await proformaAgentTurn(port, ai2.provider, null, 'is zebra logistics a customer? any tyres?');
+  assert.deepEqual(ai2.toolSaid(), [`No customer's name fits "Zebra Logistics".`, 'Nothing in Items fits "tyre".']);
+});
+
+test('the AI agent: when the AI fails, what was typed is read the usual way; part way, it says where it stands', async () => {
+  const { port } = fakePort();
+  const down = scriptedAi([() => new Error('the model is down')]);
+  const turn = await proformaAgentTurn(port, down.provider, null, 'B2B');
+  assert.equal(turn.messages[0].tone, 'warn');
+  assert.match(turn.messages[0].text, /The AI is not answering just now/);
+  assert.equal(turn.state.step, 'company', 'the rules read "B2B" as question 1');
+  assert.equal(turn.ai, true);
+  const part = scriptedAi([() => ({ toolCalls: [ans('type', { choice: 'type:b2b' })] }), () => new Error('cut off')]);
+  const t2 = await proformaAgentTurn(port, part.provider, null, 'b2b for ravi');
+  assert.equal(t2.state.step, 'company');
+  assert.match(t2.messages[0].text, /stopped part way/);
+  // Stopped by the person: no answer at all.
+  const ctl = new AbortController();
+  ctl.abort();
+  const stopped = scriptedAi([() => new Error('aborted')]);
+  await assert.rejects(proformaAgentTurn(port, stopped.provider, null, 'b2b', ctl.signal));
+});
+
+test('the AI agent: a few model calls a message, the last in words; the memory kept short; the box always open', async () => {
+  const { port } = fakePort();
+  const busy = scriptedAi([(req) => (req.toolChoice === 'none' ? { text: 'Which customer?' } : { toolCalls: [call('find_customers', { query: 'ravi' })] })]);
+  const turn = await proformaAgentTurn(port, busy.provider, null, 'ravi');
+  assert.equal(busy.seen.length, AGENT_MAX_MODEL_CALLS);
+  assert.equal(busy.seen.at(-1)!.toolChoice, 'none');
+  assert.equal(turn.messages[0].text, 'Which customer?');
+  // The memory: the latest turns, the oldest dropped.
+  const long = { ...turn.state, chat: Array.from({ length: CHAT_TURNS }, (_, i) => ({ who: (i % 2 ? 'ai' : 'me') as 'me' | 'ai', text: `m${i}` })) };
+  const quiet = scriptedAi([() => ({ text: 'Sure.' })]);
+  const t2 = await proformaAgentTurn(port, quiet.provider, long, 'x'.repeat(5000));
+  assert.equal(t2.state.chat.length, CHAT_TURNS);
+  assert.equal(t2.state.chat[0].text, 'm2');
+  assert.equal(t2.state.chat.at(-2)!.text.length, CHAT_TEXT_CHARS);
+  assert.deepEqual(quiet.seen[0].messages.slice(1, 3).map((m) => [m.role, m.content]), [['user', 'm0'], ['assistant', 'm1']]);
+  // A reply in no words: the tool's own question.
+  const mute = scriptedAi([() => ({ text: '' })]);
+  const t3 = await proformaAgentTurn(port, mute.provider, null, 'hi');
+  assert.match(t3.messages[0].text, /type of invoice/i);
+  // The box.
+  assert.deepEqual(aiInput({ kind: 'none', placeholder: '' }), { kind: 'text', placeholder: 'Type here, or tap a button' });
+  assert.deepEqual(aiInput({ kind: 'longtext', placeholder: 'The description' }), { kind: 'longtext', placeholder: 'The description' });
+  assert.deepEqual(aiInput({ kind: 'number', placeholder: '10' }), { kind: 'text', placeholder: '10 — or say it in your own words' });
+  // The opening, with a customer and a product of this book.
+  assert.match((await aiOpening(port)).text, /Proforma for Ravi Motors, 10 Brake pad set at 5% off/);
+  // Only where there is a key, and never on the online demo.
+  assert.equal(proformaAgentProvider(fakePort({ demo: true }).port), null);
+  if (!process.env.OPENAI_API_KEY) assert.equal(proformaAgentProvider(port), null);
+});
+
+test('the AI agent: what counts as a yes', () => {
+  for (const y of ['yes', 'Yes please', 'ok', 'okay make it', 'looks good', 'confirm', 'go ahead', 'haan', 'perfect, send it']) assert.equal(saysGo(y), true, y);
+  for (const y of ['save', 'save changes', 'ok save the changes', 'send it on WhatsApp', 'yes, send it on WhatsApp to 98400 12345', "it's fine, send it",
+    "yes, don't send it yet", 'ok, not by email, whatsapp it', 'looks right, no more changes', 'make the tax invoice', 'yes, orders@add-on.in']) assert.equal(saysGo(y), true, y);
+  for (const n of ['no', 'wait', 'yes but change the qty', 'not yet', 'what is the total?', 'change it to 5', 'hmm', 'make it 5 sets', 'yes, make it 5 sets',
+    'ok 10 units', 'sure, 18%', 'correct the rate to 500', 'is it right', 'yes for Kumar Steels']) assert.equal(saysGo(n), false, n);
+  assert.equal(goAhead('review', 'yes'), true);
+  assert.equal(goAhead('review', 'make it 5 sets'), false);
+  assert.equal(goAhead('send', 'on whatsapp'), true);
+  assert.equal(goAhead('phone', '98400 12345'), true);
+  assert.equal(goAhead('qty', 'yes'), false);
+  assert.equal(goAhead('send', "don't send yet, I want to change the quantity"), false);
+  assert.equal(goAhead('send', 'accounts@ravi.in'), true, 'the address alone, as the box asks');
+  assert.equal(goAhead('send', "what's their mail id?"), false);
+  assert.equal(goAhead('email', 'hold on, make it 10 units'), false);
+  assert.equal(goAhead('email', 'accounts@ravi.in'), true);
+  assert.equal(goAhead('edit-reason', 'the customer asked for 10 instead'), true, 'the reason is their answer');
+  assert.equal(goAhead('edit-reason', "wait, don't save yet"), false);
+  assert.equal(goAhead('edit-reason', 'not yet'), false);
+  assert.equal(goAhead('edit-reason', 'the rate was not what we agreed'), true);
+  assert.equal(goAhead('edit-reason', 'customer will pay later'), true);
+  for (const later of ['ok, later', 'ok, not now', 'fine, later', 'do it later']) {
+    assert.equal(goAhead('review', later), false, later);
+    assert.equal(goAhead('inv-review', later), false, later);
+  }
+  assert.equal(goAhead('send', 'later'), true, 'at how to send it, "later" is: not sent yet');
+  assert.equal(goAhead('send', 'orders@add-on.in'), true, 'an address is not a change');
+  assert.equal(movesToSave('review', { choice: 'review:ok' }), true);
+  assert.equal(movesToSave('review', { choice: 'review:change' }), false);
+  assert.equal(movesToSave('send', { choice: 'send:none' }), true);
+  assert.equal(movesToSave('send', { choice: 'chg:terms' }), false);
+  assert.equal(movesToSave('inv-review', { choice: 'inv:ok' }), true);
+  assert.equal(movesToSave('inv-review', { choice: 'inv:other' }), false);
+  assert.equal(movesToSave('qty', { text: '10' }), false);
 });
 
 test.after(async () => {
