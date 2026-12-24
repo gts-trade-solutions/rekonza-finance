@@ -33,10 +33,24 @@ export interface OpenAiConfig {
 }
 
 /**
- * o-series and GPT-5 models reason before answering. They take
+ * o-series, GPT-5 and GPT-6 models reason before answering. They take
  * `reasoning_effort` and refuse `temperature`; the chat variants do neither.
  */
-export const isReasoningModel = (model: string): boolean => /^(o\d|gpt-5)/i.test(model) && !/chat/i.test(model);
+export const isReasoningModel = (model: string): boolean => /^(o\d|gpt-[56])/i.test(model) && !/chat/i.test(model);
+
+/**
+ * GPT-6 models call functions on Chat Completions only with reasoning off:
+ * "Chat Completions supports function calling only with `reasoning_effort` set
+ * to `none`" (OpenAI's gpt-6-luna page, December 2026).
+ */
+export const toolsNeedNoReasoning = (model: string): boolean => /^gpt-6/i.test(model) && !/chat/i.test(model);
+
+/** The `reasoning_effort` to send, or undefined to leave the field out. */
+export function reasoningEffortFor(model: string, configured: string | undefined, withTools: boolean): string | undefined {
+  if (!isReasoningModel(model)) return undefined;
+  if (withTools && toolsNeedNoReasoning(model)) return 'none';
+  return configured || undefined;
+}
 
 /** Our message shape to the API's. */
 export function toOpenAiMessages(messages: ChatMessage[]): unknown[] {
@@ -281,9 +295,8 @@ export class OpenAiProvider implements AiProvider {
       }));
       body.tool_choice = req.toolChoice ?? 'auto';
     }
-    if (isReasoningModel(this.cfg.model) && this.cfg.reasoningEffort) {
-      body.reasoning_effort = this.cfg.reasoningEffort;
-    }
+    const effort = reasoningEffortFor(this.cfg.model, this.cfg.reasoningEffort, !!req.tools?.length);
+    if (effort) body.reasoning_effort = effort;
     // The system prompt and tool list are the same for every question in a
     // book, so OpenAI serves them from its prompt cache at a tenth of the
     // price once this key routes them together. Only to OpenAI itself: a

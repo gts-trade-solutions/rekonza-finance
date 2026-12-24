@@ -35,7 +35,7 @@ export async function middleware(req: NextRequest) {
           const key = !!process.env.OPENAI_API_KEY?.trim();
           recorded.mode = key ? 'openai' : 'standin';
           // DEFAULT_MODEL in lib/server/ai/config.ts.
-          if (pathname === '/api/ai/status') recorded.model = key ? process.env.OPENAI_MODEL?.trim() || 'gpt-5-mini' : 'stand-in';
+          if (pathname === '/api/ai/status') recorded.model = key ? process.env.OPENAI_MODEL?.trim() || 'gpt-6-luna' : 'stand-in';
           return NextResponse.json(recorded);
         }
       }

@@ -22,7 +22,9 @@ import {
   FALLBACK_PRICE, MIN_CHARGE_MC, chargeFor, costMicroUsd, millicreditsFor, priceFor,
 } from '../../lib/server/ai/pricing';
 import { addMonthsClamped, fyStartOf, istDate, previousMonth, wholeMonthsBetween } from '../../lib/server/ai/time';
-import { OpenAiProvider, isReasoningModel, readChatStream } from '../../lib/server/ai/openai';
+import { OpenAiProvider, isReasoningModel, readChatStream, reasoningEffortFor } from '../../lib/server/ai/openai';
+import { DEFAULT_MODEL, openAiSettings } from '../../lib/server/ai/config';
+import { readFileSync } from 'node:fs';
 import { ProviderError, NO_USAGE } from '../../lib/server/ai/types';
 import { StandinProvider, extractAccount, planTools } from '../../lib/server/ai/standin';
 import { hiddenAreas, runTool, toolSpecsFor } from '../../lib/server/ai/tools';
@@ -175,6 +177,57 @@ test('the provider sends a well-formed request, with reasoning effort only where
   assert.equal((bodies[1] as { reasoning_effort?: string }).reasoning_effort, undefined, 'a non-reasoning model would reject it');
   assert.equal(isReasoningModel('o4-mini'), true);
   assert.equal(isReasoningModel('gpt-5-chat-latest'), false);
+});
+
+test('the default model is one OpenAI still serves, and GPT-6 is sent reasoning off whenever it may call a lookup', async () => {
+  // gpt-5-mini was shut down on 11 December 2026: every question failed with
+  // "The model `gpt-5-mini` has been deprecated".
+  assert.equal(DEFAULT_MODEL, 'gpt-6-luna');
+  const saved = { key: process.env.OPENAI_API_KEY, model: process.env.OPENAI_MODEL, effort: process.env.OPENAI_REASONING_EFFORT };
+  try {
+    process.env.OPENAI_API_KEY = 'sk-test';
+    delete process.env.OPENAI_MODEL;
+    delete process.env.OPENAI_REASONING_EFFORT;
+    assert.equal(openAiSettings()!.model, 'gpt-6-luna', 'with no OPENAI_MODEL set, as on the live server');
+    process.env.OPENAI_MODEL = 'gpt-4.1-mini';
+    assert.equal(openAiSettings()!.model, 'gpt-4.1-mini', 'OPENAI_MODEL still wins');
+  } finally {
+    for (const [k, v] of [['OPENAI_API_KEY', saved.key], ['OPENAI_MODEL', saved.model], ['OPENAI_REASONING_EFFORT', saved.effort]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+  // The online demo's status names the same model as the server would use.
+  assert.match(readFileSync('middleware.ts', 'utf8'), new RegExp(`OPENAI_MODEL\\?\\.trim\\(\\) \\|\\| '${DEFAULT_MODEL}'`));
+
+  const bodies: { reasoning_effort?: string; tools?: unknown[]; model: string }[] = [];
+  const fake = (async (_url: string | URL | Request, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(streamOf(RECORDED), { status: 200 });
+  }) as typeof fetch;
+  const luna = new OpenAiProvider({ apiKey: 'sk-test', model: 'gpt-6-luna', baseUrl: 'https://example.test/v1', reasoningEffort: 'low' }, fake);
+  const tools = [{ name: 'get_account_balance', description: 'x', parameters: { type: 'object', properties: {} } }];
+  const r = await luna.chat({ messages: [{ role: 'user', content: 'Cash?' }], tools, maxOutputTokens: 900 });
+  assert.equal(r.toolCalls[0].name, 'get_account_balance');
+  assert.equal(bodies[0].model, 'gpt-6-luna');
+  assert.equal(bodies[0].reasoning_effort, 'none', 'Chat Completions calls functions on GPT-6 only with reasoning_effort none');
+  await luna.chat({ messages: [{ role: 'user', content: 'Cash?' }], tools, toolChoice: 'none', maxOutputTokens: 900 });
+  assert.equal(bodies[1].reasoning_effort, 'none', 'the wrap-up still carries the lookups, so still none');
+  await luna.chat({ messages: [{ role: 'user', content: 'Cash?' }], maxOutputTokens: 900 });
+  assert.equal(bodies[2].tools, undefined);
+  assert.equal(bodies[2].reasoning_effort, 'low', 'without lookups the configured effort is sent');
+
+  assert.equal(isReasoningModel('gpt-6-luna'), true);
+  assert.equal(isReasoningModel('gpt-6.1-terra'), true);
+  assert.equal(reasoningEffortFor('gpt-6.1-terra', 'medium', true), 'none');
+  assert.equal(reasoningEffortFor('gpt-5-mini', 'low', true), 'low', 'GPT-5 calls functions while reasoning');
+  assert.equal(reasoningEffortFor('o4-mini', undefined, true), undefined);
+  assert.equal(reasoningEffortFor('gpt-4.1-mini', 'low', true), undefined, 'a non-reasoning model would reject it');
+
+  // Priced, so a question is charged for what it costs and not at the fallback rate.
+  assert.equal(priceFor('gpt-6-luna').known, true);
+  assert.deepEqual(priceFor('gpt-6-luna').price, { input: 0.125, cached: 0.01, output: 0.5 });
+  assert.equal(priceFor('gpt-6.1-terra').price.output, 5);
+  assert.ok(priceFor('gpt-6-luna').price.output < priceFor('gpt-5-mini').price.output, 'cheaper than the model it replaces');
 });
 
 test('our provider account running dry is reported as such, and not retried', async () => {

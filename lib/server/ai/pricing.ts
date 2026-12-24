@@ -30,6 +30,11 @@ export interface ModelPrice {
 
 /** Published list prices at the time of writing. Longest matching prefix wins. */
 export const MODEL_PRICES: Record<string, ModelPrice> = {
+  // GPT-6 charges a little more to write input into the prompt cache than to
+  // read it fresh, and the usage figures do not say which input was written, so
+  // all fresh input is priced at the write rate: never undercharged.
+  'gpt-6-luna': { input: 0.125, cached: 0.01, output: 0.5 },
+  'gpt-6.1-terra': { input: 1.25, cached: 0.05, output: 5 },
   'gpt-5': { input: 1.25, cached: 0.125, output: 10 },
   'gpt-5-mini': { input: 0.25, cached: 0.025, output: 2 },
   'gpt-5-nano': { input: 0.05, cached: 0.005, output: 0.4 },

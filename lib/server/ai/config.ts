@@ -21,8 +21,16 @@ import { TRIAL_CREDITS } from '../../billing/catalog';
 
 export type AiMode = 'openai' | 'standin' | 'unconfigured';
 
-/** A capable, inexpensive model with tool calling. Override with OPENAI_MODEL. */
-export const DEFAULT_MODEL = 'gpt-5-mini';
+/**
+ * A capable, inexpensive model with tool calling. Override with OPENAI_MODEL.
+ *
+ * OpenAI shut gpt-5-mini down on 11 December 2026. The replacement it names,
+ * gpt-6.1-terra, calls tools only through the Responses API, which this client
+ * does not speak; gpt-6-luna calls them on Chat Completions with reasoning off
+ * (see `reasoningEffortFor` in openai.ts), and costs less than gpt-5-mini did.
+ * middleware.ts names the same model for the online demo's status.
+ */
+export const DEFAULT_MODEL = 'gpt-6-luna';
 
 const isProduction = () => process.env.APP_ENV === 'production';
 
