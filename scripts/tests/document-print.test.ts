@@ -300,7 +300,7 @@ test('a proforma carries its terms of payment, reference, delivery, supply, bank
       assert.equal(pi.proforma.paymentTerms, 'Net 30', 'a preset code reads as Zoho words it');
       assert.equal(pi.proforma.reference, 'As per mail communication');
       assert.equal(pi.proforma.delivery, 'In PDF format with our logo');
-      assert.equal(pi.proforma.supply, null, 'a plain sale in Tamil Nadu');
+      assert.equal(pi.proforma.supply, 'b2c', 'a plain sale in Tamil Nadu, to a buyer with no GST number');
       assert.equal(pi.proforma.bank, null);
       assert.equal(pi.seller.signatureUrl, null);
       assert.equal(pi.lines[0].partNo, 'SRV-001', 'the item’s SKU is its part number');
@@ -308,6 +308,11 @@ test('a proforma carries its terms of payment, reference, delivery, supply, bank
       assert.equal(pi.lines[0].description, 'Market survey\nSite visits in 3 cities\nReport in PDF');
       assert.equal(pi.lines[1].partNo, null, 'a line with no item has no part number');
       assert.equal(pi.date, '2026-12-23');
+
+      // The buyer registers for GST: the same proforma now prints as B2B.
+      await trx.updateTable('contacts').set({ gstin: '33AAACK1234K1Z5', gst_treatment: 'registered' } as never).where('id', '=', customer).execute();
+      assert.equal((await printableDocument(trx, orgId, 'sales-order', so.id, { proforma: true })).proforma?.supply, 'b2b');
+      await trx.updateTable('contacts').set({ gstin: null, gst_treatment: 'unregistered' } as never).where('id', '=', customer).execute();
 
       // Free-text terms, the bank to print, and the signature image.
       const sig = await attachFile(trx, orgId, null, { type: 'organization', targetId: orgId, filename: 'sign.png', bytes: PNG });

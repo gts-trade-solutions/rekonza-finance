@@ -54,6 +54,9 @@ export function proformaWords(paise: number): string {
 /** What INVOICE TYPE reads: the proforma, and what it supplies when it is not a plain sale in India. */
 export function proformaType(supply: PrintProforma['supply'] | undefined): string {
   switch (supply) {
+    // Written out beside the short form, as the assistant's buttons are (the client reads no short forms).
+    case 'b2b': return 'Proforma Invoice (B2B: Business to Business)';
+    case 'b2c': return 'Proforma Invoice (B2C: Business to Consumer)';
     case 'bill_of_supply': return 'Proforma Invoice (Bill of Supply)';
     // The words the other prints use (lib/server/services/document-print.ts, supplyFact).
     case 'export_lut': return 'Proforma Invoice (Export under LUT, without IGST)';

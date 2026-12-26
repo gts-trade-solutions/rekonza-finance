@@ -241,9 +241,10 @@ export async function printableDocument(
             paymentTerms: d.payment_terms?.trim() ? termsText(d.payment_terms.trim()) : null,
             reference: d.reference_number?.trim() || null,
             delivery: d.delivery_method?.trim() || null,
+            // B2B or B2C as GST sorts them: by whether the buyer has a GST number.
             supply: billOfSupply ? 'bill_of_supply'
               : d.supply_type === 'export_lut' || d.supply_type === 'export_with_tax' || d.supply_type === 'sez' ? d.supply_type
-              : null,
+              : party.gstin?.trim() ? 'b2b' : 'b2c',
             bank: await printBank(ex, orgId),
           },
         };

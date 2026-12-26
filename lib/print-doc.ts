@@ -129,8 +129,11 @@ export interface PrintProforma {
   reference: string | null;
   /** "Delivery :": the order's delivery method. */
   delivery: string | null;
-  /** What it supplies, when not a plain sale in India: 'bill_of_supply', 'export_lut', 'export_with_tax', 'sez'. */
-  supply: 'bill_of_supply' | 'export_lut' | 'export_with_tax' | 'sez' | null;
+  /**
+   * The type of invoice it is: 'b2b' to a buyer with a GST number, 'b2c' to one
+   * without, 'bill_of_supply', 'export_lut', 'export_with_tax' or 'sez'.
+   */
+  supply: 'b2b' | 'b2c' | 'bill_of_supply' | 'export_lut' | 'export_with_tax' | 'sez' | null;
   /** The bank account chosen to print (organizations.print_bank_account_id). */
   bank: { bankName: string | null; accountHolder: string | null; accountNumber: string; ifsc: string | null; branchName: string | null } | null;
 }

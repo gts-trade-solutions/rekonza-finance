@@ -91,6 +91,8 @@ test('amounts, dates, words and the invoice type as the sample writes them', () 
   assert.equal(proformaWords(64_900_00), 'Sixty four thousand nine hundred rupees only');
   assert.equal(proformaWords(1_00_050_50), 'One lakh fifty rupees and fifty paise only');
   assert.equal(proformaType(null), 'Proforma Invoice');
+  assert.equal(proformaType('b2b'), 'Proforma Invoice (B2B: Business to Business)');
+  assert.equal(proformaType('b2c'), 'Proforma Invoice (B2C: Business to Consumer)');
   assert.equal(proformaType('bill_of_supply'), 'Proforma Invoice (Bill of Supply)');
   assert.equal(proformaType('export_lut'), 'Proforma Invoice (Export under LUT, without IGST)');
   assert.equal(proformaType('export_with_tax'), 'Proforma Invoice (Export, with IGST paid)');
