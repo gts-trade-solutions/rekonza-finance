@@ -33,6 +33,8 @@ test('every way a session can end has a label, and an unknown one still shows', 
   assert.equal(statusOf('').label, 'Ended');
 });
 
+// AsyncPage's children is a render function, so it is passed as a prop here.
+/* eslint-disable react/no-children-prop */
 test('a load that finished with nothing shows the page\'s message, not loading rows', () => {
   const state = (data: unknown, loading = false) => ({ data, loading, error: null, refetch: () => {} });
   const empty = createElement('p', null, 'No reporting tags yet.');
@@ -46,3 +48,4 @@ test('a load that finished with nothing shows the page\'s message, not loading r
   const old = renderToStaticMarkup(createElement(AsyncPage, { state: state(null), children: () => 'table' }));
   assert.doesNotMatch(old, /table/);
 });
+/* eslint-enable react/no-children-prop */
