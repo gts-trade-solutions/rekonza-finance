@@ -196,10 +196,17 @@ test('connect, sign in, push GSTR-3B, file with EVC: the ARN is kept and the per
   const { db } = await import('../../lib/server/db');
   const svc = await import('../../lib/server/integrations/gst/returns-service');
   const { installChartOfAccounts } = await import('../../lib/server/ledger/chart-of-accounts');
-  const orgId = Number((await db.insertInto('organizations').values({ name: 'GST Portal Test Co' }).executeTakeFirstOrThrow()).insertId);
-  const branchId = Number((await db.insertInto('branches').values({ org_id: orgId, name: 'Chennai', state_code: '33', is_primary: 1, gstin: '33AABCG7070K1Z2' }).executeTakeFirstOrThrow()).insertId);
-  const userId = Number((await db.selectFrom('users').select('id').orderBy('id').limit(1).executeTakeFirstOrThrow()).id);
+  // Set up inside the try, so whatever fails, the finally clears the company and
+  // closes the pool: an open pool keeps the test process alive for good (CI
+  // waited out its 40 minutes on it).
+  let orgId = 0;
+  let branchId = 0;
+  let userId = 0;
   try {
+    orgId = Number((await db.insertInto('organizations').values({ name: 'GST Portal Test Co' }).executeTakeFirstOrThrow()).insertId);
+    branchId = Number((await db.insertInto('branches').values({ org_id: orgId, name: 'Chennai', state_code: '33', is_primary: 1, gstin: '33AABCG7070K1Z2' }).executeTakeFirstOrThrow()).insertId);
+    // Its own user: a fresh database, as CI's is, has none to borrow.
+    userId = Number((await db.insertInto('users').values({ org_id: orgId, name: 'GST Filer', email: `gst-filer-${orgId}@example.test`, role: 'admin', is_active: 1 } as never).executeTakeFirstOrThrow()).insertId);
     await db.transaction().execute((trx) => installChartOfAccounts(trx, orgId));
     // Not connected yet.
     await assert.rejects(svc.pushReturn(orgId, branchId, userId, 'GSTR3B', '2026-08'), /not connected/);
@@ -250,17 +257,24 @@ test('connect, sign in, push GSTR-3B, file with EVC: the ARN is kept and the per
     assert.deepEqual(subs.map((s) => s.action), ['file', 'save']);
   } finally {
     globalThis.fetch = realFetch;
-    // Every row of the test company goes, in the order the keys allow.
-    const conns = (await db.selectFrom('integration_connections').select('id').where('org_id', '=', orgId).execute()).map((c) => c.id);
-    await db.deleteFrom('integration_calls').where('org_id', '=', orgId).execute();
-    if (conns.length) await db.deleteFrom('integration_sessions').where('connection_id', 'in', conns).execute();
-    await db.deleteFrom('integration_connections').where('org_id', '=', orgId).execute();
-    await db.deleteFrom('gst_return_submissions').where('org_id', '=', orgId).execute();
-    await db.deleteFrom('compliance_filings').where('org_id', '=', orgId).execute();
-    await db.deleteFrom('gstr2b_entries').where('org_id', '=', orgId).execute().catch(() => undefined);
-    await db.deleteFrom('accounts').where('org_id', '=', orgId).execute().catch(() => undefined);
-    await db.deleteFrom('branches').where('org_id', '=', orgId).execute();
-    await db.deleteFrom('organizations').where('id', '=', orgId).execute();
-    await db.destroy();
+    try {
+      if (orgId) {
+        // Every row of the test company goes, in the order the keys allow.
+        const conns = (await db.selectFrom('integration_connections').select('id').where('org_id', '=', orgId).execute()).map((c) => c.id);
+        await db.deleteFrom('integration_calls').where('org_id', '=', orgId).execute();
+        if (conns.length) await db.deleteFrom('integration_sessions').where('connection_id', 'in', conns).execute();
+        await db.deleteFrom('integration_connections').where('org_id', '=', orgId).execute();
+        await db.deleteFrom('gst_return_submissions').where('org_id', '=', orgId).execute();
+        await db.deleteFrom('compliance_filings').where('org_id', '=', orgId).execute();
+        await db.deleteFrom('gstr2b_entries').where('org_id', '=', orgId).execute().catch(() => undefined);
+        await db.deleteFrom('accounts').where('org_id', '=', orgId).execute().catch(() => undefined);
+        await db.deleteFrom('audit_log').where('org_id', '=', orgId).execute().catch(() => undefined);
+        await db.deleteFrom('users').where('org_id', '=', orgId).execute();
+        await db.deleteFrom('branches').where('org_id', '=', orgId).execute();
+        await db.deleteFrom('organizations').where('id', '=', orgId).execute();
+      }
+    } finally {
+      await db.destroy();
+    }
   }
 });

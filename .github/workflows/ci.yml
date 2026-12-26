@@ -64,6 +64,11 @@ jobs:
       - name: Migrate
         run: npm run db:migrate
 
+      # Several suites read the demo book (the client's query list, the auditor
+      # review, the demo coverage), as they do on a developer's database.
+      - name: Seed the demo book
+        run: npm run db:seed
+
       - name: Ledger and service tests
         run: npm run test:unit
 
